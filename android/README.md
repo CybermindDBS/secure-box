@@ -1,102 +1,96 @@
+<div align="center">
+
+<img src="../public/assets/icon-192.png" width="88" height="88" alt="">
+
 # Secure Box for Android
 
-The Android app is the Secure Box website in a Trusted Web Activity: the app opens the site in
-the phone's Chrome, full screen, with no address bar. It's the same code, encryption and security
-rules as the website, and every deploy of the website updates the app as well. This folder only
-holds the thin wrapper Google Play needs: the app's name, icons, colours, the address it opens,
-and its signing.
+**An encrypted vault for your files and passwords, in your own Google Drive or OneDrive, or only on your phone.<br>No sign-up, no ads, nothing collected.**
 
-What only a native app could do (filling passwords into other apps, unlocking with a fingerprint)
-isn't part of it.
+[**Get it on Google Play**](https://play.google.com/store/apps/details?id=io.github.cyberminddbs.securebox) · [Open the website](https://box-6sd93.web.app) · [Privacy](https://box-6sd93.web.app/privacy.html)
 
-## Build it
+</div>
 
-Needs Java 17 or 21 (a JDK, for example [Eclipse Temurin](https://adoptium.net)) and the Android
-SDK (installing Android Studio and opening it once sets that up). From the repository's folder:
+<p align="center">
+  <img src="listing/en-US/images/phoneScreenshots/1.jpg" width="30%" alt="Your files, encrypted in your own cloud">
+  <img src="listing/en-US/images/phoneScreenshots/2.jpg" width="30%" alt="Stream and view in your vault">
+  <img src="listing/en-US/images/phoneScreenshots/3.jpg" width="30%" alt="Your passwords too">
+</p>
 
-```powershell
-.\android\build-android.ps1
-```
+The app is Secure Box, the website, in a window of its own: it opens from its own icon, full
+screen, with no address bar. It runs the same open-source code as
+[box-6sd93.web.app](https://box-6sd93.web.app), so it does everything the website does, and a vault
+in your cloud is the same vault in both.
 
-- **The first run makes your upload key** in `%USERPROFILE%\.secure-box\upload.keystore` and asks
-  you for its password. Back up that file and its password, outside this repository: Google Play
-  needs the key for every update. (`-Keystore <path>` keeps it somewhere else.)
-- It builds `android\release\secure-box-<version>.aab` for Google Play and
-  `android\release\secure-box-<version>.apk` to install on a phone yourself, both signed with your
-  upload key, then prints the key's SHA-256 fingerprint and what to do next.
-- The password reaches the build tools for that one build only: never on a command line, never in
-  a file. A build server can set it in `SECURE_BOX_KEYSTORE_PASSWORD` instead of typing it.
-- **Not sure of the password?** `.\android\build-android.ps1 -CheckPassword` builds nothing: you
-  type passwords one at a time, and it says whether each one opens the key. If none does and
-  nothing has gone to Google Play yet, move the key file away and build again for a new key, then
-  publish its fingerprint. Once the app is on Google Play, Play Console can reset a lost upload key
-  (under App integrity).
+## What you can do
 
-## Let the website vouch for the app
+- **Keep your files,** from photos and videos to documents and whole folders, in your Google Drive
+  or OneDrive, to have them on every device you use, or only on this phone, in a folder you choose.
+- **Play and view them right in your vault.** Videos and music stream with seeking, decrypted as
+  they play, and photos and documents (PDF, Word, Excel, PowerPoint and more) open inside the app.
+- **Keep your passwords too:** logins and secure notes, a password generator, and copy buttons
+  that clear the clipboard after 30 seconds.
+- **Encrypt files, folders and text,** to keep or to share with a password. Whoever you send them
+  to opens them in Secure Box, with no account.
 
-Chrome opens the app full screen only if the site lists it in `/.well-known/assetlinks.json`;
-otherwise the app shows an address bar. The deploy script writes and publishes that file, then
-checks the live one:
+## Getting started
 
-```powershell
-.\deploy-firebase.ps1 -AndroidPackage io.github.cyberminddbs.securebox -AndroidFingerprint <upload key SHA-256>
-```
+You need Android 7.0 or newer, Chrome, and an internet connection: the app loads from the website,
+even for a vault on your phone. A vault in your cloud uses your own Google or Microsoft account;
+there's no Secure Box account to make.
 
-Google Play signs the app it delivers with a key of its own. After the first upload, open **App
-integrity** in Play Console, copy the SHA-256 fingerprint of the **app signing key certificate**,
-and add it the same way (the package name is remembered):
+1. Open the app and, on the **Vault** tab, choose **Google Drive**, **OneDrive** or **This device**.
+2. **Create your master password.** Use 12 or more characters; a short sentence only you would
+   think of works well.
+3. **Save your Emergency Kit** and keep it offline: print it, or copy the recovery key somewhere
+   safe. Without your master password *and* the kit, nobody can open your vault, not even you.
 
-```powershell
-.\deploy-firebase.ps1 -AndroidFingerprint <app signing key SHA-256>
-```
+The [full guide](../README.md#get-started) covers the rest.
 
-Both stay listed: the upload key's for the `.apk` you install yourself, Google's for the app from
-Google Play. If the app still shows an address bar, `adb logcat` shows why Chrome didn't trust it.
+## Your privacy
 
-## Publish it on Google Play
+- **Encrypted on your phone.** Your files and passwords are encrypted with your master password
+  before they're stored, and the password never leaves your phone. Google and Microsoft only ever
+  see encrypted files: no names, no contents.
+- **No permissions.** The app doesn't ask for your storage, contacts, camera or location, not even
+  for the internet: Chrome does the loading, and you pick each file you add. (The only permission
+  in it is one Android's own libraries add, to keep the app's internal messages inside it.)
+- **Nothing collected.** No analytics, no ads, no trackers. Its Data safety section on Google Play
+  says the same: no data collected or shared.
+- **Nothing left behind.** What you view or play isn't saved to your phone: a decrypted copy is
+  saved only when you download a file or open it in another app. Secure Box locks itself after 10
+  minutes without use.
 
-1. **A Google Play developer account** (a one-time fee). New personal accounts must run a closed
-   test with at least 12 testers, opted in for 14 days in a row, before the app can go to
-   production. Organization accounts don't, but need a D-U-N-S number.
-2. **Create the app** in Play Console and upload the `.aab` to a testing track. Internal testing
-   is the quickest way to get it onto your own phone.
-3. **Store listing:** `android\store_icon.png` is the 512 × 512 icon. The privacy policy is
-   https://box-6sd93.web.app/privacy.html.
-4. **Data safety:** answer from the privacy page. Secure Box has no server and receives no data:
-   vaults and files are encrypted on the phone before they reach the person's own Google Drive or
-   OneDrive, or a folder on the phone.
-5. Each new upload needs a higher `versionCode` in `app\build.gradle`. The website itself never
-   needs one: the app always opens the live site.
+## Good to know
 
-## What's in this folder
+- **Signing in** to Google or Microsoft opens their own sign-in page. When you're done, you're
+  back in the app.
+- **Links to the website open in your browser,** not in the app, so the website keeps working as
+  usual there. Open the app from its icon.
+- **It updates with the website,** so new features and fixes reach you without a Play Store
+  update.
+- **Light or dark,** as your phone is set.
+- **Uninstalling** removes only the app. Your vaults stay where they are: in your Drive or
+  OneDrive, or in the folder you chose.
+- **It isn't a native app.** It doesn't fill passwords into other apps or unlock with your
+  fingerprint: copy a password from your vault instead.
+- **It runs in Chrome,** or another browser on your phone that can run it full screen. Without
+  one, it opens as an ordinary browser tab, address bar and all.
 
-A project generated by [Bubblewrap](https://github.com/GoogleChromeLabs/bubblewrap) 1.27.0
-(`twa-manifest.json` records its settings), changed in five ways:
+## Is it the real Secure Box?
 
-- **A plain splash screen.** Bubblewrap's shows the icon on a dark background until the page first
-  paints, a dark flash before the light theme. This one is the page's own background colour,
-  light or dark as the phone is set, with no picture (`res\drawable\splash.xml`, colours in
-  `res\values\colors.xml` and `res\values-night\colors.xml`). It can't simply go: without one,
-  Chrome shows its toolbar (close, share, menu) for a moment while it checks the site vouches for
-  the app.
-- **No claim on the site's links.** Bubblewrap's app opens every `https://box-6sd93.web.app` link.
-  Google and Microsoft send a sign-in back to that address, so on a phone with the app, signing in
-  on the website in Chrome would jump into the app halfway and fail. The app opens from its icon.
-- **Signing** from `build-android.ps1`, in `app\build.gradle`.
-- **Android 7.0 or newer** (`minSdkVersion 24`), what Bubblewrap's own browser helper library
-  needs, and Java 11 bytecode.
-- **Built with Gradle directly**, with Java 17 or 21: Bubblewrap's own command line insists on
-  Java 17 alone.
+- **Get it from the Google Play link above.** The official app is
+  `io.github.cyberminddbs.securebox`. Any other app calling itself Secure Box isn't from this
+  project.
+- **The website vouches for it.** Its
+  [asset links](https://box-6sd93.web.app/.well-known/assetlinks.json) name this app and its
+  signing certificate, and Chrome checks them before it opens the app full screen.
+- **Got it from somewhere else?** Its signing certificate's SHA-256 fingerprint should be
+  `E6:E2:28:4E:2A:FD:9E:9C:0A:88:DE:5E:C4:D2:FD:1D:94:42:10:1A:C3:4C:46:90:3D:4F:A9:BF:C5:C0:7D:79`
+  (`apksigner verify --print-certs` shows an app's).
+- **Open source.** The app is in this folder, like the rest of Secure Box.
 
-The app's name, colours and the address it opens are in the `twaManifest` block at the top of
-`app\build.gradle`. Regenerating the project with Bubblewrap undoes the changes above, so make them
-again afterwards.
+## Problems or questions?
 
-## A new web address
-
-The app opens one address, and Chrome trusts it only there. To move the site to a new domain:
-change `hostName` in `app\build.gradle` (and `host` in `twa-manifest.json`), raise `versionCode`,
-build, deploy the website at the new address with the same `-AndroidPackage` and fingerprints,
-then upload the new `.aab`. Cloud vaults are unaffected. Chrome keeps a site's settings per
-address, so at the new one it starts afresh: the remembered account, and the folder that holds a
-vault on the phone, which is chosen again.
+Bug reports and ideas are welcome as [issues](https://github.com/CybermindDBS/secure-box/issues).
+Please report security problems privately, as [SECURITY.md](../SECURITY.md) explains. What Secure
+Box can't protect you from is under [Honest caveats](../README.md#honest-caveats).
