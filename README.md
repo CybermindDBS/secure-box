@@ -27,7 +27,7 @@ The [demo](https://box-6sd93.web.app/?demo) opens a vault of sample data that li
 - **Only you hold the key.** Your master password never leaves your device. Encryption happens in your browser, with its built-in WebCrypto: AES-256-GCM, and keys stretched with PBKDF2 (600,000 rounds).
 - **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to Google's and Microsoft's sign-in and storage.
-- **Tested on every change.** 92 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Tested on every change.** 98 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
@@ -372,10 +372,6 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 - The deploy script refuses a client ID from another Google project, or another Microsoft app registration. To switch on purpose, keep the old one working and run it with `-NewCloudApps`. The old one becomes Secure Box's previous connection: when the new one finds no vault, Secure Box offers **Bring it over**, signs in through the old one too, and copies the vault across exactly as stored. Once everyone's vault is across, run it with `-ForgetPreviousCloudApps`.
 - If the old one is gone for good, people can still bring their vault back from their cloud's own download ([Recovery](#recovery)).
 
-### 6. An Android app (optional)
-
-Secure Box can go on Google Play as the website in an app (a Trusted Web Activity): Chrome opens the site full screen, and every deploy updates the app too. [`android/`](android/README.md) holds the wrapper and `build-android.ps1`, which makes your upload key and the signed app; the deploy script then publishes the site's `/.well-known/assetlinks.json` with `-AndroidPackage` and `-AndroidFingerprint`, so Chrome trusts the app.
-
 </details>
 
 <details>
@@ -491,7 +487,7 @@ docs/images/            the screenshots in this README (the demo's sample data)
 firebase.json           Firebase Hosting: publishes dist/ with the security headers
 deploy-firebase.ps1     one-command Firebase deploy (builds first, guards the cloud connection,
                         publishes the Android app's asset links)
-android/                the Google Play wrapper (a Trusted Web Activity) and build-android.ps1
+android/                the Android app on Google Play (a Trusted Web Activity), see its README
 tests/                  node --test suite
 ```
 
