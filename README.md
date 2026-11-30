@@ -27,7 +27,7 @@ The [demo](https://box-6sd93.web.app/?demo) opens a vault of sample data that li
 - **Only you hold the key.** Your master password never leaves your device. Encryption happens in your browser, with its built-in WebCrypto: AES-256-GCM, and keys stretched with PBKDF2 (600,000 rounds).
 - **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to Google's and Microsoft's sign-in and storage.
-- **Tested on every change.** 92 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Tested on every change.** 98 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
