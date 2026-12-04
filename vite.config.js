@@ -30,11 +30,20 @@ function serviceWorkerScripts() {
 }
 
 /*
- * PDF.js reads its standard fonts and character maps from Secure Box's own address, only when a
- * PDF needs them: served from node_modules in development, copied to assets/pdfjs/ in the build.
+ * PDF.js reads its standard fonts, character maps and image decoders from Secure Box's own
+ * address, only when a PDF needs them: served from node_modules in development, copied to
+ * assets/pdfjs/ in the build. All the fonts and maps. Of the decoders, only the JavaScript forms
+ * of the two for JBIG2 and CCITT fax images (black-and-white scans) and JPEG 2000 images, with
+ * their licenses: the WebAssembly forms would need 'wasm-unsafe-eval' in the worker's CSP.
+ * scripts/check-build.mjs checks the build has every decoder PDF.js's workers ask for.
  */
-const PDF_DIRS = ['standard_fonts', 'cmaps'];
+const PDF_FILES = {
+  standard_fonts: null,
+  cmaps: null,
+  wasm: ['jbig2_nowasm_fallback.js', 'openjpeg_nowasm_fallback.js', 'LICENSE_JBIG2', 'LICENSE_PDFJS_JBIG2', 'LICENSE_OPENJPEG', 'LICENSE_PDFJS_OPENJPEG'],
+};
 const pdfDir = (dir) => fileURLToPath(new URL(`./node_modules/pdfjs-dist/${dir}/`, import.meta.url));
+const pdfFiles = (dir) => PDF_FILES[dir] ?? readdirSync(pdfDir(dir));
 
 function pdfAssets() {
   return {
@@ -42,21 +51,23 @@ function pdfAssets() {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const match = /^\/assets\/pdfjs\/([a-z_]+)\/([\w.-]+)$/.exec((req.url || '').split('?')[0]);
-        if (!match || !PDF_DIRS.includes(match[1])) return next();
-        const file = join(pdfDir(match[1]), match[2]);
-        if (!existsSync(file)) {
+        if (!match || !Object.hasOwn(PDF_FILES, match[1])) return next();
+        const [, dir, name] = match;
+        const file = join(pdfDir(dir), name);
+        if (!(PDF_FILES[dir] ? PDF_FILES[dir].includes(name) : existsSync(file))) {
           res.statusCode = 404;
           res.end();
           return undefined;
         }
-        res.setHeader('Content-Type', 'application/octet-stream');
+        // The decoders are modules the worker imports, which needs a JavaScript type.
+        res.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'application/octet-stream');
         res.end(readFileSync(file));
         return undefined;
       });
     },
     generateBundle() {
-      for (const dir of PDF_DIRS) {
-        for (const name of readdirSync(pdfDir(dir))) this.emitFile({ type: 'asset', fileName: `assets/pdfjs/${dir}/${name}`, source: readFileSync(join(pdfDir(dir), name)) });
+      for (const dir of Object.keys(PDF_FILES)) {
+        for (const name of pdfFiles(dir)) this.emitFile({ type: 'asset', fileName: `assets/pdfjs/${dir}/${name}`, source: readFileSync(join(pdfDir(dir), name)) });
       }
     },
   };
