@@ -55,10 +55,10 @@ android {
     namespace "io.github.cyberminddbs.securebox"
     defaultConfig {
         applicationId "io.github.cyberminddbs.securebox"
-        minSdkVersion 24
+        minSdkVersion 29
         targetSdkVersion 36
-        versionCode 3
-        versionName "1.0.2"
+        versionCode 4
+        versionName "1.0.3"
 
         // The name for the application
         resValue "string", "appName", twaManifest.name

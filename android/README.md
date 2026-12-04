@@ -34,9 +34,9 @@ in your cloud is the same vault in both.
 
 ## Getting started
 
-You need Android 7.0 or newer, Chrome, and an internet connection: the app loads from the website,
-even for a vault on your phone. A vault in your cloud uses your own Google or Microsoft account;
-there's no Secure Box account to make.
+You need Android 10 or newer, an up-to-date Chrome, and an internet connection: the app loads
+from the website, even for a vault on your phone. A vault in your cloud uses your own Google or
+Microsoft account; there's no Secure Box account to make.
 
 1. Open the app and, on the **Vault** tab, choose **Google Drive**, **OneDrive** or **This device**.
 2. **Create your master password.** Use 12 or more characters; a short sentence only you would
