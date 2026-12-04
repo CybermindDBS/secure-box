@@ -119,7 +119,10 @@ const SHORTCUTS = [
   ['Passwords', [
     ['N', 'New item'],
     ['↑ ↓', 'Previous or next item'],
-    ['Esc', 'Close the item'],
+    ['Space', 'Choose or unchoose'],
+    ['Ctrl A', 'Choose everything'],
+    ['Delete', 'Delete what’s chosen'],
+    ['Esc', 'Choose nothing, or close the item'],
   ]],
   ['Files', [
     ['U', 'Upload files'],

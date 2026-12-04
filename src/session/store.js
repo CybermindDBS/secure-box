@@ -60,6 +60,8 @@ export const state = {
   sync: 'idle', // 'idle' | 'saving' | 'syncing' | 'saved' | 'error'
   selectedId: null,
   query: '',
+  chosen: new Set(), // item ids chosen to delete together (Passwords' checkboxes)
+  chosenAnchor: null, // where a Shift-click range starts
   revealed: new Set(), // "itemId:field" shown in the clear
   pending: new Map(), // itemId -> what's happening to it ('saving', 'deleting')
   device: { busy: '', strays: [], protection: '' }, // this device's vault: the bar under the tabs

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { applyChange, collectTree, emptyVault, folderChain, makeFileEntry, makeFolder, mergeVaults, uniqueName, vaultIndex } from '../src/core/vault.js';
+import { applyChange, collectTree, emptyVault, folderChain, makeFileEntry, makeFolder, makeItem, mergeVaults, uniqueName, vaultIndex } from '../src/core/vault.js';
 
 // ---------------------------------------------------------------------------
 // The way changes were applied before, one whole pass over the vault per change: what
@@ -270,6 +270,39 @@ test('numbering picks up a number freed in the same batch, as before', () => {
   }
   const names = applyChange(start, { op: 'batch', changes: steps }).files.filter((f) => f.folder === docs.id).map((f) => f.name);
   assert.deepEqual(names.sort(), ['a (2).txt', 'a (3).txt', 'a (4).txt', 'a.txt']);
+});
+
+test('several passwords deleted in one save, also over what another device saved meanwhile', () => {
+  const [aws, github, codes, gmail, wifi, bank] = ['AWS', 'GitHub', 'GitHub codes', 'Gmail', 'Home Wi-Fi', 'Bank'].map((title) => makeItem({ type: title.includes(' ') ? 'note' : 'login', title, notes: `${title} notes` }));
+  const docs = makeFolder({ name: 'Docs' });
+  const start = applyChange(emptyVault(), { op: 'batch', changes: [...[aws, github, codes, gmail, wifi, bank].map((item) => ({ op: 'put', item })), { op: 'folder-put', folder: docs }] });
+  // Chosen in the list: GitHub, its codes and Home Wi-Fi.
+  const chosen = { op: 'batch', changes: [github, codes, wifi].map((it) => ({ op: 'delete', id: it.id })) };
+
+  const after = applyChange(start, chosen);
+  assert.deepEqual(after, reference(start, chosen));
+  assert.deepEqual(after.items.map((it) => it.title), ['AWS', 'Gmail', 'Bank'], 'the rest stay, in their order');
+  assert.equal(after.folders, start.folders, 'files and folders untouched');
+  assert.equal(after.files, start.files);
+
+  // Meanwhile, on another device: one of them deleted already, another edited, Gmail edited, one added.
+  const added = makeItem({ title: 'Netflix' });
+  const theirs = applyChange(start, {
+    op: 'batch',
+    changes: [
+      { op: 'delete', id: codes.id },
+      { op: 'item-update', item: { ...wifi, updated: wifi.updated + 1 }, fields: { notes: 'New router' } },
+      { op: 'item-update', item: { ...gmail, updated: gmail.updated + 1 }, fields: { username: 'jane@example.com' } },
+      { op: 'put', item: added },
+    ],
+  });
+  const replayed = applyChange(theirs, chosen); // what commit() does when another device saved first
+  assert.deepEqual(replayed, reference(theirs, chosen));
+  assert.deepEqual(replayed.items.map((it) => it.title), ['AWS', 'Gmail', 'Bank', 'Netflix'], 'what was chosen is gone, what was added stays');
+  assert.equal(replayed.items.find((it) => it.id === gmail.id).username, 'jane@example.com', 'their edit to one not chosen stays');
+
+  // Nothing of it left (deleted everywhere already): the same vault, so nothing to save.
+  assert.equal(applyChange(after, chosen), after);
 });
 
 test('lookups worked out once per vault match going through the whole vault', () => {
