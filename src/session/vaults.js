@@ -970,7 +970,7 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
     state.auth = null;
     state.identity = backend.identity;
   }
-  Object.assign(state, { provider, backend, keyringDoc, cipher, vault, rev, master, lastSync: Date.now(), selectedId: null, query: '' });
+  Object.assign(state, { provider, backend, keyringDoc, cipher, vault, rev, master, lastSync: Date.now(), selectedId: null, query: '', chosen: new Set(), chosenAnchor: null });
   state.masters.set(master.kid, { master, keyringDoc });
   state.kids = { ...state.kids, [provider]: master.kid };
   state.loaded = null;

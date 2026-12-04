@@ -4,7 +4,7 @@ import { hostnameOf, safeHref } from '../../core/vault.js';
 import { confirmDialog } from '../../session/bridge.js';
 import { syncLabel } from '../../session/cloud.js';
 import { formatDate, relativeTime } from '../../session/io.js';
-import { closeDetail, copyValue, deleteItem, exportCsv, importCsv, saveItem, selectItem, subtitleOf, toggleReveal, visibleItems } from '../../session/passwords.js';
+import { chooseAll, chooseNothing, chooseRange, chosenIds, closeDetail, copyValue, deleteChosen, deleteItem, exportCsv, importCsv, saveItem, selectItem, subtitleOf, toggleChosen, toggleReveal, visibleItems } from '../../session/passwords.js';
 import { pref, setPref } from '../../session/prefs.js';
 import { state } from '../../session/store.js';
 import { switchTitle } from '../../session/vaults.js';
@@ -45,17 +45,24 @@ export function SyncStatus() {
 // ---------------------------------------------------------------------------
 // The list
 // ---------------------------------------------------------------------------
-/** One entry: drawn again only when it, or whether it's open or busy, changes. */
-const ItemRow = memo(function ItemRow({ item, open, busy }) {
+const touchLike = (type) => type === 'touch' || type === 'pen';
+
+/** One entry: drawn again only when it, or whether it's open, chosen or busy, changes. */
+const ItemRow = memo(function ItemRow({ item, open, busy, chosen, events }) {
   return (
-    <li>
+    <li className={chosen ? 'is-chosen' : undefined}>
       <button
         type="button"
         className={`row${open ? ' is-selected' : ''}${busy ? ' is-pending' : ''}`}
         data-id={item.id}
         aria-current={open ? 'true' : undefined}
         aria-busy={busy ? 'true' : undefined}
-        onClick={() => selectItem(item.id)}
+        onPointerDown={(e) => events.pointerDown(e, item.id)}
+        onPointerMove={events.pointerMove}
+        onPointerUp={events.pointerUp}
+        onPointerCancel={events.pointerUp}
+        onContextMenu={events.contextMenu}
+        onClick={(e) => events.click(e, item.id)}
       >
         <Avatar item={item} />
         <span className="row-text">
@@ -64,20 +71,81 @@ const ItemRow = memo(function ItemRow({ item, open, busy }) {
         </span>
         {busy ? <Spinner small /> : null}
       </button>
+      {/* Over the icon: it shows when the row is pointed at, or while choosing. On a phone, a tap
+          on the icon chooses too. */}
+      <span className="row-check" role="checkbox" aria-checked={chosen} aria-label={`Choose ${item.title}`} onClick={() => events.check(item.id)}>
+        <span className="row-box">
+          <Icon name="check" size={14} />
+        </span>
+      </span>
     </li>
   );
 });
 
-function ItemList({ onNew }) {
+function ItemList({ items, choosing, onNew }) {
   const vault = useSession((s) => s.vault);
   const query = useSession((s) => s.query);
   const selectedId = useSession((s) => s.selectedId);
   const pending = useSession((s) => s.pending);
+  const chosen = useSession((s) => s.chosen);
   const switching = useSession((s) => Boolean(s.switching));
-  const items = useMemo(() => visibleItems(vault, query), [vault, query]);
   const listRef = useRef(null);
   // Thousands of entries (an import, say): drawn a batch at a time as the list is scrolled.
   const { count, more, sentinel, reveal } = useIncremental(items.length, { key: query, first: 100, step: 200 });
+  // What every row does with a pointer, made once: it reads what it needs when called, so choosing
+  // one more row doesn't redraw them all.
+  const press = useRef({ type: 'mouse', timer: 0, x: 0, y: 0, long: false });
+  const latest = useRef(choosing);
+  latest.current = choosing;
+  const events = useMemo(
+    () => ({
+      pointerDown(event, id) {
+        press.current.type = event.pointerType;
+        press.current.long = false;
+        if (!touchLike(event.pointerType)) return;
+        press.current.x = event.clientX;
+        press.current.y = event.clientY;
+        clearTimeout(press.current.timer);
+        // Long-press: start (or add to) choosing, as in Files.
+        press.current.timer = setTimeout(() => {
+          press.current.timer = 0;
+          press.current.long = true;
+          toggleChosen(id);
+          navigator.vibrate?.(12);
+        }, 450);
+      },
+      pointerMove(event) {
+        if (press.current.timer && Math.hypot(event.clientX - press.current.x, event.clientY - press.current.y) > 10) {
+          clearTimeout(press.current.timer);
+          press.current.timer = 0;
+        }
+      },
+      pointerUp() {
+        clearTimeout(press.current.timer);
+        press.current.timer = 0;
+      },
+      contextMenu(event) {
+        if (touchLike(press.current.type)) event.preventDefault(); // a long-press chooses instead of the browser's menu
+      },
+      click(event, id) {
+        if (event.detail === 0) return selectItem(id); // Enter on a row opens it
+        if (touchLike(press.current.type)) {
+          if (press.current.long) {
+            press.current.long = false;
+            return undefined;
+          }
+          // Choosing on a phone: taps add and remove; otherwise a tap opens.
+          return latest.current ? toggleChosen(id) : selectItem(id);
+        }
+        // A mouse: a click opens. Choosing is the checkbox's job, or Ctrl/⌘ and Shift's.
+        if (event.ctrlKey || event.metaKey) return toggleChosen(id);
+        if (event.shiftKey) return chooseRange(id);
+        return selectItem(id);
+      },
+      check: toggleChosen,
+    }),
+    [],
+  );
   useEffect(() => {
     if (!selectedId) return;
     const at = items.findIndex((it) => it.id === selectedId);
@@ -96,9 +164,17 @@ function ItemList({ onNew }) {
     <>
       <ul
         id="list"
-        className="list"
+        className={`list${choosing ? ' is-choosing' : ''}`}
         ref={listRef}
         onKeyDown={(event) => {
+          // Space chooses the row it's on, as in Files (Enter opens it).
+          if (event.key === ' ') {
+            const row = event.target.closest?.('[data-id]');
+            if (!row) return;
+            event.preventDefault();
+            toggleChosen(row.dataset.id);
+            return;
+          }
           if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
           event.preventDefault();
           const index = items.findIndex((it) => it.id === selectedId);
@@ -112,7 +188,7 @@ function ItemList({ onNew }) {
         }}
       >
         {(count < items.length ? items.slice(0, count) : items).map((item) => (
-          <ItemRow key={item.id} item={item} open={item.id === selectedId} busy={pending.get(item.id)} />
+          <ItemRow key={item.id} item={item} open={item.id === selectedId} busy={pending.get(item.id)} chosen={chosen.has(item.id)} events={events} />
         ))}
         {more ? <li ref={sentinel} className="list-more" aria-hidden="true" /> : null}
       </ul>
@@ -139,6 +215,34 @@ function ItemList({ onNew }) {
         </div>
       ) : null}
     </>
+  );
+}
+
+/** What's chosen, with Delete: a row of its own under the list's header, as in Files. */
+function ChosenBar({ items, count }) {
+  const chosen = useSession((s) => s.chosen);
+  const pending = useSession((s) => s.pending);
+  const all = count > 0 && count === items.length;
+  const box = useRef(null);
+  useEffect(() => {
+    if (box.current) box.current.indeterminate = count > 0 && !all;
+  }, [count, all]);
+  if (!count) return null;
+  const busy = items.some((it) => chosen.has(it.id) && pending.get(it.id));
+  return (
+    <div className="selection-bar" role="toolbar" aria-label="Chosen items">
+      <label className="select-all" title={all ? 'Choose nothing' : 'Choose every item in the list'}>
+        <input ref={box} type="checkbox" checked={all} onChange={() => (all ? chooseNothing() : chooseAll())} />
+        <span>{count} selected</span>
+      </label>
+      <button type="button" className="btn btn-ghost btn-sm btn-danger-ghost" disabled={busy} onClick={() => run(deleteChosen)}>
+        <Icon name="trash" size={16} />
+        <span>Delete</span>
+      </button>
+      <button type="button" className="icon-btn" aria-label="Choose nothing" title="Choose nothing (Esc)" onClick={chooseNothing}>
+        <Icon name="x" />
+      </button>
+    </div>
   );
 }
 
@@ -294,7 +398,7 @@ function NoteReader({ item, mono: initialMono, onClose }) {
   );
 }
 
-function ItemDetail({ onEdit }) {
+function ItemDetail({ chosenCount, onEdit }) {
   const vault = useSession((s) => s.vault);
   const selectedId = useSession((s) => s.selectedId);
   const pending = useSession((s) => s.pending);
@@ -314,8 +418,19 @@ function ItemDetail({ onEdit }) {
         <div className="empty-icon">
           <Icon name="lock" size={22} />
         </div>
-        <p className="empty-title">{vault?.items.length ? 'Select an item' : 'Passwords and notes you add show here'}</p>
-        <p>Everything is encrypted in this browser before it is saved.</p>
+        {chosenCount ? (
+          <>
+            <p className="empty-title">
+              {chosenCount} {chosenCount === 1 ? 'item' : 'items'} selected
+            </p>
+            <p>Delete {chosenCount === 1 ? 'it' : 'them'} with the bar above the list, or choose more.</p>
+          </>
+        ) : (
+          <>
+            <p className="empty-title">{vault?.items.length ? 'Select an item' : 'Passwords and notes you add show here'}</p>
+            <p>Everything is encrypted in this browser before it is saved.</p>
+          </>
+        )}
       </div>
     );
   }
@@ -571,7 +686,11 @@ function ItemEditor({ item, onClose }) {
 // ---------------------------------------------------------------------------
 export function PasswordsView() {
   useVersion();
+  const vault = useSession((s) => s.vault);
+  const query = useSession((s) => s.query);
   const [editing, setEditing] = useState(null); // null, 'new' or the item
+  const items = useMemo(() => visibleItems(vault, query), [vault, query]);
+  const chosenCount = state.chosen.size ? chosenIds(items).length : 0;
   const selected = Boolean(state.selectedId && state.vault?.items.some((it) => it.id === state.selectedId));
   useEffect(() => {
     const open = () => setEditing('new');
@@ -582,35 +701,39 @@ export function PasswordsView() {
   return (
     <div id="passwords-view" className={`layout${selected ? ' show-detail' : ''}`}>
       <section className="list-pane" aria-label="Vault items">
-        <div className="list-head">
-          <span id="count">{state.switching ? '' : state.query ? `${visibleItems().length} of ${state.vault.items.length}` : `${state.vault.items.length} ${state.vault.items.length === 1 ? 'item' : 'items'}`}</span>
-          <SyncStatus />
-          <div className="list-tools">
-            <Menu
-              label="Import or export passwords"
-              button={(props) => (
-                <button {...props} type="button" className="icon-btn" aria-label="Import or export passwords" title="Import or export passwords">
-                  <Icon name="more" />
-                </button>
-              )}
-            >
-              <MenuItem icon={<Icon name="upload" />} onSelect={() => run(importCsv)}>
-                Import passwords (CSV)…
-              </MenuItem>
-              <MenuItem icon={<Icon name="download" />} onSelect={() => run(exportCsv)}>
-                Export passwords (CSV)…
-              </MenuItem>
-            </Menu>
-            <button type="button" className="btn btn-primary btn-sm" title="New item (N)" onClick={() => setEditing('new')}>
-              <Icon name="plus" size={16} />
-              <span>New</span>
-            </button>
+        {/* The header and, while choosing, the bar under it: both stay put as the list scrolls. */}
+        <div className="list-top">
+          <div className="list-head">
+            <span id="count">{state.switching ? '' : state.query ? `${items.length} of ${state.vault.items.length}` : `${state.vault.items.length} ${state.vault.items.length === 1 ? 'item' : 'items'}`}</span>
+            <SyncStatus />
+            <div className="list-tools">
+              <Menu
+                label="Import or export passwords"
+                button={(props) => (
+                  <button {...props} type="button" className="icon-btn" aria-label="Import or export passwords" title="Import or export passwords">
+                    <Icon name="more" />
+                  </button>
+                )}
+              >
+                <MenuItem icon={<Icon name="upload" />} onSelect={() => run(importCsv)}>
+                  Import passwords (CSV)…
+                </MenuItem>
+                <MenuItem icon={<Icon name="download" />} onSelect={() => run(exportCsv)}>
+                  Export passwords (CSV)…
+                </MenuItem>
+              </Menu>
+              <button type="button" className="btn btn-primary btn-sm" title="New item (N)" onClick={() => setEditing('new')}>
+                <Icon name="plus" size={16} />
+                <span>New</span>
+              </button>
+            </div>
           </div>
+          <ChosenBar items={items} count={chosenCount} />
         </div>
-        <ItemList onNew={() => setEditing('new')} />
+        <ItemList items={items} choosing={chosenCount > 0} onNew={() => setEditing('new')} />
       </section>
       <section id="detail" className="detail-pane" aria-label="Item details">
-        <ItemDetail onEdit={(item) => setEditing(item)} />
+        <ItemDetail chosenCount={chosenCount} onEdit={(item) => setEditing(item)} />
       </section>
       {editing ? <ItemEditor item={editing === 'new' ? null : editing} onClose={() => setEditing(null)} /> : null}
     </div>

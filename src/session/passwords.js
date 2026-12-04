@@ -53,8 +53,45 @@ export function closeDetail() {
 
 export function setQuery(query) {
   state.query = query;
+  // Only what's still in the list stays chosen, so a delete never reaches anything out of sight.
+  if (state.chosen.size) {
+    const shown = new Set(visibleItems().map((it) => it.id));
+    state.chosen = new Set([...state.chosen].filter((id) => shown.has(id)));
+  }
   publish();
 }
+
+// ===========================================================================
+// Choosing several items, to delete them together
+// ===========================================================================
+/** The chosen items the list shows, in its order (one deleted on another device drops out). */
+export const chosenIds = (items = visibleItems()) => (state.chosen.size ? items.filter((it) => state.chosen.has(it.id)).map((it) => it.id) : []);
+
+const setChosen = (ids, anchor = state.chosenAnchor) => {
+  state.chosen = new Set(ids);
+  state.chosenAnchor = anchor;
+  publish();
+};
+
+export function toggleChosen(id) {
+  const next = new Set(state.chosen);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  setChosen(next, id);
+}
+
+/** Shift-click: every item from the last one chosen (or the open one) to `id`, in the list's order. */
+export function chooseRange(id) {
+  const order = visibleItems().map((it) => it.id);
+  const from = state.chosenAnchor ?? state.selectedId ?? id;
+  const a = order.indexOf(from);
+  const b = order.indexOf(id);
+  if (a < 0 || b < 0) return setChosen([id], id);
+  return setChosen(order.slice(Math.min(a, b), Math.max(a, b) + 1), from);
+}
+
+export const chooseAll = () => setChosen(visibleItems().map((it) => it.id));
+export const chooseNothing = () => setChosen([], null);
 
 /** Shows or hides one secret field ("itemId:field"). */
 export function toggleReveal(key) {
@@ -74,10 +111,13 @@ export async function copyValue(value, label, sensitive) {
   }
 }
 
-const setPending = (id, what) => {
+/** Marks one item, or several, as being saved or deleted (`what`), or as done (null). */
+const setPending = (ids, what) => {
   const next = new Map(state.pending);
-  if (what) next.set(id, what);
-  else next.delete(id);
+  for (const id of [].concat(ids)) {
+    if (what) next.set(id, what);
+    else next.delete(id);
+  }
   state.pending = next;
   publish();
 };
@@ -116,12 +156,36 @@ export async function deleteItem(item) {
     await ensureDrive();
     await commit({ op: 'delete', id: item.id });
     if (state.selectedId === item.id) state.selectedId = null;
+    if (state.chosen.has(item.id)) state.chosen = new Set([...state.chosen].filter((id) => id !== item.id));
     publish();
     toast('Item deleted');
   } catch (err) {
     toast(describeSaveError(err), 'error');
   } finally {
     setPending(item.id, null);
+  }
+}
+
+/** Deletes the chosen items, after asking, in one save. */
+export async function deleteChosen() {
+  const ids = chosenIds();
+  if (!ids.length || ids.some((id) => state.pending.get(id))) return;
+  if (ids.length === 1) return deleteItem(state.vault.items.find((it) => it.id === ids[0]));
+  const ok = await confirmDialog({ title: `Delete ${ids.length} items?`, message: 'They will be removed from your vault on every device.', confirmLabel: 'Delete', danger: true });
+  if (!ok) return;
+  setPending(ids, 'deleting');
+  try {
+    await ensureDrive();
+    await commit({ op: 'batch', changes: ids.map((id) => ({ op: 'delete', id })) });
+    const gone = new Set(ids);
+    if (gone.has(state.selectedId)) state.selectedId = null;
+    state.chosen = new Set([...state.chosen].filter((id) => !gone.has(id)));
+    publish();
+    toast(`${ids.length} items deleted`);
+  } catch (err) {
+    toast(describeSaveError(err), 'error');
+  } finally {
+    setPending(ids, null);
   }
 }
 

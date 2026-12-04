@@ -19,4 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
+          cache: npm
+      # The locked dependencies, without their install scripts: the PDF.js tests read pdfjs-dist's
+      # builds from node_modules.
+      - run: npm ci --ignore-scripts
       - run: npm test

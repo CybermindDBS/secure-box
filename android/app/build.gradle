@@ -55,10 +55,10 @@ android {
     namespace "io.github.cyberminddbs.securebox"
     defaultConfig {
         applicationId "io.github.cyberminddbs.securebox"
-        minSdkVersion 24
+        minSdkVersion 29
         targetSdkVersion 36
-        versionCode 3
-        versionName "1.0.2"
+        versionCode 5
+        versionName "1.0.4"
 
         // The name for the application
         resValue "string", "appName", twaManifest.name
@@ -162,6 +162,10 @@ android {
     buildTypes {
         release {
             minifyEnabled true
+            // R8 with its optimisations on (AGP's default rules file, proguard-android.txt, turns
+            // them off) and unused resources removed, as Google Play recommends.
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
             if (System.getenv('SECURE_BOX_KEYSTORE')) signingConfig signingConfigs.release
         }
     }

@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { flushSync } from 'react-dom';
 import { ask, setTransitionRunner } from '../session/bridge.js';
 import { files } from '../session/files.js';
-import { closeDetail, moveSelection } from '../session/passwords.js';
+import { chooseAll, chooseNothing, chosenIds, closeDetail, deleteChosen, moveSelection } from '../session/passwords.js';
 import { state } from '../session/store.js';
 import { DialogHost } from './dialogs/DialogHost.jsx';
 import { Toasts } from './common/Toasts.jsx';
@@ -16,6 +16,7 @@ import { PasswordsView } from './passwords/PasswordsView.jsx';
 import { DeviceBar } from './shell/DeviceBar.jsx';
 import { TopBar } from './shell/TopBar.jsx';
 import { ToolsView } from './tools/ToolsView.jsx';
+import { run } from './run.js';
 
 // Cross-fades: a View Transition around a synchronous render of the new state.
 setTransitionRunner((update) => {
@@ -44,7 +45,13 @@ function useShortcuts() {
       if (event.key.toLowerCase() === 'n') {
         event.preventDefault();
         window.dispatchEvent(new Event('secure-box:new-item'));
-      } else if (event.key === 'Escape' && state.selectedId) closeDetail();
+      } else if (event.key === 'Escape' && chosenIds().length) chooseNothing();
+      else if (event.key === 'Escape' && state.selectedId) closeDetail();
+      else if (event.key === 'Delete' && chosenIds().length) run(deleteChosen);
+    } else if (state.section === 'passwords' && !typing && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a' && !event.target.closest?.('#detail')) {
+      // Every item in the list; in the open item, Ctrl/⌘+A still selects its text.
+      event.preventDefault();
+      chooseAll();
     } else if (state.section === 'files') files.key?.(event, { typing, plain });
   }, []);
   // Arrow keys in the search field move through the password list.

@@ -493,3 +493,45 @@
     font-size: 22px;
   }
 }
+
+/* A browser too old for Secure Box: public/assets/browser-check.js shows this card in place of
+   the app. Plain CSS only (old browsers drop what they don't know, such as :has()). */
+[data-too-old] #root {
+  display: none;
+}
+
+.too-old {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100%;
+  padding: 28px 16px;
+  background: radial-gradient(1100px 520px at 50% -12%, var(--glow), transparent 62%), var(--bg);
+}
+
+.too-old-card {
+  width: 100%;
+  max-width: 440px;
+}
+
+.too-old-logo {
+  display: block;
+  width: 48px;
+  height: 48px;
+  margin-bottom: 18px;
+}
+
+.too-old-how {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+@media (max-width: 760px) {
+  .too-old {
+    padding: 12px 12px 24px;
+  }
+}

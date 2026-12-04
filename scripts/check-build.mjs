@@ -3,6 +3,8 @@
 //   directives a <meta> can't hold), and has no inline scripts, styles or style attributes;
 // - every script and stylesheet it names exists, and is a file of the right kind;
 // - the service worker and the classic scripts it imports are there, unhashed;
+// - every image decoder PDF.js's workers import by name is there, and the workers' CSP lets
+//   them import it and fetch fonts and character maps;
 // - experiments (src/experiments.js) are left out of a production build, and are in an
 //   experimental one (node scripts/check-build.mjs --experimental);
 // - the privacy page is a plain page: no scripts, nothing inline, its own strict policy;
@@ -63,6 +65,20 @@ const sw = existsSync(join(dist, 'sw.js')) ? readFileSync(join(dist, 'sw.js'), '
 for (const [, list] of sw.matchAll(/importScripts\(([^)]*)\)/g)) {
   for (const [, path] of list.matchAll(/'([^']+)'/g)) if (!existsSync(join(dist, path))) fail(`sw.js imports a missing file: ${path}`);
 }
+
+// PDF.js's workers (newest and legacy) import their decoders for JBIG2, CCITT fax and JPEG 2000
+// images by name from assets/pdfjs/wasm/, and fetch fonts and character maps themselves.
+const pdfWorkers = readdirSync(join(dist, 'assets')).filter((name) => /^pdf.*worker.*\.m?js$/.test(name));
+const decoders = new Set();
+for (const name of pdfWorkers) {
+  for (const [, file] of readFileSync(join(dist, 'assets', name), 'utf8').matchAll(/_noWasmFilename\s*=\s*["'`]([^"'`]+)["'`]/g)) decoders.add(file);
+}
+if (pdfWorkers.length !== 2) fail(`Expected PDF.js's two workers in assets/, found: ${pdfWorkers.join(', ') || 'none'}.`);
+else if (!decoders.size) fail("PDF.js's workers name no image decoders (_noWasmFilename): see how this PDF.js loads them.");
+for (const file of decoders) if (!existsSync(join(dist, 'assets', 'pdfjs', 'wasm', file))) fail(`PDF.js's workers import assets/pdfjs/wasm/${file}, which the build doesn't have (PDF_FILES in vite.config.js).`);
+const workerRule = firebase.hosting.headers.find((rule) => rule.regex && pdfWorkers.every((name) => new RegExp(rule.regex).test(`/assets/${name}`)));
+const workerCsp = workerRule?.headers.find((h) => h.key === 'Content-Security-Policy')?.value || '';
+if (!/script-src 'self'(;|$)/.test(workerCsp) || !/connect-src 'self'(;|$)/.test(workerCsp)) fail("firebase.json must send PDF.js's workers a CSP with script-src 'self' (to import the decoders) and connect-src 'self' (to fetch fonts and character maps).");
 
 // The privacy page: no scripts at all, nothing inline, and the policy firebase.json sends it.
 const privacyFile = join(dist, 'privacy.html');
@@ -127,4 +143,4 @@ if (problems.length) {
   console.error(`Build check failed:\n- ${problems.join('\n- ')}`);
   process.exit(1);
 }
-console.log(`Build check passed: same CSP as firebase.json, nothing inline, every file present, ${experimental ? 'experiments on (experimental build)' : 'no experiments'}${androidApp}.`);
+console.log(`Build check passed: same CSP as firebase.json, nothing inline, every file present (PDF.js image decoders: ${[...decoders].join(', ')}), ${experimental ? 'experiments on (experimental build)' : 'no experiments'}${androidApp}.`);

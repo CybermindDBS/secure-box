@@ -3056,7 +3056,7 @@ a.menu-item {
   .files-tools {
     flex-wrap: nowrap;
     justify-content: flex-end;
-    gap: 2px;
+    gap: 8px; /* as on a computer */
     margin-left: 0;
   }
 

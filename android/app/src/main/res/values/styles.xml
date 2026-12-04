@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The launcher's own window, which shows the splash screen: transparent like Bubblewrap's
+         Theme.Translucent.NoTitleBar, with dark status and navigation bar icons on the light
+         splash (light ones in values-night). The browser helper library draws the splash
+         edge-to-edge and colours the bars, but leaves their icons to the theme, whose default is
+         light icons: on the light splash the clock and battery vanished until the page showed. -->
+    <style name="LauncherTheme" parent="@android:style/Theme.Translucent.NoTitleBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>
