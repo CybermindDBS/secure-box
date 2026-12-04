@@ -6,6 +6,8 @@ if (window.top !== window.self) {
   document.documentElement.replaceChildren();
   throw new Error('Secure Box refuses to run inside a frame.');
 }
+// Too old a browser: public/assets/browser-check.js (run just before) shows how to update it instead.
+if (document.documentElement.hasAttribute('data-too-old')) throw new Error('This browser is too old for Secure Box.');
 // A sign-in pop-up lands here: hand the tokens to the Secure Box tab and close.
 if (isAuthPopupReturn()) {
   relayAuthPopupReturn();
