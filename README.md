@@ -6,7 +6,7 @@
 
 **Your passwords, notes and files, encrypted in your browser and kept where you choose:<br>your own Google Drive, your OneDrive, or only on your device.**
 
-[**Open Secure Box**](https://box-6sd93.web.app) · [Try the demo](https://box-6sd93.web.app/?demo) · [Why you can trust it](#why-you-can-trust-it) · [Privacy](https://box-6sd93.web.app/privacy.html) · [Run your own copy](#run-your-own-copy)
+[**Open Secure Box**](https://box-6sd93.web.app) · [Try the demo](https://box-6sd93.web.app/?demo) · [How secure it is](#how-secure-it-is) · [Why you can trust it](#why-you-can-trust-it) · [Privacy](https://box-6sd93.web.app/privacy.html) · [Run your own copy](#run-your-own-copy)
 
 [![Tests](https://github.com/CybermindDBS/secure-box/actions/workflows/test.yml/badge.svg)](https://github.com/CybermindDBS/secure-box/actions/workflows/test.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
@@ -21,13 +21,26 @@ Secure Box is a free, open-source password manager and encrypted file vault that
 
 The [demo](https://box-6sd93.web.app/?demo) opens a vault of sample data that lives only in your browser tab: nothing to sign up for, nothing stored.
 
+## How secure it is
+
+Someone who gets hold of your vault's files, from your cloud, your device or anywhere else, can't read any of it without your master password or your Emergency Kit.
+
+- **Standard, proven cryptography.** Your browser's own WebCrypto does all of it, with no home-made ciphers: AES-256-GCM for your passwords, notes, file names, folders and every file (each file with a key of its own).
+- **Slow to guess.** Your master password is stretched with PBKDF2-SHA-256 at 600,000 rounds, the count [OWASP recommends](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#pbkdf2), so every guess costs an attacker real work.
+- **Tamper-evident.** Every file and every save is authenticated. A piece that was changed, swapped, cut short or reordered is refused, never shown.
+- **Nothing to break into.** There's no Secure Box server, so there's no account database to steal. Your vault sits in your own cloud, behind your own sign-in, or only on your device.
+- **Secrets don't linger.** Keys and decrypted data are wiped from memory as soon as they've been used. While it's unlocked, Secure Box keeps only the open vault, its key and what you've opened.
+- **Locking clears everything.** Secure Box locks after 10 minutes without activity and after 8 hours in any case, or when you choose **Lock**. Every window locks together: nothing stays on the screen, and keys and secrets leave memory right away (a save already on its way gets up to 4 seconds to finish first).
+
+The details are under [Security model](#security-model).
+
 ## Why you can trust it
 
 - **Every line is open.** The whole app is in this repository, under the GNU AGPL v3. There's no hidden server code, because there is no server.
-- **Only you hold the key.** Your master password never leaves your device. Encryption happens in your browser, with its built-in WebCrypto: AES-256-GCM, and keys stretched with PBKDF2 (600,000 rounds).
+- **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
 - **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to Google's and Microsoft's sign-in and storage.
-- **Tested on every change.** 106 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Tested on every change.** 119 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
@@ -56,9 +69,9 @@ You don't have to take anyone's word for this:
 
 **Passwords and notes**
 - Logins and secure notes, with a password generator.
-- Copy buttons that clear the clipboard after 30 seconds.
+- Copy buttons that clear the clipboard after 30 seconds, and when Secure Box locks.
 - Select several and delete them together.
-- Import and export CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others.
+- Export your passwords and notes protected with your master password, or as a CSV. Import CSVs from Chrome, Firefox, Bitwarden, 1Password, LastPass and others.
 
 **Files**
 - Upload files and whole folders, organise them in folders, and search across all of them.
@@ -117,7 +130,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - **Emergency Kit.** A random 256-bit recovery key that can also unlock the master key. Making a new kit stops the old one from working.
 - **Vault.** Encrypted with AES-256-GCM. Every save uses a brand-new key, derived from the master key with HKDF and a fresh salt, and its size is padded with the Padmé scheme, so the file size gives little away.
 - **Files.** Every file gets its own random 256-bit key, kept only inside the encrypted vault. Files are encrypted in 1 MiB chunks with the same streaming scheme as Google's Tink library, so tampering, truncation, reordering or swapping is detected. Sizes are padded (at most about 12% extra). Photo and video thumbnails are made on your device and encrypted inside the same file.
-- **`.sbox` files and messages.** Each gets its own random key, kept in locked copies: one for your account (derived from your master key), and one for a sharing password (PBKDF2, with a salt of its own for every file). The name, size and date are encrypted inside.
+- **`.sbox` files and messages.** Each gets its own random key, kept in locked copies: one for your account (derived from your master key), and one for a sharing password (PBKDF2, with a salt of its own for every file). The name, size and date are encrypted inside. Exported passwords are an `.sbox` file too, holding a CSV, with your master password as its sharing password.
 
 <details>
 <summary><b>More detail:</b> the key ring, saving from several devices, streaming, what runs where</summary>
@@ -151,9 +164,13 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 ### Sessions
 
-- Auto-lock after 10 minutes without activity, and after 8 hours in any case. Locking reloads the page, which drops every key and secret from memory. Copied passwords are cleared from the clipboard after 30 seconds.
+- Auto-lock after 10 minutes without activity, and after 8 hours in any case.
+- **A lock takes effect at once.** Before anything is waited for, the vault, open files and thumbnails leave the screen, the page lets go of what it decrypted, and the service worker drops its keys and stops whatever it's decrypting (playback, downloads). Only a save still on its way keeps the vault and its key, for up to 4 seconds, so a change isn't lost. Then the page reloads, which drops whatever is left.
+- **Secrets are wiped right after use.** Key bytes, password bytes and the decrypted bytes of the vault and of messages are overwritten with zeros as soon as they've been used, instead of waiting in memory for the garbage collector. Open files and thumbnails stay until Secure Box locks. Passwords typed into Encrypt & decrypt or Move or copy are cleared once used, and passwords shown in the clear are hidden again when you leave the Passwords tab.
+- A page your browser keeps in its back/forward cache (you went on to another site in the same tab) lets go of the vault at once, and reloads if you come back to it.
+- Copied passwords are cleared from the clipboard after 30 seconds, and when Secure Box locks. Only a window in front can clear the clipboard, so if none is, the next Secure Box window to come to the front does.
 - Secure Box windows in one browser share a single unlocked session. The key passes between them in memory only, over a channel only Secure Box's own pages can use, and locking one locks them all.
-- Uploads, downloads and work on a vault (a move, a backup) hold the automatic lock until they finish. **Lock** asks first while anything is unfinished.
+- **Work under way holds the automatic lock** until it finishes, in any window: uploads and downloads, moving or copying a vault, backing up, restoring or deleting the vault on this device, exporting or importing passwords, and Encrypt & decrypt. **Lock** asks first, and says what it would stop. Paused uploads, unsaved changes and questions waiting for you don't hold it, and work that makes no progress for two minutes stops counting.
 
 ### Who can see what
 
@@ -165,6 +182,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - **Without your master password *and* your Emergency Kit, your data is gone.** Nobody can recover it, including you. Keep the kit offline, never in your cloud or your email.
 - Use a strong master password, and protect your Google or Microsoft account with two-step verification. An attacker needs both.
 - Like any web app, Secure Box can't protect you from malware on your device or a malicious browser extension.
+- A web page can't overwrite text once it's made, or memory the browser has already freed. Secure Box wipes what it can and lets go of the rest, which the browser reclaims later.
 - A hosted copy runs the code deployed to it. If you'd rather not trust the people hosting it, [run your own copy](#run-your-own-copy) from this repository.
 - Google sign-in uses Google's OpenID Connect *implicit* flow, which needs no Google script in the page. Google still documents it, and its own browser library uses it too. If Google ever retires it, only [`google.js`](src/core/google.js) needs to change.
 - What Secure Box can see in your cloud is tied to its Google Cloud project and Microsoft app registration. If either ever changes, Secure Box brings your vault over from the old one, or takes it back from your cloud's own download ([Recovery](#recovery)).
@@ -213,9 +231,10 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 ### Passwords
 
 - Logins and secure notes, with a password generator. **New** is at the top of the list.
-- Copy buttons that clear the clipboard after 30 seconds.
+- Copy buttons that clear the clipboard after 30 seconds, and when Secure Box locks.
 - **Select** several to delete them together: point at an item and tick the checkbox in place of its icon, or <kbd>Ctrl</kbd>/<kbd>⌘</kbd>-click or <kbd>Shift</kbd>-click (on a phone, long-press one or tap its icon, then tap more). **Delete** in the bar above the list removes them all in one save.
-- Import and export CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others, from the **⋯** button at the top of the list.
+- **⋯ → Export passwords…** (the **⋯** button at the top of the list) saves every item, once you've entered your master password. **Protected with your master password** (the default) makes an `.sbox` file that this vault opens without asking, and another vault opens with the master password it was exported with. **Plain text (.csv)** makes a CSV for another password manager: delete it once you're done.
+- **⋯ → Import passwords…** takes a CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others, or passwords exported from Secure Box.
 
 ### Files
 
@@ -250,6 +269,7 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 - **Who can open it.** With a vault open, you can, with your master password, and you can add a **sharing password** for someone else. With no vault open, a password is required. Generate one with a click, and send it separately from the files.
 - **Hide file names** (on by default) gives each `.sbox` a random name.
 - **Text:** switch to **Text** to turn a message into a block you can paste anywhere, or to read one.
+- **Exported passwords** open here too, back into a CSV: with your vault, or with the master password they were exported with.
 - **Key ring backup** (**⋯ → Key ring backup**) opens your `.sbox` files and messages on any device, together with your master password or Emergency Kit.
 
 ### Keys and menu
@@ -419,7 +439,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 106 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, the one vault format and how each place finds its files (against stand-ins for Google Drive and OneDrive), saves that cross on Google Drive, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs 119 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive and OneDrive), saves that cross on Google Drive, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 
@@ -463,6 +483,7 @@ src/
     transfer.js         moving a vault: what a place holds, copying encrypted files, reading back
     retry.js            uploads survive a passing failure: retry, then resume where it got to
     localbox.js         .sbox format: account and password key copies, folder boxes, ZIP reading
+    exportbox.js        exported passwords: a CSV in an .sbox file, locked with the master password
     localstore.js       the vault on this device: a chosen folder (or, as an experiment, the browser's storage), backups
     textbox.js          encrypted text messages
     readers.js          Word/Excel/PowerPoint/OpenDocument/EPUB/RTF/Markdown/CSV/text, as plain data
@@ -470,7 +491,8 @@ src/
     filetypes.js, thumbs.js, zip.js, xml.js, demo.js
   session/              the app's logic, no React: what's open, unlocking, switching, saving
     vaults.js           the Vault tab's steps, unlock, create, adopt, Emergency Kit, recovery, switching
-    cloud.js            saving and syncing, Reconnect, auto-lock, locking every window
+    cloud.js            saving and syncing, Reconnect, auto-lock and what holds it, locking every window at once
+    work.js             downloads, exports and imports under way, which hold the automatic lock
     device.js           the vault on this device: making, opening, backups, moving, deleting
     migrate.js          Move or copy this vault: looking at a place, copying, combining
     bringover.js        a vault brought over from Secure Box's previous connection to a cloud
@@ -479,7 +501,7 @@ src/
     files.js            folders, choosing, uploads (parallel, batched), downloads, deletes
     thumbs.js           thumbnails in the Files tab: loaded for what's in view, a few at a time
     tools.js            Encrypt & decrypt: .sbox files and messages, with or without a vault
-    passwords.js        items, CSV, master password, Emergency Kit, key ring backup
+    passwords.js        items, export and import, master password, Emergency Kit, key ring backup
     windows.js, nav.js, prefs.js, memory.js, places.js, bridge.js, store.js, io.js, viewer.js
   ui/                   React components: shell, home (the Vault tab), passwords, files, viewer,
                         tools, dialogs (Move or copy among them), common
