@@ -1,8 +1,8 @@
 /**
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
- * was backed up, why the last window locked. Nothing secret. The demo keeps its own copy, so
- * trying it never changes what the real app opens.
+ * was backed up, why the last window locked, that a copied password is still on the clipboard.
+ * Nothing secret. The demo keeps its own copy, so trying it never changes what the real app opens.
  */
 import { BROWSER_VAULT } from '../experiments.js';
 import { DEMO } from './store.js';
@@ -15,6 +15,7 @@ const KEYS = {
   lockedAt: `${ns}lockedAt`, // last lock in any window
   keyrings: `${ns}keyrings`, // { kid: { revision, changedAt } }: when a master password last changed (#19)
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
+  clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   hint: (provider) => `secure-box.loginHint.${provider === 'microsoft' ? 'microsoft' : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
@@ -120,6 +121,14 @@ export function takeLockReason() {
   return reason || null;
 }
 export const setLockReason = (reason) => write(sessionStorage, KEYS.lockReason, reason);
+
+// A password copied to the clipboard and not wiped yet: when it's due to be (0: at once, after a
+// lock), so that any Secure Box window can wipe it. The password itself is never written here.
+export function secretOnClipboard() {
+  const at = readText(localStorage, KEYS.clipboard);
+  return at === '' ? null : Number(at) || 0;
+}
+export const noteSecretOnClipboard = (until) => write(localStorage, KEYS.clipboard, until === null ? null : String(until));
 
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;

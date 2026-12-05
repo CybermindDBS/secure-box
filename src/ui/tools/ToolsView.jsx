@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from 'react';
+import { EXPORT_KIND } from '../../core/exportbox.js';
 import { BOX_EXTENSION } from '../../core/localbox.js';
 import { toast } from '../../session/bridge.js';
 import { copyText, pickFile, pickFiles } from '../../session/io.js';
@@ -319,6 +320,8 @@ function OpenSection() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const statuses = useMemo(() => boxes.map((b) => boxStatus(b, backup)), [boxes, backup, version]);
   const needsPassword = statuses.some((s) => s.needs === 'password');
+  // Exported passwords open with the master password they were exported with.
+  const exportsOnly = boxes.every((b, i) => statuses[i].needs !== 'password' || b.box?.header.kind === EXPORT_KIND);
   const needsVault = statuses.some((s) => s.needs === 'vault');
   const ready = boxes.filter((b) => b.box).length;
   // Nothing here can open yet (every file needs a vault that isn't open): the button waits.
@@ -335,7 +338,9 @@ function OpenSection() {
         </h3>
       </header>
       <BoxList boxes={boxes} statuses={statuses} busy={busy} />
-      {needsPassword ? <PasswordInput id="box-open-password" label="The file’s password" value={password} onChange={setPassword} onEnter={go} mono /> : null}
+      {needsPassword ? (
+        <PasswordInput id="box-open-password" label={exportsOnly ? 'The master password it was exported with' : 'The file’s password'} value={password} onChange={setPassword} onEnter={go} mono={!exportsOnly} />
+      ) : null}
       {needsVault && !backup ? (
         <div className="tool-callout">
           <Icon name="vault" size={18} />
@@ -446,6 +451,7 @@ function TextTool() {
   const textMode = useStore(toolsStore, (s) => s.textMode);
   const out = useStore(toolsStore, (s) => s.textOut);
   const secret = useStore(toolsStore, (s) => s.textOutSecret);
+  const shared = useStore(toolsStore, (s) => s.textOutShared);
   const error = useStore(toolsStore, (s) => s.textError);
   const errorCode = useStore(toolsStore, (s) => s.textErrorCode);
   const busy = useStore(toolsStore, (s) => s.busy === 'text');
@@ -457,7 +463,15 @@ function TextTool() {
   const [openPassword, setOpenPassword] = useState('');
   const encrypt = textMode === 'encrypt';
   const status = !encrypt ? messageStatus(text) : null;
-  const go = () => run(() => runText(encrypt ? { password, confirm, share } : { password: openPassword }));
+  const go = () =>
+    run(async () => {
+      // Once used, the passwords typed here go: the tab stays in the page while you're elsewhere.
+      if (await runText(encrypt ? { password, confirm, share } : { password: openPassword })) {
+        setPassword('');
+        setConfirm('');
+        setOpenPassword('');
+      }
+    });
   return (
     <div className="tool">
       <Segmented
@@ -559,7 +573,7 @@ function TextTool() {
           </header>
           <textarea className={`input textarea text-area${secret ? '' : ' mono'}`} rows={secret ? 6 : 8} readOnly spellCheck={false} aria-label="Result" value={out} />
           <p className="tool-note">
-            {secret ? 'Copies are cleared from the clipboard after 30 seconds.' : password && (share || !unlocked) ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
+            {secret ? 'Copies are cleared from the clipboard after 30 seconds.' : shared ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
           </p>
           <button type="button" className="link-btn tool-clear" onClick={startOverText}>
             Start over
@@ -573,6 +587,7 @@ function TextTool() {
 /** The Encrypt & decrypt tab: the same with or without a vault. */
 export function ToolsView() {
   const mode = useStore(toolsStore, (s) => s.mode);
+  const cleared = useStore(toolsStore, (s) => s.cleared || 0); // cleared after a while: the forms start empty
   const unlocked = useSession((s) => s.unlocked);
   return (
     <div className="tools">
@@ -596,7 +611,7 @@ export function ToolsView() {
             ]}
           />
         </header>
-        {mode === 'files' ? <FileTool /> : <TextTool />}
+        {mode === 'files' ? <FileTool key={cleared} /> : <TextTool key={cleared} />}
       </div>
     </div>
   );

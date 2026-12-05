@@ -4,14 +4,19 @@
  * a fresh cloud token reaches every window, and activity anywhere keeps them all unlocked. Only
  * pages from Secure Box's own address can join, and the demo has a channel of its own.
  */
-import { idleLimit, lastActive, lock, noteActivity, sessionLimit, syncNow, tokenFromElsewhere } from './cloud.js';
-import { files } from './files.js';
+import { wipe } from '../core/crypto.js';
+import { idleLimit, lastActive, lock, noteActivity, sessionLimit, syncNow, tokenFromElsewhere, workHere } from './cloud.js';
 import { lockedAt, lockedAtKey } from './memory.js';
 import { isDevice } from './places.js';
 import { DEMO, state } from './store.js';
 import { joinOtherWindow, refreshKeyringFromElsewhere } from './vaults.js';
 
 export const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(DEMO ? 'secure-box-session-demo' : 'secure-box-session') : null;
+
+// Every window hears every offer of a session, master key included. The requests this window is
+// waiting on: an offer for any other one isn't for this window, and its key is wiped at once.
+const asked = new Set();
+const dropSession = (session) => wipe(session?.master?.key);
 
 /** What an unlocked window hands to a new one. */
 export function sessionToShare() {
@@ -48,6 +53,10 @@ export function listenToOtherWindows() {
         if (session) channel.postMessage({ type: 'offer', id: data.id, session });
         break;
       }
+      case 'offer':
+        // Another window's answer to another window's request (or a late second answer to ours).
+        if (!asked.has(data.id)) dropSession(data.session);
+        break;
       case 'lock':
         if (state.unlocked) lock(data.reason, { fromOtherWindow: true });
         break;
@@ -56,8 +65,10 @@ export function listenToOtherWindows() {
         if (state.unlocked && isDevice() && data.kid === state.master?.kid) syncNow({ quiet: true });
         break;
       case 'busy?':
-        // Another window is about to lock: it waits for what's under way here, and says what it stops.
-        if (state.unlocked) channel.postMessage({ type: 'busy', id: data.id, uploads: files.runningCount(), paused: files.pausedCount(), device: Boolean(state.device.busy || state.moving) });
+        // Another window is about to lock: it waits for what's under way here, and says what it
+        // stops. Every window answers (a locked one has nothing under way), so it knows when it has
+        // heard them all.
+        channel.postMessage({ ...workHere(), type: 'busy', id: data.id });
         break;
       case 'vault-moved': {
         // Another window moved the vault this one has open (migrate.js): the place it reads from is cleared.
@@ -96,14 +107,22 @@ export function listenToOtherWindows() {
 export function requestSession(timeout = 400) {
   if (!channel) return Promise.resolve(null);
   const id = crypto.randomUUID();
+  asked.add(id);
   return new Promise((resolve) => {
     const done = (session) => {
       clearTimeout(timer);
+      asked.delete(id);
       channel.removeEventListener('message', onMessage);
       resolve(session);
     };
     const onMessage = ({ data }) => {
-      if (data?.type === 'offer' && data.id === id && validSession(data.session)) done(data.session);
+      if (data?.type !== 'offer' || data.id !== id) return;
+      if (!validSession(data.session)) return dropSession(data.session);
+      // A copy of the key for this window: the message's own copy is wiped (here, or by the
+      // listener above when it hears the message after this one).
+      const session = { ...data.session, master: { kid: data.session.master.kid, key: new Uint8Array(data.session.master.key) } };
+      dropSession(data.session);
+      done(session);
     };
     const timer = setTimeout(() => done(null), timeout);
     channel.addEventListener('message', onMessage);

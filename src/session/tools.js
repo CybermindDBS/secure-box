@@ -10,7 +10,8 @@
  * written straight into a folder you pick, a piece at a time. Elsewhere they're saved as
  * downloads, which means each result is assembled in memory first.
  */
-import { generatePassword } from '../core/crypto.js';
+import { generatePassword, wipe } from '../core/crypto.js';
+import { EXPORT_KIND } from '../core/exportbox.js';
 import { formatBytes } from '../core/filetypes.js';
 import { KeyringError, keyFileKind, parseKeyring, passwordProblem, unlockWithPassword, unlockWithRecovery } from '../core/keyring.js';
 import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../core/localbox.js';
@@ -19,7 +20,7 @@ import { toast } from './bridge.js';
 import { copyText, downloadFile } from './io.js';
 import { setSection } from './nav.js';
 import { pref, setPref } from './prefs.js';
-import { createStore, pause, state } from './store.js';
+import { createStore, pause, sessionKeys, state } from './store.js';
 import { runTask } from '../workers/pool.js';
 
 export const canPickFolder = () => typeof window.showDirectoryPicker === 'function';
@@ -148,15 +149,6 @@ async function unlockBackup(doc, secret) {
   }
 }
 
-/** Every master key unlocked this session (the open vault's first). */
-export function sessionKeys() {
-  if (!state.unlocked) return [];
-  const keys = new Map();
-  if (state.master) keys.set(state.master.kid, state.master);
-  for (const { master } of state.masters.values()) if (!keys.has(master.kid)) keys.set(master.kid, master);
-  return [...keys.values()];
-}
-
 const keyFor = (box) => sessionKeys().find((master) => boxAccess(box, master).mine) || null;
 
 // ===========================================================================
@@ -176,6 +168,7 @@ const blank = () => ({
   textMode: 'encrypt', // 'encrypt' | 'decrypt'
   textOut: '',
   textOutSecret: false, // decrypted text: copies are wiped from the clipboard after 30 s
+  textOutShared: false, // the encrypted message also opens with a password (the form has let go of it)
   textError: '',
   textErrorCode: '',
 });
@@ -189,12 +182,30 @@ const used = () => {
   lastUse = Date.now();
 };
 
+/** "a file", "3 files", "a folder", "2 files and folders": what's left to encrypt. */
+function jobsText(jobs) {
+  const folders = jobs.filter((j) => j.kind === 'folder').length;
+  if (jobs.length === 1) return folders ? 'a folder' : 'a file';
+  return `${jobs.length} ${!folders ? 'files' : folders === jobs.length ? 'folders' : 'files and folders'}`;
+}
+
 export const tools = {
   busy: () => Boolean(get().busy),
-  /** Drops everything chosen, typed and decrypted here. */
+  /** What's under way, in words, for Lock to ask about ("encrypting 3 files"); '' when nothing is. */
+  underWay() {
+    const s = get();
+    if (s.busy === 'encrypt') return s.jobs.length ? `encrypting ${jobsText(s.jobs)}` : 'encrypting files';
+    if (s.busy === 'open') {
+      const left = s.boxes.filter((b) => b.box && !b.failure).length;
+      return left === 1 ? 'decrypting a file' : left ? `decrypting ${left} files` : 'decrypting files';
+    }
+    if (s.busy === 'text') return s.textMode === 'decrypt' ? 'decrypting a message' : 'encrypting a message';
+    return '';
+  },
+  /** Drops everything chosen, typed and decrypted here (`cleared` tells the forms to empty too). */
   clear() {
     controller?.abort();
-    toolsStore.set((s) => ({ mode: s.mode, ...blank() }));
+    toolsStore.set((s) => ({ mode: s.mode, ...blank(), cleared: (s.cleared || 0) + 1 }));
   },
   /** Back from "Unlock your vault": a message waiting to be read opens now. */
   afterUnlock() {
@@ -332,7 +343,7 @@ export function boxStatus(entry, backup = get().backup) {
   if (keyFor(box)) return { text: 'Opens with your vault', tone: 'ok', needs: '' };
   if (backup && boxAccess(box, { kid: backup.doc.kid }).mine) return { text: 'Opens with your key ring backup', tone: 'ok', needs: '' };
   const access = boxAccess(box, null);
-  if (access.password) return { text: 'Needs its password', tone: 'info', needs: 'password' };
+  if (access.password) return { text: box.header.kind === EXPORT_KIND ? 'Needs the master password it was exported with' : 'Needs its password', tone: 'info', needs: 'password' };
   return { text: state.unlocked ? 'Made with another Secure Box vault' : 'Made with a Secure Box vault', tone: 'info', needs: 'vault' };
 }
 
@@ -406,10 +417,11 @@ export async function encryptJobs({ password = '', confirm = '', share = false, 
 // ===========================================================================
 // Files: opening
 // ===========================================================================
-const failureOf = (err) => {
+const failureOf = (err, box) => {
+  const exported = box?.header.kind === EXPORT_KIND; // its password: the master password it was exported with
   if (err?.code === 'other-account') return { failure: state.unlocked ? 'Made with another Secure Box vault' : 'Made with a Secure Box vault', failureNeeds: 'vault' };
-  if (err?.code === 'needs-password') return { failure: 'Needs its password', failureNeeds: 'password' };
-  if (err?.code === 'wrong-password') return { failure: 'That password doesn’t open it', failureNeeds: 'password' };
+  if (err?.code === 'needs-password') return { failure: exported ? 'Needs the master password it was exported with' : 'Needs its password', failureNeeds: 'password' };
+  if (err?.code === 'wrong-password') return { failure: exported ? 'That isn’t the master password it was exported with' : 'That password doesn’t open it', failureNeeds: 'password' };
   return { failure: err?.message || String(err), failureNeeds: '' };
 };
 
@@ -428,6 +440,15 @@ export async function openBoxes({ password = '', backupSecret = '' }) {
       return set({ error: err.message });
     }
   }
+  try {
+    return await openChosen(ready, { password, backupKey });
+  } finally {
+    wipe(backupKey?.key); // a key ring backup's master key opens these files, and goes
+  }
+}
+
+/** openBoxes(), once it knows the keys: decrypts what they open. */
+async function openChosen(ready, { password, backupKey }) {
   // Nothing to open with: say what's missing instead of failing every file.
   const keyOf = (box) => keyFor(box) || (backupKey && boxAccess(box, backupKey).mine ? backupKey : null);
   const opensWith = ({ box }) => keyOf(box) || (password && boxAccess(box, null).password);
@@ -454,7 +475,12 @@ export async function openBoxes({ password = '', backupSecret = '' }) {
     const progress = (p) => set({ status: `${step}Decrypting ${file.name}… ${percent(p)}` });
     try {
       const unlocked = await unlockBox(box, { master: keyOf(box), password });
-      const content = await openContent(file, box, unlocked);
+      let content;
+      try {
+        content = await openContent(file, box, unlocked);
+      } finally {
+        wipe(unlocked.fileKey); // imported by openContent: the bytes aren't needed again
+      }
       const { meta } = unlocked;
       const produce = async (write) => {
         for await (const bytes of content.stream({ signal, onProgress: progress })) await write(bytes);
@@ -477,7 +503,7 @@ export async function openBoxes({ password = '', backupSecret = '' }) {
         break;
       }
       failed++;
-      const why = failureOf(err);
+      const why = failureOf(err, box);
       set({ boxes: get().boxes.map((b) => (b.id === entry.id ? { ...b, ...why } : b)) });
     }
   }
@@ -531,7 +557,7 @@ export function messageStatus(text) {
   }
 }
 
-/** Encrypt or Decrypt, whichever the tab is on. */
+/** Encrypt or Decrypt, whichever the tab is on. Resolves true when it worked (the form then drops its passwords). */
 export async function runText({ password = '', confirm = '', share = false } = {}) {
   used();
   const s = get();
@@ -555,6 +581,7 @@ export async function runText({ password = '', confirm = '', share = false } = {
     try {
       const plain = await openMessage(message, { master: key, password });
       set({ busy: '', textOut: plain, textOutSecret: true });
+      return true;
     } catch (err) {
       set({ busy: '', textError: err.code === 'other-account' ? 'This message was made with another Secure Box vault.' : err.message, textErrorCode: err.code || '' });
     }
@@ -570,7 +597,8 @@ export async function runText({ password = '', confirm = '', share = false } = {
   set({ busy: 'text', textError: '' });
   try {
     const armored = await sealText({ text: value, master, password: withPassword ? password : '' });
-    set({ busy: '', textOut: armored, textOutSecret: false });
+    set({ busy: '', textOut: armored, textOutSecret: false, textOutShared: withPassword });
+    return true;
   } catch (err) {
     set({ busy: '', textError: err.message });
   }

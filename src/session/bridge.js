@@ -2,7 +2,7 @@
  * What the session asks of the screen, without knowing it's React: toasts, dialogs that answer
  * (await ask('confirm', …)), and cross-fades. The UI renders these stores.
  */
-import { createStore } from './store.js';
+import { createStore, state } from './store.js';
 
 // ---------------------------------------------------------------------------
 // Toasts
@@ -22,6 +22,7 @@ export function loadPart(importer) {
 let toastId = 0;
 
 export function toast(message, tone = 'info') {
+  if (state.locking) return 0; // the page reloads in a moment
   const id = ++toastId;
   toasts.set((list) => [...list.slice(-2), { id, message: String(message), tone }]);
   setTimeout(() => dismissToast(id), tone === 'error' ? 6000 : 2600);
@@ -40,6 +41,7 @@ let dialogId = 0;
 
 /** Opens dialog `kind` with `props`; resolves with what it answers (null when dismissed). */
 export function ask(kind, props = {}) {
+  if (state.locking) return Promise.resolve(null); // the page reloads in a moment
   return new Promise((resolve) => {
     const id = ++dialogId;
     dialogs.set((list) => [...list, { id, kind, props, resolve }]);

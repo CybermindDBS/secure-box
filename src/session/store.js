@@ -44,6 +44,7 @@ export const state = {
   // The unlocked session.
   unlocked: false,
   unlockedAt: 0,
+  locking: false, // locked, and the page is about to reload (cloud.js lock): nothing opens any more
   master: null,
   masters: new Map(), // every key ring unlocked this session: kid -> { master, keyringDoc }
   kids: {}, // the key id each vault turned out to use, by provider
@@ -52,7 +53,7 @@ export const state = {
   rev: null,
   lastSync: 0,
   switching: null, // the vault opening instead, while it opens: { provider, step, since }
-  moving: false, // the open vault is being moved or copied to another place (migrate.js)
+  moving: '', // 'move' | 'copy' while the open vault is being moved or copied to another place (migrate.js)
   // What the screen shows.
   section: 'vault', // locked: 'vault' | 'tools'; unlocked: 'passwords' | 'files' | 'tools'
   gate: { panel: 'loading' }, // the Vault tab's card while locked
@@ -64,7 +65,7 @@ export const state = {
   chosenAnchor: null, // where a Shift-click range starts
   revealed: new Set(), // "itemId:field" shown in the clear
   pending: new Map(), // itemId -> what's happening to it ('saving', 'deleting')
-  device: { busy: '', strays: [], protection: '' }, // this device's vault: the bar under the tabs
+  device: { busy: '', doing: '', strays: [], protection: '' }, // this device's vault: the bar under the tabs; doing: 'backup' | 'restore' | 'delete'
   arriving: 0, // when a vault last appeared (it rises in)
   returnTo: null, // 'tools': unlocking was asked for by the tools, so go back there
 };
@@ -101,6 +102,15 @@ export const getVersion = () => version;
 export function update(patch) {
   Object.assign(state, patch);
   publish();
+}
+
+/** Every master key unlocked this session (the open vault's first). */
+export function sessionKeys() {
+  if (!state.unlocked) return [];
+  const keys = new Map();
+  if (state.master) keys.set(state.master.kid, state.master);
+  for (const { master } of state.masters.values()) if (!keys.has(master.kid)) keys.set(master.kid, master);
+  return [...keys.values()];
 }
 
 export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

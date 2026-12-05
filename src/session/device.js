@@ -453,7 +453,7 @@ export async function backupDevice() {
   if (!isDevice() || state.device.busy) return;
   let backup;
   try {
-    setDevice({ busy: 'Backing up…' });
+    setDevice({ busy: 'Backing up…', doing: 'backup' });
     // Packing checksums every byte of the vault: a worker does it, so the page stays responsive.
     const pack = (items, { onProgress }) => runTask('zipFolder', { items }, { onProgress });
     backup = await state.backend.backup(state.vault.files, { onProgress: busyText('Backing up'), pack });
@@ -462,7 +462,7 @@ export async function backupDevice() {
     toast(err.message, 'error');
     return;
   } finally {
-    setDevice({ busy: '' });
+    setDevice({ busy: '', doing: '' });
   }
   const { blob, name, missing } = backup;
   // A file whose encrypted copy is missing here (deleted outside Secure Box) can't be in it: say so.
@@ -493,7 +493,7 @@ export async function restoreDevice() {
   const files = await pickRestore();
   if (!files.length) return;
   try {
-    setDevice({ busy: 'Restoring…' });
+    setDevice({ busy: 'Restoring…', doing: 'restore' });
     const backup = await readBackup(files);
     const what = backup.from === 'download' ? 'download' : 'backup';
     if (backup.manifest.kid !== state.master.kid) throw new Error(`That ${what} is of another vault, which has its own master key, so it can’t be restored into this one.`);
@@ -539,7 +539,7 @@ export async function restoreDevice() {
   } catch (err) {
     toast(err.message, 'error');
   } finally {
-    setDevice({ busy: '' });
+    setDevice({ busy: '', doing: '' });
     files.vaultChanged();
     files.checkCopies();
   }
@@ -562,12 +562,12 @@ export async function deleteDevice() {
   });
   if (!ok) return;
   await files.stopAll();
-  setDevice({ busy: 'Deleting…' });
+  setDevice({ busy: 'Deleting…', doing: 'delete' });
   try {
     await saveChain; // a save still on its way would bring the vault back
     await backend.removeAll();
   } catch (err) {
-    setDevice({ busy: '' });
+    setDevice({ busy: '', doing: '' });
     toast(`Couldn’t delete it: ${err.message}`, 'error');
     return;
   }

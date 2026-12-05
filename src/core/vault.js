@@ -10,7 +10,7 @@
  * The stored vault only ever contains the envelope below; plaintext and keys never leave
  * the browser.
  */
-import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64, fromUtf8, importHkdfKey, padme, randomBytes, toBase64, utf8 } from './crypto.js';
+import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64, fromUtf8, importHkdfKey, padme, randomBytes, toBase64, utf8, wipe } from './crypto.js';
 
 // One vault format for every place (Google Drive, OneDrive, this device): a vault's file can move
 // from one to another exactly as it is.
@@ -76,7 +76,13 @@ export class VaultCipher {
     // Pad with spaces (valid trailing JSON whitespace) to a Padmé length, so the size leaks little.
     const padded = new Uint8Array(padme(json.length)).fill(0x20);
     padded.set(json);
-    const { iv, ciphertext } = await encryptAesGcm(key, padded, aadFor(VAULT_FORMAT, VAULT_VERSION, this.kid, saltText));
+    let sealed;
+    try {
+      sealed = await encryptAesGcm(key, padded, aadFor(VAULT_FORMAT, VAULT_VERSION, this.kid, saltText));
+    } finally {
+      wipe(json, padded); // every password in it, as bytes: only the encrypted copy goes on
+    }
+    const { iv, ciphertext } = sealed;
     return JSON.stringify({
       format: VAULT_FORMAT,
       version: VAULT_VERSION,
@@ -97,7 +103,11 @@ export class VaultCipher {
     } catch {
       throw new VaultError('decrypt-failed', 'The vault could not be decrypted: the key does not match or the data was altered.');
     }
-    return normalizeVault(JSON.parse(fromUtf8(plain)));
+    try {
+      return normalizeVault(JSON.parse(fromUtf8(plain)));
+    } finally {
+      wipe(plain);
+    }
   }
 }
 

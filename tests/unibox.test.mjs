@@ -213,6 +213,20 @@ test('upload pieces are 256 KiB multiples except the last', async () => {
 });
 
 // --- Service-worker random access ------------------------------------------------------
+test('the service worker decodes base64url keys strictly (RFC 4648 §5)', () => {
+  const decode = (text) => Buffer.from(S.base64UrlToBytes(text));
+  for (let n = 0; n <= 40; n++) {
+    const bytes = crypto.getRandomValues(new Uint8Array(n));
+    const text = Buffer.from(bytes).toString('base64url');
+    assert.ok(decode(text).equals(Buffer.from(bytes)), `${n} bytes`);
+    assert.ok(decode(text + '='.repeat((4 - (text.length % 4)) % 4)).equals(Buffer.from(bytes)), `${n} bytes, padded`);
+  }
+  assert.ok(decode('-_8').equals(Buffer.from([0xfb, 0xff])));
+  for (const bad of ['A', 'AAAAA', 'AB+C', 'AB/C', 'AB C', 'AB=C', 'AB===', 'ABéC', 'AR', 'AAB']) {
+    assert.throws(() => S.base64UrlToBytes(bad), /Not base64url/, JSON.stringify(bad));
+  }
+});
+
 test('the service worker decrypts any byte range exactly', async () => {
   const bytes = bigRandom(Math.floor(3.3 * CHUNK_SIZE));
   const { blob, entry } = await encryptBytes(bytes, { thumbnail: bigRandom(900) });

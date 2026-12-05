@@ -16,7 +16,11 @@ if (isAuthPopupReturn()) {
 
 // The session runs on its own, outside React; the components only show it.
 const [{ boot }, { default: App }] = await Promise.all([import('./session/vaults.js'), import('./ui/App.jsx')]);
-createRoot(document.getElementById('root')).render(<App />);
+const root = createRoot(document.getElementById('root'));
+root.render(<App />);
+// The page went into the back/forward cache with the vault open, and let go of it (cloud.js): the
+// screen lets go too, at once, with everything it showed. The page reloads if it's shown again.
+window.addEventListener('secure-box:left', () => root.unmount(), { once: true });
 boot().catch((err) => {
   console.error(err);
   import('./session/vaults.js').then(({ showError }) =>

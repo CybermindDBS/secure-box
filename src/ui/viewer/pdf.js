@@ -17,6 +17,12 @@ allowScript(workerUrl);
 let pdfjs = null;
 let port = null;
 
+// Locking: the worker stops at once, with the PDF it was reading.
+window.addEventListener('secure-box:locking', () => {
+  port?.terminate();
+  port = null;
+});
+
 async function loadPdfJs() {
   if (newest) return import('pdfjs-dist');
   addStandIns();

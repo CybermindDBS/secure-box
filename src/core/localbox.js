@@ -1,6 +1,6 @@
 /**
- * Local boxes (".sbox"): files and folders encrypted on this device from the Tools menu.
- * Nothing is uploaded.
+ * Local boxes (".sbox"): files and folders encrypted on this device from the Tools menu, and
+ * exported passwords (exportbox.js). Nothing is uploaded.
  *
  *   "SBOXLCL1"          8 bytes: magic and format version
  *   header length H     4 bytes, big-endian
@@ -16,11 +16,12 @@
  *   password   optional, for sharing: locked with a key stretched from a password
  *              (PBKDF2-SHA-256, 600,000 rounds)
  * Every copy, and the metadata, is bound to the box id, so nothing can be moved between boxes.
- * A folder is stored as one ZIP (zip-core.js) inside a single box.
+ * A folder is stored as one ZIP (zip-core.js) inside a single box. Exported passwords are a box
+ * of kind "passwords": a CSV whose password copy is locked with the vault's master password.
  */
 import './stream-core.js';
 import './zip-core.js';
-import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64Url, fromUtf8, importHkdfKey, randomBytes, toBase64Url, utf8 } from './crypto.js';
+import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64Url, fromUtf8, importHkdfKey, importPasswordKey, randomBytes, toBase64Url, utf8, wipe } from './crypto.js';
 import { encryptFile, layout } from './fileformat.js';
 
 const S = globalThis.UniboxStream;
@@ -31,6 +32,7 @@ const MAX_HEADER = 64 * 1024;
 
 export const BOX_EXTENSION = '.sbox';
 export const SHARE_ITERATIONS = 600_000;
+const KINDS = ['file', 'folder', 'passwords'];
 
 export class BoxError extends Error {
   constructor(code, message) {
@@ -48,7 +50,7 @@ async function accountKey(master, salt) {
 }
 
 async function passwordKey(password, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', utf8(String(password).normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  const base = await importPasswordKey(password);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
@@ -67,6 +69,7 @@ async function metadataKey(fileKey) {
  */
 export async function writeBox({ source, meta, master = null, password = '', write, onProgress, signal }) {
   if (!master && !password) throw new BoxError('no-key', 'A box needs your account, a sharing password, or both.');
+  if (!KINDS.includes(meta.kind)) throw new BoxError('bad-kind', `A box can’t hold “${meta.kind}”.`);
   const id = crypto.randomUUID();
   const fileKey = randomBytes(32);
   try {
@@ -165,7 +168,7 @@ export async function readBox(blob) {
   if (header.version !== 1) throw new BoxError('newer', 'This .sbox file needs a newer version of Secure Box.');
   const valid =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(header.id) &&
-    ['file', 'folder'].includes(header.kind) &&
+    KINDS.includes(header.kind) &&
     Array.isArray(header.slots) &&
     header.slots.length > 0 &&
     typeof header.meta?.iv === 'string' &&
@@ -183,7 +186,8 @@ export function boxAccess(box, master) {
 
 /**
  * Unlocks a box with the account's master key or its sharing password. Returns the file key and
- * the decrypted metadata { kind, name, type, mtime, size }.
+ * the decrypted metadata { kind, name, type, mtime, size }. The caller wipes the file key once
+ * it's used: openContent() imports it, so it can go right after that.
  */
 export async function unlockBox(box, { master = null, password = '' } = {}) {
   const { header } = box;
@@ -205,20 +209,27 @@ export async function unlockBox(box, { master = null, password = '' } = {}) {
       fileKey = null; // not this copy; try the next one
     }
   }
+  if (fileKey?.length !== 32) wipe(fileKey);
   if (!fileKey || fileKey.length !== 32) {
     const access = boxAccess(box, master);
+    // Exported passwords: their password is the master password of the vault that exported them.
+    const exported = header.kind === 'passwords';
     if (failure === 'damaged') throw damaged();
-    if (failure === 'wrong-password') throw new BoxError('wrong-password', 'That sharing password doesn’t open this file.');
-    if (access.password) throw new BoxError('needs-password', 'This file needs its sharing password.');
+    if (failure === 'wrong-password') throw new BoxError('wrong-password', exported ? 'That isn’t the master password it was exported with.' : 'That sharing password doesn’t open this file.');
+    if (access.password) throw new BoxError('needs-password', exported ? 'It opens with the master password it was exported with.' : 'This file needs its sharing password.');
     throw new BoxError('other-account', 'This file was encrypted with a different Secure Box account.');
   }
   let meta;
   try {
     meta = JSON.parse(fromUtf8(await decryptAesGcm(await metadataKey(fileKey), fromBase64Url(header.meta.iv), fromBase64Url(header.meta.data), bind('meta', header.id, header.kind))));
   } catch {
+    wipe(fileKey);
     throw damaged();
   }
-  if (meta.kind !== header.kind || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.name !== 'string') throw damaged();
+  if (meta.kind !== header.kind || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.name !== 'string') {
+    wipe(fileKey);
+    throw damaged();
+  }
   return { fileKey, meta };
 }
 

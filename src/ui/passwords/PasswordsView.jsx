@@ -4,7 +4,7 @@ import { hostnameOf, safeHref } from '../../core/vault.js';
 import { confirmDialog } from '../../session/bridge.js';
 import { syncLabel } from '../../session/cloud.js';
 import { formatDate, relativeTime } from '../../session/io.js';
-import { chooseAll, chooseNothing, chooseRange, chosenIds, closeDetail, copyValue, deleteChosen, deleteItem, exportCsv, importCsv, saveItem, selectItem, subtitleOf, toggleChosen, toggleReveal, visibleItems } from '../../session/passwords.js';
+import { askExport, chooseAll, chooseNothing, chooseRange, chosenIds, closeDetail, copyValue, deleteChosen, deleteItem, importPasswords, saveItem, selectItem, subtitleOf, toggleChosen, toggleReveal, visibleItems } from '../../session/passwords.js';
 import { pref, setPref } from '../../session/prefs.js';
 import { state } from '../../session/store.js';
 import { switchTitle } from '../../session/vaults.js';
@@ -715,11 +715,11 @@ export function PasswordsView() {
                   </button>
                 )}
               >
-                <MenuItem icon={<Icon name="upload" />} onSelect={() => run(importCsv)}>
-                  Import passwords (CSV)…
+                <MenuItem icon={<Icon name="upload" />} onSelect={() => run(importPasswords)}>
+                  Import passwords…
                 </MenuItem>
-                <MenuItem icon={<Icon name="download" />} onSelect={() => run(exportCsv)}>
-                  Export passwords (CSV)…
+                <MenuItem icon={<Icon name="download" />} onSelect={() => run(askExport)}>
+                  Export passwords…
                 </MenuItem>
               </Menu>
               <button type="button" className="btn btn-primary btn-sm" title="New item (N)" onClick={() => setEditing('new')}>

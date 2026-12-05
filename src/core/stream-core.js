@@ -74,17 +74,49 @@
     return header.slice(12, 19);
   }
 
+  // base64url (RFC 4648 §5): each character's value, or -1.
+  var BASE64URL = new Int8Array(128).fill(-1);
+  for (var c = 0; c < 64; c++) BASE64URL['ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_'.charCodeAt(c)] = c;
+
+  /**
+   * Decodes base64url (RFC 4648 §5; padding optional, encoding canonical) straight into bytes.
+   * A key goes through no regular expression and no string copy: V8 keeps the last string a
+   * regular expression matched (RegExp.input), and a string can't be wiped.
+   */
   function base64UrlToBytes(text) {
-    var b64 = text.replace(/-/g, '+').replace(/_/g, '/');
-    while (b64.length % 4) b64 += '=';
-    var bin = atob(b64);
-    var out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    var length = text.length;
+    while (length && text.charCodeAt(length - 1) === 61) length--; // '='
+    if (length % 4 === 1 || text.length - length > 2) throw new Error('Not base64url.');
+    var out = new Uint8Array((length * 3) >> 2);
+    var bits = 0;
+    var count = 0;
+    var at = 0;
+    for (var i = 0; i < length; i++) {
+      var code = text.charCodeAt(i);
+      var value = code < 128 ? BASE64URL[code] : -1;
+      if (value < 0) throw new Error('Not base64url.');
+      bits = ((bits << 6) | value) & 0xfff;
+      count += 6;
+      if (count >= 8) {
+        count -= 8;
+        out[at++] = (bits >> count) & 0xff;
+      }
+    }
+    var stray = bits & ((1 << count) - 1); // bits past the last byte: 0 in a canonical encoding
+    bits = 0;
+    if (stray) {
+      out.fill(0);
+      throw new Error('Not base64url.');
+    }
     return out;
   }
 
   function importKey(entry) {
-    return crypto.subtle.importKey('raw', base64UrlToBytes(entry.key), { name: 'AES-GCM' }, false, ['decrypt']);
+    // WebCrypto copies the key when it's imported: the decoded bytes are wiped right after.
+    var raw = base64UrlToBytes(entry.key);
+    return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']).finally(function () {
+      raw.fill(0);
+    });
   }
 
   function decryptChunk(key, prefix, index, flag, header, sealed) {
@@ -128,7 +160,8 @@
   };
   Reader.prototype.cancel = function () {
     try {
-      this.reader.cancel();
+      var done = this.reader.cancel();
+      if (done && done.catch) done.catch(function () {});
     } catch (e) {
       /* ignore */
     }
@@ -143,6 +176,7 @@
     chunkLength: chunkLength,
     nonce: nonce,
     checkHeader: checkHeader,
+    base64UrlToBytes: base64UrlToBytes,
     importKey: importKey,
     decryptChunk: decryptChunk,
     Reader: Reader,

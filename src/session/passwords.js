@@ -1,8 +1,12 @@
 /**
- * The Passwords tab: items (logins and secure notes), CSV import and export, and the account's
- * key ring: master password, Emergency Kit and key ring backup.
+ * The Passwords tab: items (logins and secure notes), import and export (a CSV, or protected:
+ * exportbox.js), and the account's key ring: master password, Emergency Kit and key ring backup.
  */
+import { wipe } from '../core/crypto.js';
+import { DEMO_PASSWORD } from '../core/demo.js';
+import { MAX_CSV_BYTES, openExport, readExport, sealExport } from '../core/exportbox.js';
 import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unlockWithPassword, withNewPassword, withNewRecovery } from '../core/keyring.js';
+import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
 import { commit, describeSaveError, ensureDrive } from './cloud.js';
@@ -10,9 +14,10 @@ import { copyText, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
 import { PROVIDERS, providerName } from './places.js';
-import { publish, state } from './store.js';
+import { DEMO, publish, sessionKeys, state } from './store.js';
 import { channel } from './windows.js';
 import { freshenOpenKeyring, spreadKeyring } from './vaults.js';
+import { doing } from './work.js';
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 const narrow = () => window.matchMedia('(max-width: 760px)').matches;
@@ -190,7 +195,7 @@ export async function deleteChosen() {
 }
 
 // ===========================================================================
-// CSV
+// Export and import
 // ===========================================================================
 // Today where you are (YYYY-MM-DD), not in UTC, which can still be yesterday or already tomorrow.
 const today = () => {
@@ -198,12 +203,88 @@ const today = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-export async function importCsv() {
-  const file = await pickFile('.csv,text/csv');
+/** ⋯ → Export passwords…: the dialog asks how, and for the master password (exportPasswords). */
+export function askExport() {
+  const count = state.vault.items.length;
+  if (!count) return toast('There’s nothing to export yet.');
+  return ask('exportPasswords', { count, demoPassword: DEMO ? DEMO_PASSWORD : '' });
+}
+
+/** Whether `password` opens key ring `doc` to the open vault's own master key. */
+async function opensToThisKey(doc, password) {
+  let opened;
+  try {
+    opened = await unlockWithPassword(doc, password);
+  } catch (err) {
+    if (err instanceof KeyringError) return false;
+    throw err;
+  }
+  try {
+    return opened.key.length === state.master.key.length && opened.key.every((b, i) => b === state.master.key[i]);
+  } finally {
+    wipe(opened.key);
+  }
+}
+
+/** Whether `password` is the open vault's master password. Changed on another device? Its newest key ring decides. */
+async function isMasterPassword(password) {
+  const doc = state.keyringDoc;
+  if (doc && (await opensToThisKey(doc, password))) return true;
+  const newest = await freshenOpenKeyring();
+  return Boolean(newest) && newest !== doc && (await opensToThisKey(newest, password));
+}
+
+/**
+ * The Export dialog's Export: every item, protected (an .sbox file this vault opens, and anything
+ * with the master password typed here) or as a plain-text CSV. Resolves '' once saved, or what's
+ * wrong. Counted as under way until then (Auto-lock waits for it; Lock asks first).
+ */
+export async function exportPasswords({ protect, password }) {
+  if (!password) return 'Enter your master password.';
+  return doing('export', () => sealPasswords({ protect, password }));
+}
+
+/** exportPasswords(), counted as under way. */
+async function sealPasswords({ protect, password }) {
+  try {
+    if (!(await isMasterPassword(password))) return 'That master password is not correct.';
+    const { items } = state.vault;
+    const name = `secure-box-passwords-${today()}`;
+    const what = `${items.length} item${items.length === 1 ? '' : 's'}`;
+    if (protect) {
+      downloadFile(`${name}${BOX_EXTENSION}`, await sealExport({ items, master: state.master, password, name }));
+      toast(`Exported ${what}, protected with your master password`);
+    } else {
+      downloadFile(`${name}.csv`, itemsToCsv(items), 'text/csv;charset=utf-8');
+      toast(`Exported ${what} as plain text. Delete the file once you’re done.`);
+    }
+    return '';
+  } catch (err) {
+    return err?.message || String(err);
+  }
+}
+
+/**
+ * ⋯ → Import passwords…: a CSV from another password manager, or passwords exported from Secure
+ * Box (.sbox). Reading the file and saving its items count as under way (Auto-lock waits for
+ * them; Lock asks first); the questions on the way don't, as they wait for you.
+ */
+export async function importPasswords() {
+  // Any file: a filter can hide .sbox files on some phones, and what's chosen is read to tell.
+  const file = await pickFile();
   if (!file) return;
   let items;
+  let exported = false;
   try {
-    items = itemsFromCsv(await file.text());
+    const box = await exportIn(file);
+    if (box) {
+      exported = true;
+      items = await itemsFromExport(file, box);
+      if (!items) return; // the master password dialog was closed
+    } else {
+      if (file.size > MAX_CSV_BYTES) throw new Error('That file is too big to be a CSV of passwords.');
+      items = await doing('import', async () => itemsFromCsv(await file.text()));
+    }
   } catch (err) {
     toast(err.message, 'error');
     return;
@@ -213,13 +294,15 @@ export async function importCsv() {
   const plural = added === 1 ? '' : 's';
   const ok = await confirmDialog({
     title: `Import ${added} item${plural}?`,
-    message: `From “${file.name}”. They will be encrypted and added to your vault. Delete the CSV afterwards — it is not encrypted.`,
+    message: exported
+      ? `From “${file.name}”. They will be added to your vault, encrypted.`
+      : `From “${file.name}”. They will be encrypted and added to your vault. Delete the CSV afterwards — it is not encrypted.`,
     confirmLabel: 'Import',
   });
   if (!ok) return;
   try {
     await ensureDrive();
-    await commit({ op: 'import', items });
+    await doing('import', () => commit({ op: 'import', items }));
     publish();
     toast(`Imported ${added} item${plural}`);
   } catch (err) {
@@ -227,14 +310,29 @@ export async function importCsv() {
   }
 }
 
-export async function exportCsv() {
-  const ok = await confirmDialog({
-    title: 'Export an unencrypted CSV?',
-    message: 'The file will contain every password and note in plain text. Keep it somewhere safe and delete it when you are done.',
-    confirmLabel: 'Export',
-  });
-  if (ok) downloadFile(`secure-box-passwords-${today()}.csv`, itemsToCsv(state.vault.items), 'text/csv;charset=utf-8');
+/** The exported passwords in `file`, or null when it's something else and no .sbox file (a CSV, say). */
+async function exportIn(file) {
+  try {
+    return await readExport(file);
+  } catch (err) {
+    if (err?.code === 'not-box' && !file.name.toLowerCase().endsWith(BOX_EXTENSION)) return null;
+    throw err;
+  }
 }
+
+/**
+ * The items in exported passwords. A vault open this session that exported them opens them at
+ * once; otherwise a dialog asks for the master password they were exported with (null if closed).
+ */
+async function itemsFromExport(file, box) {
+  const master = sessionKeys().find((key) => boxAccess(box, key).mine);
+  if (master) return doing('import', () => openExport(file, box, { master }));
+  if (!boxAccess(box, null).password) throw new Error('These passwords open only in the vault that exported them.');
+  return ask('openExport', { name: file.name, file, box });
+}
+
+/** That dialog's Continue: the items, when `password` is the master password they were exported with (else it throws why). */
+export const openExportWith = (file, box, password) => doing('import', () => openExport(file, box, { password }));
 
 // ===========================================================================
 // The key ring: master password, Emergency Kit, backup
@@ -269,7 +367,7 @@ export async function changePassword({ current, next, confirm }) {
     // On top of the newest copy, so it never undoes a change made in another window or device.
     const doc = await freshenOpenKeyring();
     try {
-      await unlockWithPassword(doc, current);
+      wipe((await unlockWithPassword(doc, current)).key); // only a check: the open vault has the key
     } catch (err) {
       if (err instanceof KeyringError) return 'Your current master password is not correct.';
       throw err;

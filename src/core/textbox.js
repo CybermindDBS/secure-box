@@ -11,7 +11,7 @@
  * (PBKDF2-SHA-256, 600,000 rounds). Everything before the ciphertext is authenticated with it, so
  * no copy can be removed, swapped or moved to another message. The length is padded (Padmé).
  */
-import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromUtf8, importAesKey, importHkdfKey, padme, randomBytes, utf8 } from './crypto.js';
+import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromUtf8, importAesKey, importHkdfKey, importPasswordKey, padme, randomBytes, utf8, wipe } from './crypto.js';
 
 export const TEXT_ITERATIONS = 600_000;
 export const MAX_TEXT_LENGTH = 1_000_000; // characters
@@ -57,7 +57,7 @@ async function accountKey(master, salt) {
 }
 
 async function passwordKey(password, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', utf8(String(password).normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  const base = await importPasswordKey(password);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
@@ -77,27 +77,33 @@ export async function sealText({ text, master = null, password = '' }) {
   const flags = (master ? FLAG_ACCOUNT : 0) | (password ? FLAG_PASSWORD : 0);
   const prefix = concat(new Uint8Array(MAGIC), new Uint8Array([flags]), randomBytes(16));
   const contentKey = randomBytes(32);
-  const parts = [prefix];
-  if (master) {
-    const kid = kidBytes(master.kid);
-    const salt = randomBytes(16);
-    const { iv, ciphertext } = await encryptAesGcm(await accountKey(master, salt), contentKey, concat(utf8('sbt1|account|'), prefix, kid));
-    parts.push(kid, salt, iv, ciphertext);
+  let body = null;
+  let plain = null;
+  try {
+    const parts = [prefix];
+    if (master) {
+      const kid = kidBytes(master.kid);
+      const salt = randomBytes(16);
+      const { iv, ciphertext } = await encryptAesGcm(await accountKey(master, salt), contentKey, concat(utf8('sbt1|account|'), prefix, kid));
+      parts.push(kid, salt, iv, ciphertext);
+    }
+    if (password) {
+      const iterations = u32(TEXT_ITERATIONS);
+      const salt = randomBytes(16);
+      const { iv, ciphertext } = await encryptAesGcm(await passwordKey(password, salt, TEXT_ITERATIONS), contentKey, concat(utf8('sbt1|password|'), prefix, iterations));
+      parts.push(iterations, salt, iv, ciphertext);
+    }
+    const header = concat(...parts);
+    body = utf8(text);
+    plain = new Uint8Array(padme(4 + body.length)); // zero padding after the text
+    plain.set(u32(body.length), 0);
+    plain.set(body, 4);
+    const { iv, ciphertext } = await encryptAesGcm(await importAesKey(contentKey, ['encrypt']), plain, header);
+    const lines = toBase64(concat(header, iv, ciphertext)).match(/.{1,64}/g);
+    return [BEGIN, ...lines, END].join('\n');
+  } finally {
+    wipe(contentKey, body, plain); // the key and the text's bytes: what's left is the armored block
   }
-  if (password) {
-    const iterations = u32(TEXT_ITERATIONS);
-    const salt = randomBytes(16);
-    const { iv, ciphertext } = await encryptAesGcm(await passwordKey(password, salt, TEXT_ITERATIONS), contentKey, concat(utf8('sbt1|password|'), prefix, iterations));
-    parts.push(iterations, salt, iv, ciphertext);
-  }
-  const header = concat(...parts);
-  const body = utf8(text);
-  const plain = new Uint8Array(padme(4 + body.length)); // zero padding after the text
-  plain.set(u32(body.length), 0);
-  plain.set(body, 4);
-  const { iv, ciphertext } = await encryptAesGcm(await importAesKey(contentKey, ['encrypt']), plain, header);
-  const lines = toBase64(concat(header, iv, ciphertext)).match(/.{1,64}/g);
-  return [BEGIN, ...lines, END].join('\n');
 }
 
 /** Reads the armored block's structure; nothing secret is needed. */
@@ -181,8 +187,14 @@ export async function openMessage(message, { master = null, password = '' } = {}
     plain = await decryptAesGcm(await importAesKey(contentKey, ['decrypt']), message.iv, message.ciphertext, message.header);
   } catch {
     throw new TextError('damaged', 'The message is damaged or was changed after it was made.');
+  } finally {
+    wipe(contentKey);
   }
-  const length = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0);
-  if (length > plain.length - 4) throw new TextError('damaged', 'The message is damaged or was changed after it was made.');
-  return fromUtf8(plain.subarray(4, 4 + length));
+  try {
+    const length = new DataView(plain.buffer, plain.byteOffset, 4).getUint32(0);
+    if (length > plain.length - 4) throw new TextError('damaged', 'The message is damaged or was changed after it was made.');
+    return fromUtf8(plain.subarray(4, 4 + length));
+  } finally {
+    wipe(plain); // the text itself goes on as the string shown; its bytes don't wait here
+  }
 }

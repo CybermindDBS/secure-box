@@ -35,7 +35,9 @@ export const replaceNav = () => history.replaceState(navState(), '');
 /** Opens a tab: Passwords, Files or Encrypt & decrypt when unlocked; Vault or Encrypt & decrypt when locked. */
 export function setSection(section, { push = true } = {}) {
   const allowed = state.unlocked ? ['passwords', 'files', 'tools'] : ['vault', 'tools'];
-  if (!allowed.includes(section) || state.section === section) return;
+  if (!allowed.includes(section) || state.section === section || state.locking) return;
+  // Passwords shown in the clear are hidden again on the way out: the tab stays in the page.
+  if (state.section === 'passwords' && state.revealed.size) state.revealed = new Set();
   state.section = section;
   if (state.unlocked && section !== 'tools') setPref('section', section);
   if (!state.unlocked) setPref('lockedSection', section);
