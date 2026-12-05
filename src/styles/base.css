@@ -795,15 +795,30 @@ strong {
   pointer-events: none;
 }
 
+/* Edit and Delete (and Back, on phones) sit on a row above the icon and title, so a long title
+   gets the pane's whole width instead of wrapping into a narrow column beside the buttons. */
 .detail-head {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'back . actions'
+    'avatar heading heading';
   align-items: center;
-  gap: 16px;
+  gap: 14px 16px;
   margin-bottom: 26px;
 }
 
+.detail-head > .back-btn {
+  grid-area: back;
+  justify-self: start;
+}
+
+.detail-head > .avatar {
+  grid-area: avatar;
+}
+
 .detail-heading {
-  flex: 1;
+  grid-area: heading;
   min-width: 0;
 }
 
@@ -821,6 +836,7 @@ strong {
 }
 
 .detail-actions {
+  grid-area: actions;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1394,7 +1410,7 @@ a.menu-item {
   }
 
   .detail-head {
-    gap: 12px;
+    gap: 14px 12px;
     margin-bottom: 20px;
   }
 
@@ -1412,15 +1428,6 @@ a.menu-item {
 
   .detail-heading h2 {
     font-size: 19px;
-  }
-
-  .detail-actions .btn span {
-    display: none;
-  }
-
-  .detail-actions .btn {
-    width: 34px;
-    padding: 0;
   }
 
   .field-tools {
@@ -3302,8 +3309,7 @@ a.menu-item {
 
 @media (pointer: coarse) and (max-width: 760px) {
   .new-btn,
-  .files-tools .btn,
-  .detail-actions .btn {
+  .files-tools .btn {
     width: 40px;
   }
 
