@@ -69,3 +69,13 @@ export function runTask(task, args, { transfer = [], onProgress } = {}) {
     slot.worker.postMessage({ id, task, args }, transfer);
   });
 }
+
+/**
+ * Locking: every worker stops at once, and with it whatever document or file it was reading. The
+ * tasks it had never answer: the page reloads right after.
+ */
+export function stopWorkers() {
+  for (const slot of slots) slot.worker.terminate();
+  slots.length = 0;
+  jobs.clear();
+}

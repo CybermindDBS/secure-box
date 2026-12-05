@@ -44,6 +44,7 @@ export const state = {
   // The unlocked session.
   unlocked: false,
   unlockedAt: 0,
+  locking: false, // locked, and the page is about to reload (cloud.js lock): nothing opens any more
   master: null,
   masters: new Map(), // every key ring unlocked this session: kid -> { master, keyringDoc }
   kids: {}, // the key id each vault turned out to use, by provider

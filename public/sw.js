@@ -7,7 +7,9 @@
  * videos can seek and nothing is downloaded in full. Responses are marked no-store and
  * nothing is ever written to Cache Storage, IndexedDB or disk by this worker.
  * File keys and the Drive token are asked from the open Secure Box tab when needed and kept in
- * memory for at most a minute.
+ * memory for a minute (or for as long as a file they're for is still being read). When Secure Box
+ * locks they're dropped at once, and whatever is still being decrypted for it (playback, a
+ * download, a thumbnail) stops.
  */
 // stream-core.js decrypts Secure Box files ("SECBOXF1"); zip-core.js builds ZIP downloads.
 importScripts('assets/stream-core.js', 'assets/zip-core.js');
@@ -15,7 +17,12 @@ var S = self.UniboxStream;
 var Z = self.UniboxZip;
 var PREFIX = new URL('./__unibox/file/', self.registration.scope).pathname;
 var ZIP_PREFIX = new URL('./__unibox/zip/', self.registration.scope).pathname;
-var known = new Map(); // file id -> { info, expires }
+var KEEP = 60000; // how long what a window said about a file is kept for the next request
+var known = new Map(); // file id -> { info, timer }
+var live = new Set(); // what's being decrypted right now: { session, stop }
+// Locks so far, per session (the demo's windows have one of their own): what was asked for
+// before a lock is no longer good after it, wherever it's still held.
+var locks = { app: 0, demo: 0 };
 // The page hands over encrypted bytes a piece at a time, only as they're needed: a video starts
 // and seeks at once instead of waiting for the whole file. A piece can take a while to arrive
 // over a slow connection, so the page gets longer to answer than for a quick question.
@@ -31,9 +38,79 @@ self.addEventListener('activate', function (event) {
 self.addEventListener('message', function (event) {
   var type = event.data && event.data.type;
   if (type === 'unibox-forget') known.clear();
+  else if (type === 'unibox-lock') lockDown(sessionOf(event.source && event.source.url));
   // A window about to lock asks first: locking would stop downloads that are still running.
   else if (type === 'unibox-busy' && event.ports && event.ports[0]) event.ports[0].postMessage({ downloads: downloadsRunning() });
 });
+
+/** Which session a Secure Box window belongs to: the demo's windows share one of their own. */
+function sessionOf(url) {
+  try {
+    return new URL(url).searchParams.has('demo') ? 'demo' : 'app';
+  } catch (err) {
+    return 'app';
+  }
+}
+
+/**
+ * A Secure Box window locked, and every window of its session with it: each key and token kept
+ * for that session goes at once, and whatever is being decrypted for it stops (playback, a
+ * download), rather than running on to its end.
+ */
+function lockDown(session) {
+  locks[session] += 1;
+  known.forEach(function (hit, fileId) {
+    if (hit.info.session !== session) return;
+    clearTimeout(hit.timer);
+    known.delete(fileId);
+    forget(hit.info);
+  });
+  live.forEach(function (run) {
+    if (run.session === session) run.stop();
+  });
+}
+
+/** Lets go of what `info` holds: the file's key and entry (its name), the cloud's token and addresses. */
+function forget(info) {
+  info.key = null;
+  info.entry = null;
+  info.token = null;
+  info.links = null;
+  info.header = null;
+  info.prefix = null;
+}
+
+/** `info`, unless Secure Box locked since it was asked for (then it's let go of here too). */
+function held(info) {
+  if (info.key && locks[info.session] === info.lock) return info;
+  forget(info);
+  throw httpError(403, 'Secure Box is locked.');
+}
+
+/** The file's key, unless Secure Box locked since it was asked for. */
+function keyOf(info) {
+  return held(info).key;
+}
+
+/** Keeps what a window said about a file for the next request (a video's next range, say). */
+function remember(fileId, info) {
+  var old = known.get(fileId);
+  if (old) clearTimeout(old.timer);
+  var hit = { info: info, timer: 0 };
+  hit.timer = setTimeout(function () {
+    if (known.get(fileId) === hit) known.delete(fileId);
+  }, KEEP);
+  known.set(fileId, hit);
+}
+
+/** Stops keeping `info` (it no longer works), unless something newer is kept for its file already. */
+function drop(fileId, info) {
+  var hit = known.get(fileId);
+  if (hit && hit.info === info) {
+    clearTimeout(hit.timer);
+    known.delete(fileId);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Downloads under way (single files and ZIPs, not playback). One that moved no data for two
@@ -122,7 +199,7 @@ async function ask(message, clientId, options) {
 }
 
 /**
- * Asks the Secure Box windows in turn; resolves with { data, clientId } of the first that knows.
+ * Asks the Secure Box windows in turn; resolves with { data, clientId, url } of the first that knows.
  * options: { wait: ms for each window (4 s), errors: an array that collects the windows' error replies ({ error, status }) }.
  */
 async function askWindows(message, clientId, options) {
@@ -139,16 +216,21 @@ async function askWindows(message, clientId, options) {
   for (var i = 0; i < clients.length; i++) {
     var reply = await new Promise(function (resolve) {
       var channel = new MessageChannel();
+      var done = function (data) {
+        clearTimeout(timer);
+        channel.port1.onmessage = null;
+        channel.port1.close();
+        resolve(data);
+      };
       var timer = setTimeout(function () {
-        resolve(null);
+        done(null);
       }, wait);
       channel.port1.onmessage = function (e) {
-        clearTimeout(timer);
-        resolve(e.data);
+        done(e.data);
       };
       clients[i].postMessage(message, [channel.port2]);
     });
-    if (reply && !reply.error) return { data: reply, clientId: clients[i].id };
+    if (reply && !reply.error) return { data: reply, clientId: clients[i].id, url: clients[i].url };
     if (reply && reply.error && options && options.errors) options.errors.push(reply);
   }
   return null;
@@ -156,8 +238,9 @@ async function askWindows(message, clientId, options) {
 
 async function describe(fileId, clientId) {
   var hit = known.get(fileId);
-  if (hit && hit.expires > Date.now()) return hit.info;
+  if (hit) return hit.info;
   var errors = [];
+  var before = { app: locks.app, demo: locks.demo };
   var answer = await askWindows({ type: 'unibox-describe', fileId: fileId }, clientId, { errors: errors });
   if (!answer) {
     // A window that has the file but can't reach it says why (its encrypted copy is missing, say).
@@ -167,17 +250,22 @@ async function describe(fileId, clientId) {
     throw why ? httpError(why.status || 502, why.error) : httpError(403, 'Secure Box is locked.');
   }
   var info = answer.data;
+  info.session = sessionOf(answer.url);
   info.plan = S.plan(info.entry);
+  // Good until that window's session locks, even if it locked while the key was being made ready.
+  info.lock = before[info.session];
   info.key = await S.importKey(info.entry);
+  held(info);
   // Later questions about this file go to the window that knew it (the demo keeps its sample
   // files per window, and downloads arrive without a window of their own).
   info.clientId = answer.clientId;
-  known.set(fileId, { info: info, expires: Date.now() + 60000 });
+  remember(fileId, info);
   return info;
 }
 
 /** A stream of encrypted bytes [start, end] of the file. */
 async function encrypted(info, start, end, signal) {
+  var fileId = held(info).entry.id;
   if (info.source === 'link') return linkBytes(info, start, end, signal);
   if (info.source === 'page') return pageBytes(info, start, end);
   var res = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(info.id) + '?alt=media', {
@@ -187,7 +275,7 @@ async function encrypted(info, start, end, signal) {
     signal: signal,
   });
   if (res.status === 401 || res.status === 403) {
-    known.delete(info.entry.id);
+    drop(fileId, info);
     throw httpError(401, 'Google Drive access expired. Reconnect in Secure Box.');
   }
   if (res.status === 404) throw httpError(404, 'This file’s encrypted copy is missing from your Google Drive.');
@@ -204,6 +292,7 @@ async function encrypted(info, start, end, signal) {
 async function linkBytes(info, start, end, signal) {
   var refreshed = false;
   for (;;) {
+    held(info);
     if (!info.links || !info.links.length) {
       if (!refreshed) {
         refreshed = true;
@@ -246,7 +335,7 @@ function pageBytes(info, start, end) {
       pull: async function (controller) {
         var last = Math.min(end, next + PAGE_PIECE - 1);
         var errors = [];
-        var reply = await ask({ type: 'unibox-read', name: info.entry.blob, start: next, end: last }, info.clientId, { wait: READ_WAIT, errors: errors });
+        var reply = await ask({ type: 'unibox-read', name: held(info).entry.blob, start: next, end: last }, info.clientId, { wait: READ_WAIT, errors: errors });
         if (stopped) return;
         if (!reply || !reply.bytes || reply.bytes.byteLength !== last - next + 1) {
           var why = errors.pop();
@@ -302,7 +391,7 @@ async function header(info) {
   var reader = new S.Reader(await encrypted(info, 0, S.HEADER - 1));
   var bytes = await reader.read(S.HEADER);
   reader.cancel();
-  info.prefix = S.checkHeader(bytes, info.entry);
+  info.prefix = S.checkHeader(bytes, held(info).entry);
   info.header = bytes;
 }
 
@@ -326,23 +415,7 @@ async function serve(event, url) {
   var entry = info.entry;
   var p = info.plan;
 
-  if (url.searchParams.get('part') === 'thumb') {
-    if (!p.thumbChunks) throw httpError(404, 'No thumbnail.');
-    var thumbReader = new S.Reader(await encrypted(info, 0, p.contentStart - 1));
-    var head = await thumbReader.read(S.HEADER);
-    if (!info.prefix) {
-      info.prefix = S.checkHeader(head, entry);
-      info.header = head;
-    }
-    var parts = [];
-    for (var t = 0; t < p.thumbChunks; t++) {
-      var len = Math.min(p.chunk, entry.thumbBytes - t * p.chunk);
-      var sealedThumb = await thumbReader.read(len + S.TAG);
-      parts.push(await S.decryptChunk(info.key, info.prefix, t, t === p.thumbChunks - 1 ? 3 : 2, info.header, sealedThumb));
-    }
-    thumbReader.cancel();
-    return new Response(new Blob(parts, { type: 'image/jpeg' }), { headers: headersFor(entry, { 'Content-Type': 'image/jpeg' }) });
-  }
+  if (url.searchParams.get('part') === 'thumb') return thumbnail(info);
 
   var download = url.searchParams.has('download');
   var size = entry.size;
@@ -376,6 +449,66 @@ async function serve(event, url) {
 }
 
 /**
+ * The file's thumbnail (a small JPEG), decrypted whole. A lock stops it at once. It's handed over
+ * as bytes, not as a Blob: a Blob would stay in the browser's blob storage until this worker
+ * collects its garbage.
+ */
+async function thumbnail(info) {
+  var p = info.plan;
+  var entry = info.entry;
+  if (!p.thumbChunks) throw httpError(404, 'No thumbnail.');
+  var abort = new AbortController();
+  var run = {
+    session: info.session,
+    stop: function () {
+      forget(info);
+      abort.abort();
+    },
+  };
+  live.add(run);
+  var reader = null;
+  var parts = [];
+  try {
+    reader = new S.Reader(await encrypted(info, 0, p.contentStart - 1, abort.signal));
+    var head = await reader.read(S.HEADER);
+    if (!info.prefix) {
+      info.prefix = S.checkHeader(head, held(info).entry);
+      info.header = head;
+    }
+    for (var t = 0; t < p.thumbChunks; t++) {
+      var len = Math.min(p.chunk, entry.thumbBytes - t * p.chunk);
+      var sealed = await reader.read(len + S.TAG);
+      parts.push(await S.decryptChunk(keyOf(info), info.prefix, t, t === p.thumbChunks - 1 ? 3 : 2, info.header, sealed));
+    }
+    var image = parts.length === 1 ? parts.pop() : joined(parts);
+    return new Response(image, { headers: headersFor(entry, { 'Content-Type': 'image/jpeg' }) });
+  } catch (err) {
+    throw abort.signal.aborted ? httpError(403, 'Secure Box is locked.') : err;
+  } finally {
+    live.delete(run);
+    if (reader) reader.cancel();
+    parts.forEach(function (part) {
+      part.fill(0);
+    });
+  }
+}
+
+/** `parts` in one array. */
+function joined(parts) {
+  var out = new Uint8Array(
+    parts.reduce(function (n, part) {
+      return n + part.length;
+    }, 0),
+  );
+  var at = 0;
+  parts.forEach(function (part) {
+    out.set(part, at);
+    at += part.length;
+  });
+  return out;
+}
+
+/**
  * Reads a stream's first piece before replying: a file that can't be read then gets an error
  * reply that says why, instead of a reply that breaks off.
  */
@@ -401,38 +534,60 @@ async function primed(stream) {
   );
 }
 
-/** Decrypted bytes [from, to] of a file, fetched and decrypted chunk by chunk as they're read. */
+/**
+ * Decrypted bytes [from, to] of a file, fetched and decrypted chunk by chunk as they're read.
+ * Locking stops it at once (lockDown).
+ */
 function plainStream(info, from, to) {
   var p = info.plan;
   var sp = S.span(p, from, to);
   var abort = new AbortController();
   var reader = null;
   var index = sp.first;
+  var run = { session: info.session, stop: null };
+  var end = function () {
+    live.delete(run);
+    abort.abort();
+    if (reader) reader.cancel();
+  };
   return new ReadableStream(
     {
+      start: function (controller) {
+        run.stop = function () {
+          end();
+          forget(info);
+          try {
+            controller.error(httpError(403, 'Secure Box is locked.'));
+          } catch (err) {
+            /* it had ended already */
+          }
+        };
+        live.add(run);
+      },
       pull: async function (controller) {
         try {
           if (!reader) reader = new S.Reader(await encrypted(info, sp.start, sp.end, abort.signal));
           var sealed = await reader.read(S.chunkLength(p, index));
-          var plain = await S.decryptChunk(info.key, info.prefix, index, index === p.contentChunks - 1 ? 1 : 0, info.header, sealed);
+          var plain = await S.decryptChunk(keyOf(info), info.prefix, index, index === p.contentChunks - 1 ? 1 : 0, info.header, sealed);
           var chunkStart = index * p.chunk;
           var a = Math.max(from, chunkStart) - chunkStart;
           var b = Math.min(to + 1, chunkStart + plain.length) - chunkStart;
           if (b > a) controller.enqueue(plain.subarray(a, b));
           index++;
           if (index > sp.last) {
-            reader.cancel();
+            end();
             controller.close();
           }
         } catch (err) {
-          abort.abort();
-          controller.error(err);
+          end();
+          try {
+            controller.error(err);
+          } catch (ended) {
+            /* stopped by a lock already */
+          }
         }
       },
-      cancel: function () {
-        abort.abort();
-        if (reader) reader.cancel();
-      },
+      cancel: end,
     },
     { highWaterMark: 2 },
   );

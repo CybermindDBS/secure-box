@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { bytesText, clearAgain, contentsOf, describeContents, destinations, dropCopies, lookThere, openTheirs, placeOfOpen, reconnect, transfer } from '../../session/migrate.js';
 import { companyName, providerName } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
-import { switchVault } from '../../session/vaults.js';
+import { letGoOfMaster, switchVault } from '../../session/vaults.js';
 import { FormError, PasswordInput } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { Modal } from './Modal.jsx';
@@ -297,8 +297,17 @@ export function MoveVaultDialog({ close }) {
     heading.current?.focus({ preventScroll: true });
   }, [step]);
   useEffect(() => () => controller.current?.abort(), []);
+  // The master key of a vault opened here with its own master password: wiped when the dialog
+  // closes, or another place is chosen, unless your vault now opens with it.
+  const theirs = useRef(null);
+  const holdTheirs = (master) => {
+    if (theirs.current !== master) letGoOfMaster(theirs.current);
+    theirs.current = master;
+  };
+  useEffect(() => () => letGoOfMaster(theirs.current), []);
 
   const look = async (row) => {
+    holdTheirs(null);
     setPicked(row);
     setProblem(null);
     setStep('looking');
@@ -325,7 +334,9 @@ export function MoveVaultDialog({ close }) {
       setUnlocking(true);
       try {
         ready = await openTheirs(ready, secret);
+        holdTheirs(ready.their.master);
         setPlan(ready);
+        setSecret(''); // it opened that vault: it isn't needed again
       } catch (err) {
         setUnlocking(false);
         return setSecretError(err.message);
@@ -353,6 +364,8 @@ export function MoveVaultDialog({ close }) {
       });
       clearTimeout(timer.current);
       timer.current = 0;
+      // Done: the vault that was there, decrypted to combine the two, isn't needed any more.
+      setPlan((p) => (p ? { ...p, there: null } : p));
       setResult(done);
       setStep('done');
     } catch (err) {

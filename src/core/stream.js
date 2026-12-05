@@ -11,6 +11,10 @@ let downloads = 0; // downloads the worker is serving, as it last said (sw.js an
 /** Downloads under way, from any window: known right away, for asking before this page closes. */
 export const downloadsUnderWay = () => downloads;
 
+// Locking, or leaving the page with the vault open (cloud.js): a ZIP download not yet started
+// isn't wanted any more, and the paths it lists go.
+window.addEventListener('secure-box:locking', () => zipJobs.clear());
+
 /**
  * `describe(fileId, { fresh })` -> { entry, source: 'drive'|'link'|'page', token?, id?, links? } or null when
  * locked; `fresh` asks for new addresses when the old ones stopped working.
@@ -94,4 +98,20 @@ export function downloadsRunning() {
 export function forgetStreams() {
   zipJobs.clear();
   navigator.serviceWorker?.controller?.postMessage({ type: 'unibox-forget' });
+}
+
+/**
+ * Locking: the service worker drops every key and token of this session at once, and stops what
+ * it's decrypting for it (playback, downloads). Resolves once it's told.
+ */
+export async function lockStreams() {
+  const message = { type: 'unibox-lock' };
+  const worker = navigator.serviceWorker?.controller;
+  if (worker) return worker.postMessage(message);
+  // A page the worker doesn't control (opened with Shift+Reload, say) may still have answered it.
+  try {
+    (await navigator.serviceWorker?.getRegistration())?.active?.postMessage(message);
+  } catch {
+    /* no worker: nothing to tell */
+  }
 }

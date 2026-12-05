@@ -1,7 +1,8 @@
 /**
  * Small browser helpers the session uses: choosing files, saving a download, the clipboard
- * (sensitive values are wiped after 30 seconds), and dates in words.
+ * (sensitive values are wiped after 30 seconds, and when Secure Box locks), and dates in words.
  */
+import { noteSecretOnClipboard, secretOnClipboard } from './memory.js';
 
 /** Opens the browser's file picker for one file; resolves null when cancelled. */
 export function pickFile(accept = '') {
@@ -28,10 +29,13 @@ export function pickFiles({ accept = '', multiple = true, folder = false } = {})
   });
 }
 
+const downloadUrls = new Set(); // what was handed to the browser to download, kept a minute
+
 /** Saves `contents` (a Blob, string or bytes) as a download named `filename`. */
 export function downloadFile(filename, contents, type = 'application/octet-stream') {
   const blob = contents instanceof Blob ? contents : new Blob([contents], { type });
   const url = URL.createObjectURL(blob);
+  downloadUrls.add(url);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
@@ -39,10 +43,20 @@ export function downloadFile(filename, contents, type = 'application/octet-strea
   document.body.append(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    downloadUrls.delete(url);
+  }, 60_000);
+}
+
+/** Locking: what was handed to the browser to download (exported passwords, say) is let go at once. */
+export function revokeDownloads() {
+  for (const url of downloadUrls) URL.revokeObjectURL(url);
+  downloadUrls.clear();
 }
 
 let clipboardGeneration = 0;
+let secretCopied = false; // the last thing this window copied is sensitive, and not wiped yet
 
 async function writeClipboard(value) {
   try {
@@ -65,18 +79,53 @@ async function writeClipboard(value) {
   }
 }
 
-/** Copies text; sensitive values are wiped from the clipboard after 30 seconds. */
+/**
+ * Copies text. A sensitive value is wiped from the clipboard after 30 seconds, and at once when
+ * Secure Box locks (wipeClipboard).
+ */
 export async function copyText(value, { sensitive = true } = {}) {
   await writeClipboard(value);
   const generation = ++clipboardGeneration;
+  secretCopied = sensitive;
+  noteSecretOnClipboard(sensitive ? Date.now() + 30_000 : null);
   if (!sensitive) return;
-  setTimeout(() => {
-    const wipe = () => {
-      if (generation === clipboardGeneration) navigator.clipboard.writeText('').catch(() => {});
-    };
-    if (document.hasFocus()) wipe();
-    else window.addEventListener('focus', wipe, { once: true });
-  }, 30_000);
+  setTimeout(() => whenFocused(() => generation === clipboardGeneration && emptyClipboard()), 30_000);
+}
+
+/** Runs `fn` now if this window is in front, or else once it is: only then may it write to the clipboard. */
+function whenFocused(fn) {
+  if (document.hasFocus()) fn();
+  else window.addEventListener('focus', fn, { once: true });
+}
+
+/** Empties the clipboard. Resolves false when the browser doesn't let this window write to it. */
+async function emptyClipboard() {
+  try {
+    await navigator.clipboard.writeText('');
+  } catch {
+    return false;
+  }
+  secretCopied = false;
+  noteSecretOnClipboard(null);
+  return true;
+}
+
+/**
+ * Locking: a password copied from the vault, in this window or another, leaves the clipboard at
+ * once. Only the window in front may write to the clipboard: when this one isn't, the next Secure
+ * Box page that is wipes it (below).
+ */
+export async function wipeClipboard() {
+  if (!secretCopied && secretOnClipboard() === null) return;
+  if (document.hasFocus() && (await emptyClipboard())) return;
+  noteSecretOnClipboard(0);
+}
+
+// A password copied before this page loaded (before a lock or a reload, or in a window closed
+// since) is wiped all the same: once it's due, when this page is in front.
+const due = secretOnClipboard();
+if (due !== null) {
+  setTimeout(() => whenFocused(() => secretOnClipboard() === due && emptyClipboard()), Math.max(0, due - Date.now()));
 }
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });

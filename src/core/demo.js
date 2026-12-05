@@ -297,6 +297,9 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
 
   let keyringText = empty ? null : serializeKeyring(doc);
   let current = empty ? null : { text: await cipher.seal(vault), rev: '1' };
+  // Only the encrypted copy is kept, as in a cloud: the sample vault in the clear goes (the
+  // functions below would otherwise keep it alive, passwords and all).
+  vault = null;
   let revision = 1;
   const history = new Map(current ? [[current.rev, current.text]] : []); // every save, as Google Drive keeps them
   const save = (text) => {

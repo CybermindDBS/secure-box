@@ -20,7 +20,7 @@
  */
 import './stream-core.js';
 import './zip-core.js';
-import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64Url, fromUtf8, importHkdfKey, randomBytes, toBase64Url, utf8 } from './crypto.js';
+import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64Url, fromUtf8, importHkdfKey, importPasswordKey, randomBytes, toBase64Url, utf8, wipe } from './crypto.js';
 import { encryptFile, layout } from './fileformat.js';
 
 const S = globalThis.UniboxStream;
@@ -48,7 +48,7 @@ async function accountKey(master, salt) {
 }
 
 async function passwordKey(password, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', utf8(String(password).normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  const base = await importPasswordKey(password);
   return crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
@@ -183,7 +183,8 @@ export function boxAccess(box, master) {
 
 /**
  * Unlocks a box with the account's master key or its sharing password. Returns the file key and
- * the decrypted metadata { kind, name, type, mtime, size }.
+ * the decrypted metadata { kind, name, type, mtime, size }. The caller wipes the file key once
+ * it's used: openContent() imports it, so it can go right after that.
  */
 export async function unlockBox(box, { master = null, password = '' } = {}) {
   const { header } = box;
@@ -205,6 +206,7 @@ export async function unlockBox(box, { master = null, password = '' } = {}) {
       fileKey = null; // not this copy; try the next one
     }
   }
+  if (fileKey?.length !== 32) wipe(fileKey);
   if (!fileKey || fileKey.length !== 32) {
     const access = boxAccess(box, master);
     if (failure === 'damaged') throw damaged();
@@ -216,9 +218,13 @@ export async function unlockBox(box, { master = null, password = '' } = {}) {
   try {
     meta = JSON.parse(fromUtf8(await decryptAesGcm(await metadataKey(fileKey), fromBase64Url(header.meta.iv), fromBase64Url(header.meta.data), bind('meta', header.id, header.kind))));
   } catch {
+    wipe(fileKey);
     throw damaged();
   }
-  if (meta.kind !== header.kind || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.name !== 'string') throw damaged();
+  if (meta.kind !== header.kind || !Number.isSafeInteger(meta.size) || meta.size < 0 || typeof meta.name !== 'string') {
+    wipe(fileKey);
+    throw damaged();
+  }
   return { fileKey, meta };
 }
 

@@ -15,6 +15,26 @@ export function randomBytes(length) {
   return webcrypto.getRandomValues(new Uint8Array(length));
 }
 
+/**
+ * Overwrites byte arrays that held a secret (key bytes, password bytes, decrypted plaintext) with
+ * zeros once they're used, so the secret doesn't wait in memory for the garbage collector.
+ * WebCrypto copies key data when it's imported, so a key's bytes can go right after importKey.
+ * (Strings can't be overwritten in JavaScript: they're dropped instead, for the collector.)
+ */
+export function wipe(...parts) {
+  for (const part of parts) if (ArrayBuffer.isView(part)) new Uint8Array(part.buffer, part.byteOffset, part.byteLength).fill(0);
+}
+
+/** Imports a PBKDF2 base key from a password, wiping the password's bytes right after. */
+export async function importPasswordKey(password) {
+  const bytes = utf8(String(password).normalize('NFKC'));
+  try {
+    return await subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveKey']);
+  } finally {
+    wipe(bytes);
+  }
+}
+
 export function toBase64(bytes) {
   let binary = '';
   for (let i = 0; i < bytes.length; i += 0x8000) {

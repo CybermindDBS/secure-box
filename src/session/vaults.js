@@ -6,6 +6,7 @@
  * Unlock: sign in (or open this device's vault) -> load the key ring and the encrypted vault ->
  * the master password (PBKDF2) unwraps the master key -> the vault is decrypted in this browser.
  */
+import { wipe } from '../core/crypto.js';
 import { DEMO_PASSWORD, createDemoBackend } from '../core/demo.js';
 import { GoogleError, beginGoogleSignIn, reconnectWithPopup, takeGoogleRedirect } from '../core/google.js';
 import {
@@ -216,6 +217,11 @@ function rememberLeftVault() {
 
 const streamSources = () => [{ backend: state.backend, vault: state.vault }, ...leftVaults];
 
+// Locking: the vaults opened before this one go at once (their files stop streaming).
+window.addEventListener('secure-box:locking', () => {
+  leftVaults.length = 0;
+});
+
 async function describeForStream(fileId, options) {
   if (!state.unlocked) return null;
   for (const { backend, vault } of streamSources()) {
@@ -398,8 +404,17 @@ export function startOverInCloud() {
 }
 
 export function showUnlock(error = '') {
+  recoveryText = ''; // a recovery key read from a kit, if Forgot master password was left unused
   showPanel('unlock', { error, status: state.lockMessage, demoPassword: DEMO ? DEMO_PASSWORD : '' });
   state.lockMessage = '';
+}
+
+/** Whether master key `master` is in use: the open vault's, a vault's opened this session, or one waiting for its vault. */
+const masterInUse = (master) => state.master === master || state.pendingApp?.master === master || [...(state.masters?.values() || [])].some((entry) => entry.master === master);
+
+/** Wipes the bytes of a master key unlocked for a moment that nothing open uses (any more). */
+export function letGoOfMaster(master) {
+  if (master?.key && !masterInUse(master)) wipe(master.key);
 }
 
 /** Why a master password didn't open the key ring, as helpfully as this browser can say. */
@@ -739,6 +754,7 @@ export function markArriving() {
 export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }) {
   // A window that joined another keeps that window's unlock time, so the session limit still holds.
   Object.assign(state, { master, cipher, vault, rev, lastSync: Date.now(), unlocked: true, unlockedAt, pendingApp: null });
+  recoveryText = '';
   noteActivity();
   channel?.postMessage({ type: 'unlocked', sub: state.identity?.sub });
   state.provider ||= state.backend?.provider || 'google';
@@ -1124,8 +1140,9 @@ let joining = false;
 export async function joinOtherWindow(ownAuth = null) {
   if (!channel || joining || state.unlocked) return false;
   joining = true;
+  let shared = null;
   try {
-    const shared = await requestSession();
+    shared = await requestSession();
     if (!shared || state.unlocked) return false;
     if (shared.vault?.provider === 'local') {
       // The other window has this device's vault open: open the same one.
@@ -1168,6 +1185,7 @@ export async function joinOtherWindow(ownAuth = null) {
     return true;
   } finally {
     joining = false;
+    letGoOfMaster(shared?.master); // the other window's key, when this one didn't open with it
   }
 }
 

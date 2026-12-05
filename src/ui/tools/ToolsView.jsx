@@ -446,6 +446,7 @@ function TextTool() {
   const textMode = useStore(toolsStore, (s) => s.textMode);
   const out = useStore(toolsStore, (s) => s.textOut);
   const secret = useStore(toolsStore, (s) => s.textOutSecret);
+  const shared = useStore(toolsStore, (s) => s.textOutShared);
   const error = useStore(toolsStore, (s) => s.textError);
   const errorCode = useStore(toolsStore, (s) => s.textErrorCode);
   const busy = useStore(toolsStore, (s) => s.busy === 'text');
@@ -457,7 +458,15 @@ function TextTool() {
   const [openPassword, setOpenPassword] = useState('');
   const encrypt = textMode === 'encrypt';
   const status = !encrypt ? messageStatus(text) : null;
-  const go = () => run(() => runText(encrypt ? { password, confirm, share } : { password: openPassword }));
+  const go = () =>
+    run(async () => {
+      // Once used, the passwords typed here go: the tab stays in the page while you're elsewhere.
+      if (await runText(encrypt ? { password, confirm, share } : { password: openPassword })) {
+        setPassword('');
+        setConfirm('');
+        setOpenPassword('');
+      }
+    });
   return (
     <div className="tool">
       <Segmented
@@ -559,7 +568,7 @@ function TextTool() {
           </header>
           <textarea className={`input textarea text-area${secret ? '' : ' mono'}`} rows={secret ? 6 : 8} readOnly spellCheck={false} aria-label="Result" value={out} />
           <p className="tool-note">
-            {secret ? 'Copies are cleared from the clipboard after 30 seconds.' : password && (share || !unlocked) ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
+            {secret ? 'Copies are cleared from the clipboard after 30 seconds.' : shared ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
           </p>
           <button type="button" className="link-btn tool-clear" onClick={startOverText}>
             Start over
@@ -573,6 +582,7 @@ function TextTool() {
 /** The Encrypt & decrypt tab: the same with or without a vault. */
 export function ToolsView() {
   const mode = useStore(toolsStore, (s) => s.mode);
+  const cleared = useStore(toolsStore, (s) => s.cleared || 0); // cleared after a while: the forms start empty
   const unlocked = useSession((s) => s.unlocked);
   return (
     <div className="tools">
@@ -596,7 +606,7 @@ export function ToolsView() {
             ]}
           />
         </header>
-        {mode === 'files' ? <FileTool /> : <TextTool />}
+        {mode === 'files' ? <FileTool key={cleared} /> : <TextTool key={cleared} />}
       </div>
     </div>
   );

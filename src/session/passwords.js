@@ -2,6 +2,7 @@
  * The Passwords tab: items (logins and secure notes), CSV import and export, and the account's
  * key ring: master password, Emergency Kit and key ring backup.
  */
+import { wipe } from '../core/crypto.js';
 import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unlockWithPassword, withNewPassword, withNewRecovery } from '../core/keyring.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
@@ -269,7 +270,7 @@ export async function changePassword({ current, next, confirm }) {
     // On top of the newest copy, so it never undoes a change made in another window or device.
     const doc = await freshenOpenKeyring();
     try {
-      await unlockWithPassword(doc, current);
+      wipe((await unlockWithPassword(doc, current)).key); // only a check: the open vault has the key
     } catch (err) {
       if (err instanceof KeyringError) return 'Your current master password is not correct.';
       throw err;

@@ -2,17 +2,20 @@
  * Saving and syncing the open vault, keeping the cloud sign-in fresh (Reconnect without
  * locking), the idle and session locks, and locking every Secure Box window together.
  */
-import { downloadsRunning, forgetStreams } from '../core/stream.js';
+import { wipe } from '../core/crypto.js';
+import { downloadsRunning, forgetStreams, lockStreams } from '../core/stream.js';
 import { GoogleError, reconnectWithPopup } from '../core/google.js';
 import { MicrosoftError, reconnectMicrosoftWithPopup, refreshMicrosoft } from '../core/microsoft.js';
 import { VaultError, applyChange, parseEnvelope } from '../core/vault.js';
-import { answerAll, ask, confirmDialog, loadPart, toast } from './bridge.js';
+import { stopWorkers } from '../workers/pool.js';
+import { answerAll, ask, confirmDialog, dismissDialogs, loadPart, toast, toasts } from './bridge.js';
 import { files } from './files.js';
+import { revokeDownloads, wipeClipboard } from './io.js';
 import { lockedAt, rememberLock, setLockReason } from './memory.js';
 import { companyName, isDevice, providerName } from './places.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
-import { editingDirty, editingName } from './viewer.js';
+import { closeViewer, editingDirty, editingName } from './viewer.js';
 import { channel } from './windows.js';
 
 // ===========================================================================
@@ -255,11 +258,35 @@ export function startAutoLock() {
     if (state.unlocked && state.auth?.provider === 'microsoft' && !driveFresh(10 * 60_000)) refreshQuietly();
   }, 60_000);
   window.addEventListener('pageshow', checkAutoLock);
+  window.addEventListener('pagehide', leaveForCache);
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted && leftForCache) location.replace(appAddress());
+  });
   document.addEventListener('visibilitychange', () => {
     checkAutoLock();
     if (document.visibilityState === 'visible' && state.unlocked && Date.now() - state.lastSync > 60_000 && !document.querySelector('dialog[open]')) syncNow({ quiet: true });
   });
 }
+
+let leftForCache = false;
+
+/**
+ * The browser keeps this page in its back/forward cache (another page opened in this tab), where
+ * nothing runs: neither Auto-lock nor a lock in another window would reach it. So it lets go of
+ * the vault at once, as a closed window would (the other windows stay unlocked). Shown again, it
+ * reloads, and opens as a new window does.
+ */
+function leaveForCache(event) {
+  if (!event.persisted || !state.unlocked) return;
+  leftForCache = true;
+  state.unlocked = false;
+  letGoOfDecrypted();
+  letGoOfKeys();
+  window.dispatchEvent(new Event('secure-box:left')); // main.jsx: the screen lets go too
+}
+
+/** This page's address, as a fresh start. */
+const appAddress = () => `${location.pathname}${DEMO ? '?demo' : ''}`;
 
 let checkingLock = false;
 let lockWaits = false; // the session limit passed while transfers were running
@@ -361,6 +388,11 @@ export async function lockWhenAsked() {
 /**
  * Locks this window, and every other Secure Box window of this browser with it (they share one
  * session). `fromOtherWindow` marks a lock that another window started.
+ *
+ * It takes effect at once: before anything is waited for, the vault leaves the screen and this
+ * page's memory, the streaming worker drops its keys and stops decrypting, and a copied password
+ * leaves the clipboard. Only a save still on its way keeps the vault and its key, for up to 4
+ * seconds, so a change isn't lost. Then the page reloads, which drops whatever is left.
  */
 export async function lock(reason = 'manual', { fromOtherWindow = false } = {}) {
   if (reason !== 'manual' && !state.unlocked) return;
@@ -370,14 +402,43 @@ export async function lock(reason = 'manual', { fromOtherWindow = false } = {}) 
     rememberLock();
     channel?.postMessage({ type: 'lock', reason });
   }
+  const told = Promise.all([lockStreams(), wipeClipboard()]);
+  letGoOfDecrypted();
   // Uploads whose encrypted copies are stored go into the vault first, so none is left behind.
   const waiting = files.saveWaiting().catch(() => {});
   if (reason === 'manual' || fromOtherWindow) await Promise.race([Promise.all([saveChain, waiting]), pause(4000)]);
-  forgetStreams();
+  await Promise.race([told, pause(1000)]);
   // Uploads that hadn't finished stop with the page: the unlock card says so ("idle:2").
   const kind = reason === 'manual' && fromOtherWindow ? 'other' : reason;
   const stopped = files.unfinishedCount();
   setLockReason(stopped ? `${kind}:${stopped}` : kind);
-  // Reloading is the most reliable way to drop every decrypted secret, key and token from memory.
-  location.replace(`${location.pathname}${DEMO ? '?demo' : ''}`);
+  letGoOfKeys();
+  location.replace(appAddress());
+}
+
+/**
+ * A lock's first step, before anything is waited for: the vault leaves the screen (which shows
+ * "Loading…", as the page does when it reloads), and the page lets go of everything decrypted
+ * but what a save on its way needs: open files and thumbnails, downloads handed to the browser,
+ * what Encrypt & decrypt holds, dialogs and messages, and the workers reading documents.
+ */
+function letGoOfDecrypted() {
+  state.locking = true;
+  dismissDialogs();
+  toasts.set([]);
+  closeViewer({ fromHistory: true });
+  files.reset();
+  tools.clear();
+  stopWorkers();
+  revokeDownloads();
+  window.dispatchEvent(new Event('secure-box:locking'));
+  Object.assign(state, { section: 'vault', gate: { panel: 'loading' }, selectedId: null, query: '', chosen: new Set(), chosenAnchor: null, revealed: new Set(), pendingKit: null });
+  publish();
+}
+
+/** A lock's last step: the master keys' bytes are wiped, and the vault, its key and the cloud's sign-in let go. */
+function letGoOfKeys() {
+  for (const { master } of state.masters.values()) wipe(master?.key);
+  wipe(state.master?.key);
+  Object.assign(state, { master: null, masters: new Map(), cipher: null, vault: null, loaded: null, backend: null, auth: null, auths: {} });
 }

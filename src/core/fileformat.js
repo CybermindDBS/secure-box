@@ -17,7 +17,7 @@
  * chunks can't be reordered, dropped, truncated or moved between files without detection,
  * and huge files never have to fit in memory.
  */
-import { decryptAesGcm, encryptAesGcm, fromBase64Url, importAesKey, padme, randomBytes, toBase64Url } from './crypto.js';
+import { decryptAesGcm, encryptAesGcm, fromBase64Url, importAesKey, padme, randomBytes, toBase64Url, wipe } from './crypto.js';
 
 export const CHUNK_SIZE = 1024 * 1024;
 export const HEADER_BYTES = 35;
@@ -88,8 +88,17 @@ export function layout({ size, thumbBytes = 0, chunk = CHUNK_SIZE }) {
  * Returns the per-file key (base64url) and layout facts the vault index needs. `rawKey` is
  * only passed when the caller must know the key up front (local .sbox boxes).
  */
-export async function encryptFile({ file, fileId, thumbnail = null, rawKey = randomBytes(32), write, onProgress, signal }) {
-  const key = await importAesKey(rawKey, ['encrypt']);
+export async function encryptFile({ file, fileId, thumbnail = null, rawKey = null, write, onProgress, signal }) {
+  // A key made here is wiped once imported (the vault keeps it as text); a caller's key is the caller's.
+  const own = !rawKey;
+  const raw = rawKey || randomBytes(32);
+  const keyText = toBase64Url(raw);
+  let key;
+  try {
+    key = await importAesKey(raw, ['encrypt']);
+  } finally {
+    if (own) wipe(raw);
+  }
   const prefix = randomBytes(7);
   const chunk = CHUNK_SIZE;
   const header = buildHeader(chunk, prefix, fileId);
@@ -114,7 +123,7 @@ export async function encryptFile({ file, fileId, thumbnail = null, rawKey = ran
     await write(ciphertext);
     onProgress?.(end / plan.padded);
   }
-  return { key: toBase64Url(rawKey), chunk, thumbBytes, encryptedSize: plan.total };
+  return { key: keyText, chunk, thumbBytes, encryptedSize: plan.total };
 }
 
 /** Reads exact byte counts from a ReadableStream. */
@@ -190,7 +199,13 @@ class StreamReader {
 export async function decryptFile(stream, entry, { part = 'content', onProgress, signal } = {}) {
   const reader = new StreamReader(stream);
   try {
-    const key = await importAesKey(fromBase64Url(entry.key), ['decrypt']);
+    const raw = fromBase64Url(entry.key);
+    let key;
+    try {
+      key = await importAesKey(raw, ['decrypt']);
+    } finally {
+      wipe(raw);
+    }
     const chunk = entry.chunk || CHUNK_SIZE;
     const plan = layout({ size: entry.size, thumbBytes: entry.thumbBytes || 0, chunk });
     const header = await reader.read(HEADER_BYTES);

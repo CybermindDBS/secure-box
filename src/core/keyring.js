@@ -11,7 +11,7 @@
  * change (new password, new kit) bumps its revision, and the newest copy replaces older ones. The
  * revision is signed with the master key itself, so an old copy can't be passed off as newer.
  */
-import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64, hmacSha256, importHkdfKey, randomBytes, toBase64, toBase64Url, toHex, utf8 } from './crypto.js';
+import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64, hmacSha256, importHkdfKey, importPasswordKey, randomBytes, toBase64, toBase64Url, toHex, utf8, wipe } from './crypto.js';
 
 export const KEYRING_FILE_NAME = 'Secure Box Key Ring.json';
 export const PBKDF2_ITERATIONS = 600_000;
@@ -30,7 +30,7 @@ export class KeyringError extends Error {
 const aad = (kid, slot, extra = '') => utf8(`${FORMAT}:1:${kid}:${slot}${extra ? `:${extra}` : ''}`);
 
 async function passwordKey(password, salt, iterations) {
-  const base = await crypto.subtle.importKey('raw', utf8(password.normalize('NFKC')), 'PBKDF2', false, ['deriveKey']);
+  const base = await importPasswordKey(password);
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
     base,
@@ -40,7 +40,14 @@ async function passwordKey(password, salt, iterations) {
   );
 }
 
-const recoveryKey = async (bytes, salt) => deriveAesKey(await importHkdfKey(bytes), salt, 'secure-box/recovery-key/v1');
+/** The key a recovery key's bytes make; the bytes are wiped once imported. */
+async function recoveryKey(bytes, salt) {
+  try {
+    return deriveAesKey(await importHkdfKey(bytes), salt, 'secure-box/recovery-key/v1');
+  } finally {
+    wipe(bytes);
+  }
+}
 
 async function seal(key, p1, additionalData) {
   const { iv, ciphertext } = await encryptAesGcm(key, p1, additionalData);
@@ -50,7 +57,9 @@ async function seal(key, p1, additionalData) {
 async function open(key, slot, additionalData) {
   try {
     const p1 = await decryptAesGcm(key, fromBase64(slot.iv), fromBase64(slot.wrapped), additionalData);
-    return p1.length === 32 ? p1 : null;
+    if (p1.length === 32) return p1;
+    wipe(p1);
+    return null;
   } catch {
     return null;
   }
@@ -192,10 +201,20 @@ async function revisionKey(master) {
 // then the later change wins (isNewer).
 const revisionData = (doc, revision, updated) => utf8(JSON.stringify([FORMAT, doc.kid, revision, updated, doc.password, doc.recovery]));
 
+/** The HMAC of a revision; the signing key's bytes are wiped as soon as it's made. */
+async function revisionMac(master, data) {
+  const key = await revisionKey(master);
+  try {
+    return toBase64Url(await hmacSha256(key, data));
+  } finally {
+    wipe(key);
+  }
+}
+
 /** Stamps `doc` with `revision` and the time, signed with the master key (HMAC over the key slots). */
 export async function signRevision(doc, master, revision) {
   const updated = new Date().toISOString();
-  const mac = toBase64Url(await hmacSha256(await revisionKey(master), revisionData(doc, revision, updated)));
+  const mac = await revisionMac(master, revisionData(doc, revision, updated));
   const signed = { ...doc, revision, updated, revisionMac: mac };
   checked.set(signed, revision);
   return signed;
@@ -207,7 +226,7 @@ const checked = new WeakMap(); // doc -> revision, once verified with the master
 export async function verifyRevision(doc, master) {
   let revision = 0;
   if (Number.isSafeInteger(doc.revision) && doc.revision > 0 && typeof doc.revisionMac === 'string' && typeof doc.updated === 'string' && doc.kid === master.kid) {
-    const expected = toBase64Url(await hmacSha256(await revisionKey(master), revisionData(doc, doc.revision, doc.updated)));
+    const expected = await revisionMac(master, revisionData(doc, doc.revision, doc.updated));
     if (expected === doc.revisionMac) revision = doc.revision;
   }
   checked.set(doc, revision);

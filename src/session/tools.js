@@ -10,7 +10,7 @@
  * written straight into a folder you pick, a piece at a time. Elsewhere they're saved as
  * downloads, which means each result is assembled in memory first.
  */
-import { generatePassword } from '../core/crypto.js';
+import { generatePassword, wipe } from '../core/crypto.js';
 import { formatBytes } from '../core/filetypes.js';
 import { KeyringError, keyFileKind, parseKeyring, passwordProblem, unlockWithPassword, unlockWithRecovery } from '../core/keyring.js';
 import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../core/localbox.js';
@@ -176,6 +176,7 @@ const blank = () => ({
   textMode: 'encrypt', // 'encrypt' | 'decrypt'
   textOut: '',
   textOutSecret: false, // decrypted text: copies are wiped from the clipboard after 30 s
+  textOutShared: false, // the encrypted message also opens with a password (the form has let go of it)
   textError: '',
   textErrorCode: '',
 });
@@ -191,10 +192,10 @@ const used = () => {
 
 export const tools = {
   busy: () => Boolean(get().busy),
-  /** Drops everything chosen, typed and decrypted here. */
+  /** Drops everything chosen, typed and decrypted here (`cleared` tells the forms to empty too). */
   clear() {
     controller?.abort();
-    toolsStore.set((s) => ({ mode: s.mode, ...blank() }));
+    toolsStore.set((s) => ({ mode: s.mode, ...blank(), cleared: (s.cleared || 0) + 1 }));
   },
   /** Back from "Unlock your vault": a message waiting to be read opens now. */
   afterUnlock() {
@@ -428,6 +429,15 @@ export async function openBoxes({ password = '', backupSecret = '' }) {
       return set({ error: err.message });
     }
   }
+  try {
+    return await openChosen(ready, { password, backupKey });
+  } finally {
+    wipe(backupKey?.key); // a key ring backup's master key opens these files, and goes
+  }
+}
+
+/** openBoxes(), once it knows the keys: decrypts what they open. */
+async function openChosen(ready, { password, backupKey }) {
   // Nothing to open with: say what's missing instead of failing every file.
   const keyOf = (box) => keyFor(box) || (backupKey && boxAccess(box, backupKey).mine ? backupKey : null);
   const opensWith = ({ box }) => keyOf(box) || (password && boxAccess(box, null).password);
@@ -454,7 +464,12 @@ export async function openBoxes({ password = '', backupSecret = '' }) {
     const progress = (p) => set({ status: `${step}Decrypting ${file.name}… ${percent(p)}` });
     try {
       const unlocked = await unlockBox(box, { master: keyOf(box), password });
-      const content = await openContent(file, box, unlocked);
+      let content;
+      try {
+        content = await openContent(file, box, unlocked);
+      } finally {
+        wipe(unlocked.fileKey); // imported by openContent: the bytes aren't needed again
+      }
       const { meta } = unlocked;
       const produce = async (write) => {
         for await (const bytes of content.stream({ signal, onProgress: progress })) await write(bytes);
@@ -531,7 +546,7 @@ export function messageStatus(text) {
   }
 }
 
-/** Encrypt or Decrypt, whichever the tab is on. */
+/** Encrypt or Decrypt, whichever the tab is on. Resolves true when it worked (the form then drops its passwords). */
 export async function runText({ password = '', confirm = '', share = false } = {}) {
   used();
   const s = get();
@@ -555,6 +570,7 @@ export async function runText({ password = '', confirm = '', share = false } = {
     try {
       const plain = await openMessage(message, { master: key, password });
       set({ busy: '', textOut: plain, textOutSecret: true });
+      return true;
     } catch (err) {
       set({ busy: '', textError: err.code === 'other-account' ? 'This message was made with another Secure Box vault.' : err.message, textErrorCode: err.code || '' });
     }
@@ -570,7 +586,8 @@ export async function runText({ password = '', confirm = '', share = false } = {
   set({ busy: 'text', textError: '' });
   try {
     const armored = await sealText({ text: value, master, password: withPassword ? password : '' });
-    set({ busy: '', textOut: armored, textOutSecret: false });
+    set({ busy: '', textOut: armored, textOutSecret: false, textOutShared: withPassword });
+    return true;
   } catch (err) {
     set({ busy: '', textError: err.message });
   }
