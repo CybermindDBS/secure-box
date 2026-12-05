@@ -3,7 +3,7 @@
  * locking), the idle and session locks, and locking every Secure Box window together.
  */
 import { wipe } from '../core/crypto.js';
-import { downloadsRunning, forgetStreams, lockStreams } from '../core/stream.js';
+import { forgetStreams, lockStreams, streamsBusy } from '../core/stream.js';
 import { GoogleError, reconnectWithPopup } from '../core/google.js';
 import { MicrosoftError, reconnectMicrosoftWithPopup, refreshMicrosoft } from '../core/microsoft.js';
 import { VaultError, applyChange, parseEnvelope } from '../core/vault.js';
@@ -17,6 +17,7 @@ import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
 import { channel } from './windows.js';
+import { workCount } from './work.js';
 
 // ===========================================================================
 // Saving & syncing
@@ -289,7 +290,7 @@ function leaveForCache(event) {
 const appAddress = () => `${location.pathname}${DEMO ? '?demo' : ''}`;
 
 let checkingLock = false;
-let lockWaits = false; // the session limit passed while transfers were running
+let lockWaits = false; // the session limit passed while work was under way (said once)
 
 export async function checkAutoLock() {
   if (!state.unlocked || checkingLock) return;
@@ -300,21 +301,23 @@ export async function checkAutoLock() {
   if (state.unlockedAt > now) state.unlockedAt = now;
   // Another window locked while this one was asleep or in the back/forward cache.
   if (lockedAt() > state.unlockedAt) return lock('other', { fromOtherWindow: true });
-  // Uploads, local encryption and playing media count as activity.
-  if (files.busy() || tools.busy() || state.device.busy || state.moving || mediaPlaying()) noteActivity();
+  // Work under way here, and playing media, count as activity (which keeps the other windows
+  // unlocked too).
+  if (holding(workHere()) || mediaPlaying()) noteActivity();
   const reason = Date.now() - lastActivity >= idleLimit() ? 'idle' : Date.now() - state.unlockedAt >= sessionLimit() ? 'expired' : null;
   if (!reason) return;
   checkingLock = true;
   try {
-    // What's under way in any window (uploads, downloads, work on this device's vault) finishes
-    // first: locking would stop it. Paused uploads don't hold the lock: they wait for Reconnect,
-    // and a vault must never stay open for something that won't finish by itself.
-    const running = await transfersRunning();
+    // What's under way in any window finishes first: locking would stop it. Paused uploads and
+    // unsaved changes don't hold the lock: they wait for you, and a vault must never stay open
+    // for something that won't finish by itself.
+    const work = await workUnderWay();
     if (!state.unlocked) return;
-    if (running.total) {
+    if (holding(work)) {
       if (reason === 'expired' && !lockWaits) {
         lockWaits = true;
-        toast(`Your session is over. Secure Box locks once ${running.total === 1 ? 'the transfer finishes' : 'the transfers finish'}.`);
+        const { list, one } = underWayText(work);
+        toast(`Your session is over. Secure Box locks once ${list} ${one ? 'has' : 'have'} finished.`);
       }
       return;
     }
@@ -324,56 +327,101 @@ export async function checkAutoLock() {
   }
 }
 
+const DEVICE_WORK = { backup: 'backing up your vault on this device', restore: 'restoring a backup on this device', delete: 'deleting your vault on this device' };
+const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [], unsaved: [] });
+
 /**
- * What a lock would stop, in this window and the others: uploads under way, uploads paused until
- * Reconnect, downloads (any window), and work on the vault on this device (a move, backup or
- * restore). `total` counts what is under way, which a lock waits for; paused uploads aren't in it.
+ * What this window has under way that a lock would cut short: { uploads, paused, downloads,
+ * tasks, unsaved }. `tasks` says in words what else is under way ("moving your vault",
+ * "encrypting 3 files"). Paused uploads (they wait for Reconnect) and unsaved changes wait for
+ * you: Lock asks about them, but Auto-lock doesn't wait for them. The other windows hear it too
+ * (windows.js), since a lock locks them all.
  */
-export async function transfersRunning() {
-  const [elsewhere, downloads] = await Promise.all([busyElsewhere(), downloadsRunning()]);
-  const uploads = files.runningCount() + elsewhere.uploads;
-  const paused = files.pausedCount() + elsewhere.paused;
-  const device = (state.device.busy || state.moving ? 1 : 0) + elsewhere.device;
-  return { uploads, paused, downloads, device, total: uploads + downloads + device };
+export function workHere() {
+  if (!state.unlocked) return nothingUnderWay();
+  const tasks = [];
+  if (state.moving) tasks.push(state.moving === 'copy' ? 'copying your vault' : 'moving your vault');
+  if (DEVICE_WORK[state.device.doing]) tasks.push(DEVICE_WORK[state.device.doing]);
+  const tool = tools.underWay();
+  if (tool) tasks.push(tool);
+  if (workCount('export')) tasks.push('exporting your passwords');
+  if (workCount('import')) tasks.push('importing passwords');
+  return { uploads: files.runningCount(), paused: files.pausedCount(), downloads: workCount('download'), tasks, unsaved: editingDirty() ? [editingName()] : [] };
 }
 
-/** What the other Secure Box windows of this browser have under way (they answer at once). */
-function busyElsewhere(wait = 300) {
-  const found = { uploads: 0, paused: 0, device: 0 };
-  if (!channel) return Promise.resolve(found);
-  const id = crypto.randomUUID();
-  const onMessage = ({ data }) => {
-    if (data?.type !== 'busy' || data.id !== id) return;
-    found.uploads += Number(data.uploads) || 0;
-    found.paused += Number(data.paused) || 0;
-    found.device += data.device ? 1 : 0;
+/** How much under way keeps Secure Box unlocked: everything but paused uploads and unsaved changes. */
+const holding = (work) => work.uploads + work.downloads + work.tasks.length;
+
+/**
+ * What's under way in every Secure Box window of this browser (they lock together), with the
+ * downloads the streaming worker is serving.
+ */
+export async function workUnderWay() {
+  const { downloads, windows } = await streamsBusy();
+  const all = [workHere(), ...(await busyElsewhere(windows))];
+  const sum = (key) => all.reduce((n, work) => n + work[key], 0);
+  return {
+    uploads: sum('uploads'),
+    paused: sum('paused'),
+    downloads: downloads + sum('downloads'),
+    tasks: [...new Set(all.flatMap((work) => work.tasks))],
+    unsaved: [...new Set(all.flatMap((work) => work.unsaved))],
   };
-  channel.addEventListener('message', onMessage);
-  channel.postMessage({ type: 'busy?', id });
-  return new Promise((resolve) =>
-    setTimeout(() => {
+}
+
+const strings = (list) => (Array.isArray(list) ? list.filter((s) => typeof s === 'string') : []);
+
+/**
+ * What the other Secure Box windows of this browser have under way (workHere, from each). Each
+ * answers at once: this is done when all `expected` have (the streaming worker counts them), or
+ * after `wait` ms when it can't tell how many there are or one is asleep.
+ */
+function busyElsewhere(expected = null, wait = 300) {
+  const found = [];
+  if (!channel || expected === 0) return Promise.resolve(found);
+  const id = crypto.randomUUID();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
       channel.removeEventListener('message', onMessage);
       resolve(found);
-    }, wait),
-  );
+    };
+    const onMessage = ({ data }) => {
+      if (data?.type !== 'busy' || data.id !== id) return;
+      found.push({ uploads: Number(data.uploads) || 0, paused: Number(data.paused) || 0, downloads: Number(data.downloads) || 0, tasks: strings(data.tasks), unsaved: strings(data.unsaved) });
+      if (found.length === expected) done();
+    };
+    const timer = setTimeout(done, wait);
+    channel.addEventListener('message', onMessage);
+    channel.postMessage({ type: 'busy?', id });
+  });
 }
 
 export const counted = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : '');
+/** "a", "a and b", "a, b and c". */
+const listOf = (parts) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`);
 
-/** Lock (button, menu): asks first when locking would stop something, since nothing asks after. */
+/**
+ * What's under way, in words ("2 uploads and moving your vault"), and whether it's one thing.
+ * `paused`: paused uploads are named too (Lock stops them; Auto-lock doesn't wait for them).
+ */
+function underWayText(work, { paused = false } = {}) {
+  const uploads = work.uploads + (paused ? work.paused : 0);
+  const parts = [counted(uploads, 'upload', 'uploads'), counted(work.downloads, 'download', 'downloads'), ...work.tasks].filter(Boolean);
+  return { list: listOf(parts), one: parts.length === 1 && uploads + work.downloads <= 1 };
+}
+
+/** Lock (button, menu): asks first when locking would stop something, in any window, since nothing asks after. */
 export async function lockWhenAsked() {
-  const running = await transfersRunning();
-  const uploads = running.uploads + running.paused;
-  const what = [counted(uploads, 'upload', 'uploads'), counted(running.downloads, 'download', 'downloads')].filter(Boolean).join(' and ');
-  const unsaved = editingDirty() ? editingName() : '';
-  if (what || running.device || unsaved) {
-    const n = uploads + running.downloads;
+  const work = await workUnderWay();
+  const { list, one } = underWayText(work, { paused: true });
+  const unsaved = work.unsaved.map((name) => `“${name}”`);
+  if (list || unsaved.length) {
     const ok = await confirmDialog({
       title: 'Lock now?',
       message: [
-        unsaved && `Your changes to “${unsaved}” aren’t saved, and locking discards them.`,
-        what && `${what[0].toUpperCase()}${what.slice(1)} ${n === 1 ? 'hasn’t' : 'haven’t'} finished. Locking now stops ${n === 1 ? 'it' : 'them'}.`,
-        running.device && 'Your vault on this device is still being moved, backed up or restored, and locking stops that partway.',
+        unsaved.length && `Your changes to ${listOf(unsaved)} aren’t saved, and locking discards them.`,
+        list && `${list[0].toUpperCase()}${list.slice(1)} ${one ? 'hasn’t' : 'haven’t'} finished. Locking now stops ${one ? 'it' : 'them'}.`,
       ]
         .filter(Boolean)
         .join(' '),

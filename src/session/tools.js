@@ -182,8 +182,26 @@ const used = () => {
   lastUse = Date.now();
 };
 
+/** "a file", "3 files", "a folder", "2 files and folders": what's left to encrypt. */
+function jobsText(jobs) {
+  const folders = jobs.filter((j) => j.kind === 'folder').length;
+  if (jobs.length === 1) return folders ? 'a folder' : 'a file';
+  return `${jobs.length} ${!folders ? 'files' : folders === jobs.length ? 'folders' : 'files and folders'}`;
+}
+
 export const tools = {
   busy: () => Boolean(get().busy),
+  /** What's under way, in words, for Lock to ask about ("encrypting 3 files"); '' when nothing is. */
+  underWay() {
+    const s = get();
+    if (s.busy === 'encrypt') return s.jobs.length ? `encrypting ${jobsText(s.jobs)}` : 'encrypting files';
+    if (s.busy === 'open') {
+      const left = s.boxes.filter((b) => b.box && !b.failure).length;
+      return left === 1 ? 'decrypting a file' : left ? `decrypting ${left} files` : 'decrypting files';
+    }
+    if (s.busy === 'text') return s.textMode === 'decrypt' ? 'decrypting a message' : 'encrypting a message';
+    return '';
+  },
   /** Drops everything chosen, typed and decrypted here (`cleared` tells the forms to empty too). */
   clear() {
     controller?.abort();

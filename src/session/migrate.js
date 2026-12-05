@@ -271,14 +271,17 @@ export async function readyToGo() {
  */
 export async function transfer(plan, { mode, replace = false, signal, onStep = () => {}, onProgress }) {
   if (state.moving) throw fail('A move is already under way.');
+  onStep('prepare');
+  // Reconnecting, if it's needed, is asked before the move counts as under way: Auto-lock waits
+  // for a move (cloud.js workHere), never for a question nobody is there to answer.
+  if (state.provider !== 'local') await at('from', ensureDrive());
+  if (state.moving) throw fail('A move is already under way.');
   const { dest } = plan;
   const source = { provider: state.provider, backend: state.backend, label: placeOfOpen(), email: state.identity?.email || '', sub: state.identity?.sub || '' };
-  state.moving = true;
+  state.moving = mode === 'copy' ? 'copy' : 'move';
   publish();
   const awake = keepAwake();
   try {
-    onStep('prepare');
-    if (state.provider !== 'local') await at('from', ensureDrive());
     await saveChain; // a save still on its way goes first
     await at('from', pullLatest()); // and anything another device saved since
     let sourceRev = state.rev;
@@ -394,7 +397,7 @@ export async function transfer(plan, { mode, replace = false, signal, onStep = (
     return result;
   } finally {
     awake.release();
-    state.moving = false;
+    state.moving = '';
     publish();
   }
 }

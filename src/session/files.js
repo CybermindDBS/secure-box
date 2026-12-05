@@ -17,12 +17,13 @@ import { forgetThumbs } from './thumbs.js';
 import { runTask } from '../workers/pool.js';
 import { collectTree, copiesInUse, folderChain, makeFileEntry, makeFolder, uniqueName, uniqueNameWhere, vaultIndex } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, driveFresh, ensureDrive } from './cloud.js';
+import { commit, driveFresh, ensureDrive, workHere } from './cloud.js';
 import { downloadFile, pickFiles } from './io.js';
 import { pushNav } from './nav.js';
 import { pref } from './prefs.js';
 import { DEMO, createStore, pause, state } from './store.js';
-import { dropFromViewer, editingDirty } from './viewer.js';
+import { dropFromViewer } from './viewer.js';
+import { doing } from './work.js';
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 export const ROOT_NAME = 'All files';
@@ -167,11 +168,11 @@ const setPending = (ids, what) => {
 // ===========================================================================
 const objectUrls = new Map();
 
-async function decryptHere(file, part = 'content') {
+async function decryptHere(file, part = 'content', { onProgress } = {}) {
   const plan = layout({ size: file.size, thumbBytes: file.thumbBytes, chunk: file.chunk });
   const end = part === 'thumb' ? plan.contentStart - 1 : plan.total - 1;
   const stream = await state.backend.readRange(file.blob, 0, end);
-  return decryptFile(stream, file, { part });
+  return decryptFile(stream, file, { part, onProgress });
 }
 
 export async function sourceUrl(file) {
@@ -306,14 +307,30 @@ export async function download(file) {
   await ensureDrive();
   // The worker streams the decrypted file straight into the browser's download.
   if (state.streaming) downloadViaWorker(fileUrl(file.id, { download: true }));
-  else downloadFile(file.name, new Blob(await decryptHere(file), { type: file.type }), file.type);
+  // Without it, the file is decrypted here first, counted as a download under way until it's
+  // handed to the browser (Auto-lock waits for it; Lock asks first).
+  else await doing('download', (moved) => saveHere(file, moved));
 }
 
+/** Decrypts `file` in the page and hands it to the browser as a download. */
+async function saveHere(file, moved) {
+  downloadFile(file.name, new Blob(await decryptHere(file, 'content', { onProgress: moved }), { type: file.type }), file.type);
+}
+
+/** Without the streaming worker, files go one at a time, each one decrypted here first. */
 async function downloadEach(list) {
   if (list.length > 10 && !(await confirmDialog({ title: `Download ${list.length} files?`, message: 'Each file is decrypted and saved separately. Your browser may ask to allow multiple downloads.', confirmLabel: 'Download' }))) return;
-  for (const file of list) {
-    await download(file);
-    await new Promise((r) => setTimeout(r, 400));
+  for (const [i, file] of list.entries()) {
+    await ensureDrive(); // Reconnect, when it's needed, isn't counted: it waits for you
+    // The files still to come count as under way too, until the last is handed over.
+    await doing(
+      'download',
+      async (moved) => {
+        await saveHere(file, moved);
+        if (i < list.length - 1) await pause(400); // let the browser start each download
+      },
+      list.length - i,
+    );
   }
 }
 
@@ -1093,12 +1110,15 @@ export async function stopAll() {
 
 const unfinished = () => reading > 0 || tasks.some((t) => ACTIVE.has(t.status));
 
-// Leaving the page while files are still uploading or downloading (or saving here), or with a
-// text file's changes unsaved, asks first: a download needs a Secure Box window for its keys
-// (and, from a vault on this device, for its bytes), so closing the last one stops it. A lock
-// never asks: it must always go through, and the lock button has asked already when it should.
+// Leaving the page while anything a lock would stop is under way (cloud.js workHere: uploads,
+// downloads, a move, Encrypt & decrypt...), or with a text file's changes unsaved, asks first:
+// a download needs a Secure Box window for its keys (and, from a vault on this device, for its
+// bytes), so closing the last one stops it. A lock never asks: it must always go through, and
+// the lock button has asked already when it should.
 window.addEventListener('beforeunload', (event) => {
-  if (state.unlocked && (unfinished() || downloadsUnderWay() > 0 || state.device.busy || state.moving || editingDirty())) event.preventDefault();
+  if (!state.unlocked) return;
+  const work = workHere();
+  if (unfinished() || downloadsUnderWay() > 0 || work.downloads || work.tasks.length || work.unsaved.length) event.preventDefault();
 });
 
 // ===========================================================================

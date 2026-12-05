@@ -6,9 +6,9 @@ import { trustedScriptUrl } from './trusted.js';
 
 let ready = false;
 const zipJobs = new Map(); // id -> { job, expires }: what a ZIP download contains (paths and file ids, no keys)
-let downloads = 0; // downloads the worker is serving, as it last said (sw.js announceDownloads)
+let downloads = 0; // downloads the worker is serving for this session, as it last said (sw.js announceDownloads)
 
-/** Downloads under way, from any window: known right away, for asking before this page closes. */
+/** Downloads under way, from any window of this session: known right away, for asking before this page closes. */
 export const downloadsUnderWay = () => downloads;
 
 // Locking, or leaving the page with the vault open (cloud.js): a ZIP download not yet started
@@ -79,17 +79,24 @@ export function zipUrl(job) {
   return `__unibox/zip/${id}/${encodeURIComponent(job.name)}`;
 }
 
-/** How many downloads the streaming worker is serving right now, from any window (0 if it can't tell). */
-export function downloadsRunning() {
+/**
+ * What the streaming worker knows before a lock: how many downloads it's serving for this session
+ * (from any of its windows), and how many other windows of this session are open. { downloads, windows }; windows is null
+ * when the worker can't tell (none, or no answer within a second).
+ */
+export function streamsBusy() {
   const worker = navigator.serviceWorker?.controller;
-  if (!worker) return Promise.resolve(0);
+  if (!worker) return Promise.resolve({ downloads: 0, windows: null });
   return new Promise((resolve) => {
     const reply = new MessageChannel();
-    const timer = setTimeout(() => resolve(0), 1000);
-    reply.port1.onmessage = (event) => {
+    const done = (data) => {
       clearTimeout(timer);
-      resolve(Number(event.data?.downloads) || 0);
+      reply.port1.onmessage = null;
+      reply.port1.close();
+      resolve({ downloads: Number(data?.downloads) || 0, windows: Number.isInteger(data?.windows) ? data.windows : null });
     };
+    const timer = setTimeout(() => done(null), 1000);
+    reply.port1.onmessage = (event) => done(event.data);
     worker.postMessage({ type: 'unibox-busy' }, [reply.port2]);
   });
 }

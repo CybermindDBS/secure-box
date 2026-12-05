@@ -5,8 +5,7 @@
  * pages from Secure Box's own address can join, and the demo has a channel of its own.
  */
 import { wipe } from '../core/crypto.js';
-import { idleLimit, lastActive, lock, noteActivity, sessionLimit, syncNow, tokenFromElsewhere } from './cloud.js';
-import { files } from './files.js';
+import { idleLimit, lastActive, lock, noteActivity, sessionLimit, syncNow, tokenFromElsewhere, workHere } from './cloud.js';
 import { lockedAt, lockedAtKey } from './memory.js';
 import { isDevice } from './places.js';
 import { DEMO, state } from './store.js';
@@ -66,8 +65,10 @@ export function listenToOtherWindows() {
         if (state.unlocked && isDevice() && data.kid === state.master?.kid) syncNow({ quiet: true });
         break;
       case 'busy?':
-        // Another window is about to lock: it waits for what's under way here, and says what it stops.
-        if (state.unlocked) channel.postMessage({ type: 'busy', id: data.id, uploads: files.runningCount(), paused: files.pausedCount(), device: Boolean(state.device.busy || state.moving) });
+        // Another window is about to lock: it waits for what's under way here, and says what it
+        // stops. Every window answers (a locked one has nothing under way), so it knows when it has
+        // heard them all.
+        channel.postMessage({ ...workHere(), type: 'busy', id: data.id });
         break;
       case 'vault-moved': {
         // Another window moved the vault this one has open (migrate.js): the place it reads from is cleared.

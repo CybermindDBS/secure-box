@@ -40,8 +40,21 @@ self.addEventListener('message', function (event) {
   if (type === 'unibox-forget') known.clear();
   else if (type === 'unibox-lock') lockDown(sessionOf(event.source && event.source.url));
   // A window about to lock asks first: locking would stop downloads that are still running.
-  else if (type === 'unibox-busy' && event.ports && event.ports[0]) event.ports[0].postMessage({ downloads: downloadsRunning() });
+  else if (type === 'unibox-busy' && event.ports && event.ports[0]) event.waitUntil(answerBusy(event.source, event.ports[0]));
 });
+
+/**
+ * Tells a window about to lock how many downloads are running, and how many other windows of its
+ * session are open: it asks them what they have under way, and is done once all have answered.
+ */
+async function answerBusy(asker, port) {
+  var session = sessionOf(asker && asker.url);
+  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  var windows = clients.filter(function (c) {
+    return (!asker || c.id !== asker.id) && sessionOf(c.url) === session;
+  }).length;
+  port.postMessage({ downloads: downloadsRunning(session), windows: windows });
+}
 
 /** Which session a Secure Box window belongs to: the demo's windows share one of their own. */
 function sessionOf(url) {
@@ -113,16 +126,17 @@ function drop(fileId, info) {
 }
 
 // ---------------------------------------------------------------------------
-// Downloads under way (single files and ZIPs, not playback). One that moved no data for two
+// Downloads under way (single files and ZIPs, not playback), each for its session: the demo's
+// don't keep Secure Box unlocked, nor the other way round. One that moved no data for two
 // minutes (paused, or stuck) no longer counts, so it can't keep Secure Box unlocked forever.
 // ---------------------------------------------------------------------------
-var downloads = new Set();
+var downloads = new Set(); // { session, at }
 
-function downloadsRunning() {
+function downloadsRunning(session) {
   var now = Date.now();
   var running = 0;
   downloads.forEach(function (d) {
-    if (now - d.at < 120000) running += 1;
+    if (d.session === session && now - d.at < 120000) running += 1;
   });
   return running;
 }
@@ -133,18 +147,22 @@ function downloadsRunning() {
  * needs a window for its keys (and, from a vault on this device, for its bytes).
  */
 function announceDownloads() {
-  var running = downloads.size;
   self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clients) {
     clients.forEach(function (client) {
+      var session = sessionOf(client.url);
+      var running = 0;
+      downloads.forEach(function (d) {
+        if (d.session === session) running += 1;
+      });
       client.postMessage({ type: 'unibox-downloads', running: running });
     });
   });
 }
 
-/** `stream`, counted as a download for as long as it runs. */
-function counted(stream) {
+/** `stream`, counted as a download of `session` for as long as it runs. */
+function counted(stream, session) {
   var reader = stream.getReader();
-  var record = { at: Date.now() };
+  var record = { session: session, at: Date.now() };
   downloads.add(record);
   announceDownloads();
   var finish = function () {
@@ -445,7 +463,7 @@ async function serve(event, url) {
 
   await header(info);
   var body = await primed(plainStream(info, from, to));
-  return new Response(download ? counted(body) : body, { status: status, headers: headersFor(entry, base) });
+  return new Response(download ? counted(body, info.session) : body, { status: status, headers: headersFor(entry, base) });
 }
 
 /**
@@ -626,7 +644,7 @@ async function serveZip(event, url) {
     },
     { highWaterMark: 2 },
   );
-  return new Response(counted(body), {
+  return new Response(counted(body, sessionOf(answer.url)), {
     headers: headersFor(null, {
       'Content-Type': 'application/zip',
       'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(job.name),
