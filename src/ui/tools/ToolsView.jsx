@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from 'react';
+import { EXPORT_KIND } from '../../core/exportbox.js';
 import { BOX_EXTENSION } from '../../core/localbox.js';
 import { toast } from '../../session/bridge.js';
 import { copyText, pickFile, pickFiles } from '../../session/io.js';
@@ -319,6 +320,8 @@ function OpenSection() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const statuses = useMemo(() => boxes.map((b) => boxStatus(b, backup)), [boxes, backup, version]);
   const needsPassword = statuses.some((s) => s.needs === 'password');
+  // Exported passwords open with the master password they were exported with.
+  const exportsOnly = boxes.every((b, i) => statuses[i].needs !== 'password' || b.box?.header.kind === EXPORT_KIND);
   const needsVault = statuses.some((s) => s.needs === 'vault');
   const ready = boxes.filter((b) => b.box).length;
   // Nothing here can open yet (every file needs a vault that isn't open): the button waits.
@@ -335,7 +338,9 @@ function OpenSection() {
         </h3>
       </header>
       <BoxList boxes={boxes} statuses={statuses} busy={busy} />
-      {needsPassword ? <PasswordInput id="box-open-password" label="The file’s password" value={password} onChange={setPassword} onEnter={go} mono /> : null}
+      {needsPassword ? (
+        <PasswordInput id="box-open-password" label={exportsOnly ? 'The master password it was exported with' : 'The file’s password'} value={password} onChange={setPassword} onEnter={go} mono={!exportsOnly} />
+      ) : null}
       {needsVault && !backup ? (
         <div className="tool-callout">
           <Icon name="vault" size={18} />

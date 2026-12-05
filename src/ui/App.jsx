@@ -9,6 +9,7 @@ import { Toasts } from './common/Toasts.jsx';
 import { useKeydown, useSession } from './hooks.js';
 import { VaultHome } from './home/VaultHome.jsx';
 import './files/FilesDialogs.jsx';
+import './passwords/PasswordDialogs.jsx';
 import { FilesView } from './files/FilesView.jsx';
 import { TransfersTray } from './files/TransfersTray.jsx';
 import { Viewer } from './viewer/Viewer.jsx';

@@ -11,6 +11,7 @@
  * downloads, which means each result is assembled in memory first.
  */
 import { generatePassword, wipe } from '../core/crypto.js';
+import { EXPORT_KIND } from '../core/exportbox.js';
 import { formatBytes } from '../core/filetypes.js';
 import { KeyringError, keyFileKind, parseKeyring, passwordProblem, unlockWithPassword, unlockWithRecovery } from '../core/keyring.js';
 import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../core/localbox.js';
@@ -19,7 +20,7 @@ import { toast } from './bridge.js';
 import { copyText, downloadFile } from './io.js';
 import { setSection } from './nav.js';
 import { pref, setPref } from './prefs.js';
-import { createStore, pause, state } from './store.js';
+import { createStore, pause, sessionKeys, state } from './store.js';
 import { runTask } from '../workers/pool.js';
 
 export const canPickFolder = () => typeof window.showDirectoryPicker === 'function';
@@ -146,15 +147,6 @@ async function unlockBackup(doc, secret) {
   } catch {
     throw new Error('That master password or recovery key doesn’t open this key ring backup.');
   }
-}
-
-/** Every master key unlocked this session (the open vault's first). */
-export function sessionKeys() {
-  if (!state.unlocked) return [];
-  const keys = new Map();
-  if (state.master) keys.set(state.master.kid, state.master);
-  for (const { master } of state.masters.values()) if (!keys.has(master.kid)) keys.set(master.kid, master);
-  return [...keys.values()];
 }
 
 const keyFor = (box) => sessionKeys().find((master) => boxAccess(box, master).mine) || null;
@@ -333,7 +325,7 @@ export function boxStatus(entry, backup = get().backup) {
   if (keyFor(box)) return { text: 'Opens with your vault', tone: 'ok', needs: '' };
   if (backup && boxAccess(box, { kid: backup.doc.kid }).mine) return { text: 'Opens with your key ring backup', tone: 'ok', needs: '' };
   const access = boxAccess(box, null);
-  if (access.password) return { text: 'Needs its password', tone: 'info', needs: 'password' };
+  if (access.password) return { text: box.header.kind === EXPORT_KIND ? 'Needs the master password it was exported with' : 'Needs its password', tone: 'info', needs: 'password' };
   return { text: state.unlocked ? 'Made with another Secure Box vault' : 'Made with a Secure Box vault', tone: 'info', needs: 'vault' };
 }
 
@@ -407,10 +399,11 @@ export async function encryptJobs({ password = '', confirm = '', share = false, 
 // ===========================================================================
 // Files: opening
 // ===========================================================================
-const failureOf = (err) => {
+const failureOf = (err, box) => {
+  const exported = box?.header.kind === EXPORT_KIND; // its password: the master password it was exported with
   if (err?.code === 'other-account') return { failure: state.unlocked ? 'Made with another Secure Box vault' : 'Made with a Secure Box vault', failureNeeds: 'vault' };
-  if (err?.code === 'needs-password') return { failure: 'Needs its password', failureNeeds: 'password' };
-  if (err?.code === 'wrong-password') return { failure: 'That password doesn’t open it', failureNeeds: 'password' };
+  if (err?.code === 'needs-password') return { failure: exported ? 'Needs the master password it was exported with' : 'Needs its password', failureNeeds: 'password' };
+  if (err?.code === 'wrong-password') return { failure: exported ? 'That isn’t the master password it was exported with' : 'That password doesn’t open it', failureNeeds: 'password' };
   return { failure: err?.message || String(err), failureNeeds: '' };
 };
 
@@ -492,7 +485,7 @@ async function openChosen(ready, { password, backupKey }) {
         break;
       }
       failed++;
-      const why = failureOf(err);
+      const why = failureOf(err, box);
       set({ boxes: get().boxes.map((b) => (b.id === entry.id ? { ...b, ...why } : b)) });
     }
   }

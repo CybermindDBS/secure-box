@@ -104,4 +104,13 @@ export function update(patch) {
   publish();
 }
 
+/** Every master key unlocked this session (the open vault's first). */
+export function sessionKeys() {
+  if (!state.unlocked) return [];
+  const keys = new Map();
+  if (state.master) keys.set(state.master.kid, state.master);
+  for (const { master } of state.masters.values()) if (!keys.has(master.kid)) keys.set(master.kid, master);
+  return [...keys.values()];
+}
+
 export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

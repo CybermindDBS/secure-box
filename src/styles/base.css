@@ -1068,6 +1068,15 @@ a.menu-item {
   width: min(420px, calc(100vw - 24px));
 }
 
+/* Exporting and importing passwords: room for the two choices, and a file name of any length wraps */
+.export-dialog {
+  width: min(480px, calc(100vw - 24px));
+}
+
+.export-dialog .panel-text {
+  overflow-wrap: anywhere;
+}
+
 @keyframes dialog-in {
   from {
     opacity: 0;
