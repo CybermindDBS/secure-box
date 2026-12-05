@@ -6,7 +6,7 @@
 
 **An encrypted vault for your files and passwords, in your own Google Drive or OneDrive, or only on your phone.<br>No sign-up, no ads, nothing collected.**
 
-[**Get it on Google Play**](https://play.google.com/store/apps/details?id=io.github.cyberminddbs.securebox) · [Open the website](https://box-6sd93.web.app) · [Privacy](https://box-6sd93.web.app/privacy.html)
+[**Get it on Google Play**](https://play.google.com/store/apps/details?id=io.github.cyberminddbs.securebox) · [Open the website](https://box-6sd93.web.app) · [How secure it is](#how-secure-it-is) · [Privacy](https://box-6sd93.web.app/privacy.html)
 
 </div>
 
@@ -46,6 +46,21 @@ Microsoft account; there's no Secure Box account to make.
 
 The [full guide](../README.md#get-started) covers the rest.
 
+## How secure it is
+
+- **Strong, standard encryption.** Everything is encrypted with AES-256-GCM, built into your
+  phone's browser, and every file has a key of its own. Your master password is stretched with
+  PBKDF2 at 600,000 rounds, as
+  [OWASP recommends](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#pbkdf2),
+  so every guess costs an attacker real work.
+- **Tamper-evident.** A file or a vault that was changed behind your back is refused, never shown.
+- **Nothing to break into.** There's no Secure Box server, so there's no account database to steal.
+- **Locking clears everything.** Secure Box locks after 10 minutes without use, or when you tap
+  **Lock**, and every key and everything it decrypted leave memory right away. It waits while an
+  upload, a download or a move is under way, and **Lock** asks first.
+
+There's more under [How secure it is](../README.md#how-secure-it-is) in the main README.
+
 ## Your privacy
 
 - **Encrypted on your phone.** Your files and passwords are encrypted with your master password
@@ -57,8 +72,7 @@ The [full guide](../README.md#get-started) covers the rest.
 - **Nothing collected.** No analytics, no ads, no trackers. Its Data safety section on Google Play
   says the same: no data collected or shared.
 - **Nothing left behind.** What you view or play isn't saved to your phone: a decrypted copy is
-  saved only when you download a file or open it in another app. Secure Box locks itself after 10
-  minutes without use.
+  saved only when you download a file or open it in another app.
 
 ## Good to know
 
