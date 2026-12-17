@@ -10,7 +10,7 @@ import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
 import { commit, describeSaveError, ensureDrive, notSavedWords, setSyncStatus, whyNotSaved } from './cloud.js';
-import { copyText, downloadFile, pickFile } from './io.js';
+import { copyAndTell, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
 import { PROVIDERS, providerName } from './places.js';
@@ -122,14 +122,7 @@ export function toggleReveal(key) {
   publish();
 }
 
-export async function copyValue(value, label, sensitive) {
-  try {
-    await copyText(value, { sensitive });
-    toast(sensitive ? `${label} copied · clears in 30s` : `${label} copied`);
-  } catch {
-    toast('The browser blocked clipboard access.', 'error');
-  }
-}
+export const copyValue = (value, label, sensitive) => copyAndTell(value, { label, sensitive });
 
 /** Marks one item, or several, as being saved or deleted (`what`), or as done (null). */
 const setPending = (ids, what) => {

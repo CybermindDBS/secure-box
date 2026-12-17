@@ -27,8 +27,8 @@ in your cloud is the same vault in both.
   or OneDrive, to have them on every device you use, or only on this phone, in a folder you choose.
 - **Play and view them right in your vault.** Videos and music stream with seeking, decrypted as
   they play, and photos and documents (PDF, Word, Excel, PowerPoint and more) open inside the app.
-- **Keep your passwords too:** logins and secure notes, a password generator, and copy buttons
-  that clear the clipboard after 30 seconds.
+- **Keep your passwords too:** logins and secure notes, a password generator, and copy buttons:
+  a copied password leaves the clipboard after 30 seconds, and Secure Box never reads your clipboard.
 - **Encrypt files, folders and text,** to keep or to share with a password. Whoever you send them
   to opens them in Secure Box, with no account.
 

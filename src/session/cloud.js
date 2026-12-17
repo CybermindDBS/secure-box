@@ -479,7 +479,8 @@ export async function lockWhenAsked() {
  *
  * It takes effect at once: before anything is waited for, the vault leaves the screen and this
  * page's memory, the streaming worker drops its keys and stops decrypting, and a copied password
- * leaves the clipboard. Only a save still on its way keeps the vault and its key, for up to 4
+ * leaves the clipboard (at the click on Lock, or else at the next click: wipeClipboard). Only a
+ * save still on its way keeps the vault and its key, for up to 4
  * seconds, so a change isn't lost. Then the page reloads, which drops whatever is left.
  */
 export async function lock(reason = 'manual', { fromOtherWindow = false } = {}) {

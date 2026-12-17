@@ -17,7 +17,7 @@ import { KeyringError, keyFileKind, parseKeyring, passwordProblem, unlockWithPas
 import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../core/localbox.js';
 import { looksLikeMessage, messageAccess, openMessage, readMessage, sealText } from '../core/textbox.js';
 import { toast } from './bridge.js';
-import { copyText, downloadFile } from './io.js';
+import { copyAndTell, downloadFile } from './io.js';
 import { setSection } from './nav.js';
 import { pref, setPref } from './prefs.js';
 import { createStore, pause, sessionKeys, state } from './store.js';
@@ -605,14 +605,9 @@ export async function runText({ password = '', confirm = '', share = false } = {
   return undefined;
 }
 
-export async function copyTextOut() {
+export function copyTextOut() {
   const s = get();
-  try {
-    await copyText(s.textOut, { sensitive: s.textOutSecret });
-    toast(s.textOutSecret ? 'Copied. It’s cleared from the clipboard in 30 seconds.' : 'Copied');
-  } catch {
-    toast('The browser blocked clipboard access.', 'error');
-  }
+  return copyAndTell(s.textOut, { sensitive: s.textOutSecret });
 }
 
 export function shareTextOut() {

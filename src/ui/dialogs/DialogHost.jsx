@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { emergencyKitText } from '../../core/keyring.js';
-import { answer, dialogs, toast } from '../../session/bridge.js';
+import { answer, dialogs } from '../../session/bridge.js';
 import { reconnectNow } from '../../session/cloud.js';
 import { BROWSER_VAULT } from '../../experiments.js';
 import { FOLDER_HINT } from '../../session/device.js';
 import { recoverWith } from '../../session/gone.js';
-import { copyText, downloadFile } from '../../session/io.js';
+import { copyAndTell, downloadFile } from '../../session/io.js';
 import { changePassword, keyringScope } from '../../session/passwords.js';
 import { openOwnKeyring } from '../../session/vaults.js';
 import { FormError, PasswordInput, StrengthMeter } from '../common/Fields.jsx';
@@ -342,13 +342,7 @@ export function KitSaver({ recovery, email, onSaved }) {
             type="button"
             className={`btn btn-ghost btn-sm${done.copy ? ' is-done' : ''}`}
             onClick={async () => {
-              try {
-                await copyText(recovery.text, { sensitive: true });
-                toast('Recovery key copied · cleared from the clipboard in 30 s');
-                mark('copy');
-              } catch {
-                toast('The browser blocked clipboard access.', 'error');
-              }
+              if (await copyAndTell(recovery.text, { label: 'Recovery key' })) mark('copy');
             }}
           >
             <Icon name={done.copy ? 'check' : 'copy'} size={16} />

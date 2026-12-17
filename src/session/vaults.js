@@ -34,7 +34,7 @@ import { driveFresh, ensureDrive, lock, noteActivity, setSyncStatus, startAutoLo
 import { bringOver } from './bringover.js';
 import { checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, showMissingDevice } from './device.js';
 import { files } from './files.js';
-import { copyText, downloadFile } from './io.js';
+import { copyAndTell, downloadFile } from './io.js';
 import * as memory from './memory.js';
 import { replaceNav } from './nav.js';
 import { leaveUnsavedItems } from './passwords.js';
@@ -650,10 +650,7 @@ export function downloadKit(recovery = state.pendingKit) {
 }
 
 /** Another way to keep it, where downloads don't land anywhere visible (#19). */
-export async function copyRecoveryKey(recovery = state.pendingKit) {
-  await copyText(recovery.text, { sensitive: true });
-  toast('Recovery key copied · cleared from the clipboard in 30 s');
-}
+export const copyRecoveryKey = (recovery = state.pendingKit) => copyAndTell(recovery.text, { label: 'Recovery key' });
 
 export const pendingRecoveryKey = () => state.pendingKit?.text || '';
 

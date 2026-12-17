@@ -22,7 +22,7 @@
       </header>
 
       <h1>Privacy</h1>
-      <p class="updated">Updated 23 November 2026</p>
+      <p class="updated">Updated 18 December 2026</p>
       <p>
         Secure Box is a vault for passwords, notes and files that encrypts everything in your browser. It's open source (AGPL-3.0): the code this site runs is
         <a href="https://github.com/CybermindDBS/secure-box">published on GitHub</a>, so anyone can check what it does.
@@ -62,9 +62,14 @@
       <h2>What your browser keeps</h2>
       <p>
         To open the right vault quickly, your browser keeps, on this device only: where your vault was last (Google Drive, OneDrive or this device), the email addresses you signed in with
-        and which of those accounts have a vault, view settings such as grid or list, when your master password last changed, when Secure Box last locked, and which folder a vault on this
-        device is in. None of it is secret: no passwords, keys or sign-in tokens. While you sign in, the tab briefly keeps the one-time codes the sign-in needs. Clearing this site's data in
-        your browser removes all of it.
+        and which of those accounts have a vault, view settings such as grid or list, when your master password last changed, when Secure Box last locked, when a password you copied is due
+        to be cleared from the clipboard (not the password), whether Secure Box has told you how it uses the clipboard, and which folder a vault on this device is in. None of it is secret:
+        no passwords, keys or sign-in tokens. While you sign in, the tab briefly keeps the one-time codes the sign-in needs. Clearing this site's data in your browser removes all of it.
+      </p>
+
+      <h2>Your clipboard</h2>
+      <p>
+        Secure Box only writes to your clipboard: what you copy, and later nothing, to clear a copied password after 30 seconds or when it locks. It never reads your clipboard, so it never asks your browser for clipboard access.
       </p>
 
       <h2>This website</h2>

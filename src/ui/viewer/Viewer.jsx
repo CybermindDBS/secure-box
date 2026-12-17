@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { canThumbnail, extOf, formatBytes, kindOf, typeLabel, viewerFor, TEXT_SNIFF_LIMIT } from '../../core/filetypes.js';
 import { looksLikeText } from '../../core/readers.js';
-import { toast } from '../../session/bridge.js';
+import { modalClosed, modalOpened, toast } from '../../session/bridge.js';
 import { driveFresh, ensureDrive } from '../../session/cloud.js';
 import { KIND_ICON, copyGone, deleteEntries, download, fetchBytes, fetchRange, fileForSharing, files, folderPath, isMissingCopy, missingCopyText, moveEntries, noteCopy, releaseUrls, renameEntry, sourceUrl } from '../../session/files.js';
 import { formatDate } from '../../session/io.js';
@@ -620,7 +620,13 @@ export function Viewer() {
     const dialog = ref.current;
     if (open && !dialog.open) dialog.showModal();
     if (!open && dialog.open) dialog.close();
+    if (open) modalOpened(dialog); // toasts show in it meanwhile
+    else modalClosed(dialog);
   }, [open]);
+  useEffect(() => {
+    const dialog = ref.current;
+    return () => modalClosed(dialog);
+  }, []);
 
   // Deleted or moved away in another window or device while open: on to the next, or close (#20).
   useEffect(() => {
