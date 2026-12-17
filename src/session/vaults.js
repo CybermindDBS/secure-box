@@ -37,6 +37,7 @@ import { files } from './files.js';
 import { copyText, downloadFile } from './io.js';
 import * as memory from './memory.js';
 import { replaceNav } from './nav.js';
+import { leaveUnsavedItems } from './passwords.js';
 import { PROVIDERS, backendFor, cipherFor, clientIdOf, cloudApp, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, microsoftReady, movedTo, placeOfVault, previousClientId, providerName, yourVault } from './places.js';
 import { pref } from './prefs.js';
 import { DEMO, pause, publish, state } from './store.js';
@@ -868,6 +869,9 @@ export async function switchVault(provider) {
   let backend = null;
   let goneHere = null; // this device's vault turned out deleted or moved outside Secure Box
   try {
+    // Items still being saved go into the open vault first; ones that weren't saved are let go
+    // (once you say so), or the open vault stays.
+    if (!(await leaveUnsavedItems())) return;
     let auth = null;
     if (provider === 'local') {
       setSwitchStep('find');

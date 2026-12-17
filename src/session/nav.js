@@ -5,7 +5,7 @@
 import { files } from './files.js';
 import { setPref } from './prefs.js';
 import { publish, state } from './store.js';
-import { selectItem } from './passwords.js';
+import { itemById, selectItem } from './passwords.js';
 import { runDeferredSignIn } from './vaults.js';
 import { closeViewer, editingDirty, requestCloseViewer, viewerIsOpen } from './viewer.js';
 
@@ -79,7 +79,7 @@ window.addEventListener('popstate', (event) => {
     if (target.section !== state.section) setSection(target.section, { push: false });
     if (state.section === 'files' && target.folder !== files.folder()) files.goTo(target.folder ?? null, { push: false });
     if (state.section === 'passwords' && narrow() && target.item !== state.selectedId) {
-      selectItem(target.item && state.vault?.items.some((it) => it.id === target.item) ? target.item : null, { push: false });
+      selectItem(itemById(target.item) ? target.item : null, { push: false });
     }
   } finally {
     restoring = false;

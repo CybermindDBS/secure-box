@@ -9,7 +9,7 @@ import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unloc
 import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, describeSaveError, ensureDrive } from './cloud.js';
+import { commit, describeSaveError, ensureDrive, notSavedWords, setSyncStatus, whyNotSaved } from './cloud.js';
 import { copyText, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
@@ -25,10 +25,25 @@ const narrow = () => window.matchMedia('(max-width: 760px)').matches;
 // ===========================================================================
 // The list and the open item
 // ===========================================================================
-export function visibleItems(vault = state.vault, query = state.query) {
+/**
+ * Every item as it's shown: the vault's, with the ones saved here that it doesn't have yet (being
+ * saved, or not saved: state.drafts) in their place, and new ones after them.
+ */
+export function withDrafts(vault = state.vault, drafts = state.drafts) {
   if (!vault) return [];
+  if (!drafts.size) return vault.items;
+  const items = vault.items.map((it) => drafts.get(it.id)?.item || it);
+  const there = new Set(vault.items.map((it) => it.id));
+  for (const [id, draft] of drafts) if (!there.has(id)) items.push(draft.item);
+  return items;
+}
+
+/** One item as it's shown (withDrafts), or null. */
+export const itemById = (id) => (id && (state.drafts.get(id)?.item || state.vault?.items.find((it) => it.id === id))) || null;
+
+export function visibleItems(vault = state.vault, query = state.query, drafts = state.drafts) {
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-  return vault.items
+  return withDrafts(vault, drafts)
     .filter((it) => !terms.length || terms.every((t) => `${it.title}\n${it.username}\n${it.url}\n${it.notes}`.toLowerCase().includes(t)))
     .sort((a, b) => collator.compare(a.title, b.title));
 }
@@ -130,68 +145,192 @@ const setPending = (ids, what) => {
 // ===========================================================================
 // Saving and deleting items
 // ===========================================================================
-/** Saves the editor's values; resolves '' when saved, or what went wrong. */
-export async function saveItem(values, previous = null) {
+// Saving doesn't keep the editor waiting: it closes at once, and the item shows in the list and
+// opens, saying "Saving…", while it's saved in the background. Until the vault has it, its new
+// version is a draft (state.drafts: { item, saved, change, error }; `saved` is the version the
+// vault has, null for a new item), shown in its place (withDrafts). Saved, the draft goes; not
+// saved, it stays, saying why, until it's saved (Try again, or Edit and Save) or discarded.
+const FIELDS = ['type', 'title', 'username', 'password', 'url', 'notes'];
+const running = new Set(); // saves and deletes under way, as promises that never reject
+
+/** Keeps `promise` (a save or a delete) among the ones under way until it's settled. */
+function track(promise) {
+  const settled = promise.then(
+    () => {},
+    () => {},
+  );
+  running.add(settled);
+  settled.then(() => running.delete(settled));
+  return settled;
+}
+
+/** Puts `draft` in place as item `id`'s unsaved version, or (null) takes it away. */
+function setDraft(id, draft) {
+  const next = new Map(state.drafts);
+  if (draft) next.set(id, draft);
+  else next.delete(id);
+  state.drafts = next;
+  publish();
+}
+
+const isInVault = (id) => state.vault.items.some((it) => it.id === id);
+const failedDrafts = () => [...state.drafts.values()].filter((draft) => draft.error);
+
+/**
+ * The editor's Save: with its values in order, the item is saved in the background (persist)
+ * and opens at once. Returns what's wrong with them, or '' (the editor closes).
+ */
+export function saveItem(values, shown = null) {
   const loginDetails = values.type === 'login' && (values.username.trim() || values.password || values.url.trim());
   if (!values.title.trim() && !values.notes.trim() && !loginDetails) return 'Add a title or some details first.';
-  const item = makeItem(values, previous);
+  const item = makeItem(values, shown);
+  // Edited again before it was saved: it still goes over the version the vault has.
+  const saved = shown && state.drafts.has(shown.id) ? state.drafts.get(shown.id).saved : shown;
   // An edit sends only the fields that changed, so another device's edits to the rest stay.
-  const fields = previous && Object.fromEntries(['type', 'title', 'username', 'password', 'url', 'notes'].filter((key) => item[key] !== previous[key]).map((key) => [key, item[key]]));
-  setPending(item.id, 'saving');
-  try {
-    await ensureDrive();
-    await commit(previous ? { op: 'item-update', item, fields } : { op: 'put', item });
-    state.selectedId = item.id;
-    state.revealed = new Set();
-    publish();
-    toast(previous ? 'Changes saved' : 'Saved to your vault');
-    return '';
-  } catch (err) {
-    return describeSaveError(err);
-  } finally {
-    setPending(item.id, null);
+  const fields = saved && Object.fromEntries(FIELDS.filter((key) => item[key] !== saved[key]).map((key) => [key, item[key]]));
+  setDraft(item.id, { item, saved, change: saved ? { op: 'item-update', item, fields } : { op: 'put', item }, error: '' });
+  state.revealed = new Set();
+  selectItem(item.id);
+  persist(item.id);
+  return '';
+}
+
+/**
+ * Saves item `id`'s draft to the vault, after other saves on their way (commit). Asking to
+ * Reconnect, if it's needed, comes first; then it counts as under way (Auto-lock waits for it,
+ * Lock asks first: cloud.js workHere). Not saved: why stays with the draft, and a message says
+ * so too, unless the item is open (its page says so).
+ */
+function persist(id) {
+  const draft = state.drafts.get(id);
+  if (!draft || state.pending.get(id)) return;
+  const { item, change } = draft;
+  const mine = () => state.drafts.get(id)?.item === item; // not edited again, discarded or let go (a lock) meanwhile
+  if (draft.error) setDraft(id, { ...draft, error: '' });
+  setPending(id, 'saving');
+  track(
+    (async () => {
+      try {
+        await ensureDrive();
+        await doing('save', () => commit(change), 1, id);
+        if (mine()) setDraft(id, null);
+      } catch (err) {
+        if (!mine()) return;
+        const why = whyNotSaved(err);
+        setDraft(id, { ...state.drafts.get(id), error: why });
+        if (state.section !== 'passwords' || state.selectedId !== id) toast(`${draft.saved ? `Your changes to “${item.title}” weren’t` : `“${item.title}” wasn’t`} saved. ${why}`, 'error');
+      } finally {
+        if (state.pending.get(id) === 'saving') setPending(id, null);
+      }
+    })(),
+  );
+}
+
+/** "Not saved" → Try again. */
+export const trySavingAgain = (id) => persist(id);
+
+/** "Not saved" → Discard: after asking, the item is as the vault has it again (a new one goes). */
+export async function discardItem(id) {
+  const draft = state.drafts.get(id);
+  if (!draft || state.pending.get(id)) return;
+  const ok = await confirmDialog(
+    draft.saved
+      ? { title: `Discard your changes to “${draft.item.title}”?`, message: 'They haven’t been saved. The item stays as your vault has it.', confirmLabel: 'Discard', danger: true }
+      : { title: `Discard “${draft.item.title}”?`, message: 'It hasn’t been saved, so it will be gone.', confirmLabel: 'Discard', danger: true },
+  );
+  if (ok && state.drafts.get(id) === draft) forget(id);
+}
+
+/** Lets go of item `id`'s draft. A new item leaves the list (and closes, if it's open). */
+function forget(id) {
+  setDraft(id, null);
+  if (!isInVault(id)) {
+    if (state.chosen.has(id)) state.chosen = new Set([...state.chosen].filter((other) => other !== id));
+    if (state.selectedId === id) closeDetail();
   }
+  // The list's "Not saved" was about it, and nothing is waiting to be saved now.
+  if (state.sync === 'error' && !failedDrafts().length) setSyncStatus('idle');
+  publish();
+}
+
+/**
+ * Before another vault opens in this one's place (vaults.js switchVault): saves and deletes under
+ * way here finish first, and what wasn't saved is let go, once you say so. Resolves false to stay.
+ */
+export async function leaveUnsavedItems() {
+  while (running.size) await Promise.all(running);
+  const drafts = [...state.drafts.values()];
+  if (!drafts.length) return true;
+  const titles = (list) => list.map((draft) => draft.item.title);
+  const { text, one } = notSavedWords(titles(drafts.filter((draft) => !draft.saved)), titles(drafts.filter((draft) => draft.saved)));
+  const ok = await confirmDialog({
+    title: 'Discard what isn’t saved?',
+    message: `${text} ${one ? 'isn’t' : 'aren’t'} saved, and switching to another vault discards ${one ? 'it' : 'them'}.`,
+    confirmLabel: 'Discard and switch',
+    danger: true,
+  });
+  if (!ok) return false;
+  state.drafts = new Map();
+  publish();
+  return true;
 }
 
 export async function deleteItem(item) {
+  // Never saved: the vault has nothing to delete, only the draft here to let go.
+  if (!isInVault(item.id)) return discardItem(item.id);
   const ok = await confirmDialog({ title: `Delete “${item.title}”?`, message: 'It will be removed from your vault on every device.', confirmLabel: 'Delete', danger: true });
-  if (!ok) return;
+  if (!ok || state.pending.get(item.id)) return;
   setPending(item.id, 'deleting');
-  try {
-    await ensureDrive();
-    await commit({ op: 'delete', id: item.id });
-    if (state.selectedId === item.id) state.selectedId = null;
-    if (state.chosen.has(item.id)) state.chosen = new Set([...state.chosen].filter((id) => id !== item.id));
-    publish();
-    toast('Item deleted');
-  } catch (err) {
-    toast(describeSaveError(err), 'error');
-  } finally {
-    setPending(item.id, null);
-  }
+  await track(
+    (async () => {
+      try {
+        await ensureDrive();
+        await doing('delete', () => commit({ op: 'delete', id: item.id }), 1, `“${item.title}”`);
+        if (state.drafts.has(item.id)) setDraft(item.id, null); // changes that weren't saved go with it
+        if (state.selectedId === item.id) state.selectedId = null;
+        if (state.chosen.has(item.id)) state.chosen = new Set([...state.chosen].filter((id) => id !== item.id));
+        publish();
+        toast('Item deleted');
+      } catch (err) {
+        toast(describeSaveError(err), 'error');
+      } finally {
+        setPending(item.id, null);
+      }
+    })(),
+  );
 }
 
 /** Deletes the chosen items, after asking, in one save. */
 export async function deleteChosen() {
   const ids = chosenIds();
   if (!ids.length || ids.some((id) => state.pending.get(id))) return;
-  if (ids.length === 1) return deleteItem(state.vault.items.find((it) => it.id === ids[0]));
+  if (ids.length === 1) return deleteItem(itemById(ids[0]));
   const ok = await confirmDialog({ title: `Delete ${ids.length} items?`, message: 'They will be removed from your vault on every device.', confirmLabel: 'Delete', danger: true });
   if (!ok) return;
-  setPending(ids, 'deleting');
-  try {
-    await ensureDrive();
-    await commit({ op: 'batch', changes: ids.map((id) => ({ op: 'delete', id })) });
-    const gone = new Set(ids);
-    if (gone.has(state.selectedId)) state.selectedId = null;
-    state.chosen = new Set([...state.chosen].filter((id) => !gone.has(id)));
-    publish();
-    toast(`${ids.length} items deleted`);
-  } catch (err) {
-    toast(describeSaveError(err), 'error');
-  } finally {
-    setPending(ids, null);
-  }
+  // Ones never saved have nothing in the vault to delete: they're let go here.
+  for (const id of ids) if (!isInVault(id)) forget(id);
+  const saved = ids.filter(isInVault);
+  if (!saved.length) return toast(`${ids.length} items deleted`);
+  setPending(saved, 'deleting');
+  await track(
+    (async () => {
+      try {
+        await ensureDrive();
+        const what = saved.length === 1 ? `“${itemById(saved[0]).title}”` : `${saved.length} items`;
+        await doing('delete', () => commit({ op: 'batch', changes: saved.map((id) => ({ op: 'delete', id })) }), 1, what);
+        const gone = new Set(saved);
+        for (const id of saved) if (state.drafts.has(id)) setDraft(id, null);
+        if (gone.has(state.selectedId)) state.selectedId = null;
+        state.chosen = new Set([...state.chosen].filter((id) => !gone.has(id)));
+        publish();
+        toast(`${ids.length} items deleted`);
+      } catch (err) {
+        toast(describeSaveError(err), 'error');
+      } finally {
+        setPending(saved, null);
+      }
+    })(),
+  );
 }
 
 // ===========================================================================
