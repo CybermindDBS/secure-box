@@ -16,7 +16,7 @@ STREAM AND VIEW, WITHOUT SAVING TO YOUR PHONE
 
 YOUR PASSWORDS TOO
 • Logins and secure notes in the same vault, with a password generator
-• Copy a username or password with one tap; the clipboard clears itself after 30 seconds
+• Copy a username or password with one tap; Secure Box clears it from your clipboard after 30 seconds and never reads it
 • Import and export CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others
 
 ENCRYPTION TOOLS FOR FILES, FOLDERS AND TEXT
