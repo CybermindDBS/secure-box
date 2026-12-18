@@ -1,22 +1,22 @@
 /**
  * Work under way in this window that a lock would cut short, besides the work that keeps its own
  * state (uploads, a move, this device's backups, Encrypt & decrypt): files decrypted here for a
- * download (when the streaming worker isn't running), and passwords being exported or imported.
- * Auto-lock waits for it, and Lock asks first (cloud.js workHere).
+ * download (when the streaming worker isn't running), passwords being exported or imported, and
+ * items being saved or deleted. Auto-lock waits for it, and Lock asks first (cloud.js workHere).
  *
  * Like a download in the streaming worker, work that has made no progress for two minutes (stuck,
  * or waiting for an answer) stops counting: nothing keeps Secure Box unlocked for ever. The time
  * is the page's own clock (performance.now), which a change of the computer's clock doesn't move.
  */
 const STALLED = 120_000;
-const under = new Set(); // { kind, n, at }
+const under = new Set(); // { kind, n, what, at }
 
 /**
- * Runs `job(moved)` counted as `n` of `kind` under way ('download', 'export' or 'import') until
- * it's done; `moved()` notes that it made progress.
+ * Runs `job(moved)` counted as `n` of `kind` under way ('download', 'export', 'import', 'save' or
+ * 'delete') until it's done; `moved()` notes that it made progress. `what` says which (workWhat).
  */
-export async function doing(kind, job, n = 1) {
-  const work = { kind, n, at: performance.now() };
+export async function doing(kind, job, n = 1, what = '') {
+  const work = { kind, n, what, at: performance.now() };
   under.add(work);
   try {
     return await job(() => {
@@ -33,4 +33,12 @@ export function workCount(kind) {
   let n = 0;
   for (const work of under) if (work.kind === kind && now - work.at < STALLED) n += work.n;
   return n;
+}
+
+/** Which of `kind` are under way and making progress: the `what` each was started with. */
+export function workWhat(kind) {
+  const now = performance.now();
+  const found = [];
+  for (const work of under) if (work.kind === kind && now - work.at < STALLED && work.what) found.push(work.what);
+  return found;
 }

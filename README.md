@@ -69,7 +69,7 @@ You don't have to take anyone's word for this:
 
 **Passwords and notes**
 - Logins and secure notes, with a password generator.
-- Copy buttons that clear the clipboard after 30 seconds, and when Secure Box locks.
+- Copy buttons. A copied password leaves the clipboard after 30 seconds, and when you lock; Secure Box never reads your clipboard.
 - Select several and delete them together.
 - Export your passwords and notes protected with your master password, or as a CSV. Import CSVs from Chrome, Firefox, Bitwarden, 1Password, LastPass and others.
 
@@ -168,7 +168,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - **A lock takes effect at once.** Before anything is waited for, the vault, open files and thumbnails leave the screen, the page lets go of what it decrypted, and the service worker drops its keys and stops whatever it's decrypting (playback, downloads). Only a save still on its way keeps the vault and its key, for up to 4 seconds, so a change isn't lost. Then the page reloads, which drops whatever is left.
 - **Secrets are wiped right after use.** Key bytes, password bytes and the decrypted bytes of the vault and of messages are overwritten with zeros as soon as they've been used, instead of waiting in memory for the garbage collector. Open files and thumbnails stay until Secure Box locks. Passwords typed into Encrypt & decrypt or Move or copy are cleared once used, and passwords shown in the clear are hidden again when you leave the Passwords tab.
 - A page your browser keeps in its back/forward cache (you went on to another site in the same tab) lets go of the vault at once, and reloads if you come back to it.
-- Copied passwords are cleared from the clipboard after 30 seconds, and when Secure Box locks. Only a window in front can clear the clipboard, so if none is, the next Secure Box window to come to the front does.
+- **The clipboard is only written to, never read.** A copied password or secret is cleared after 30 seconds, and when you lock. A browser lets a site change the clipboard right after you click or tap in it; without that, Chrome asks for a permission it words as seeing your clipboard. Secure Box never asks for it: it clears a copy that's due at your next click or tap in any Secure Box window, or right away where your browser already allows it.
 - Secure Box windows in one browser share a single unlocked session. The key passes between them in memory only, over a channel only Secure Box's own pages can use, and locking one locks them all.
 - **Work under way holds the automatic lock** until it finishes, in any window: uploads and downloads, moving or copying a vault, backing up, restoring or deleting the vault on this device, exporting or importing passwords, and Encrypt & decrypt. **Lock** asks first, and says what it would stop. Paused uploads, unsaved changes and questions waiting for you don't hold it, and work that makes no progress for two minutes stops counting.
 
@@ -231,7 +231,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 ### Passwords
 
 - Logins and secure notes, with a password generator. **New** is at the top of the list.
-- Copy buttons that clear the clipboard after 30 seconds, and when Secure Box locks.
+- Copy buttons. A copied password leaves the clipboard after 30 seconds, and when you lock; Secure Box never reads your clipboard.
 - **Select** several to delete them together: point at an item and tick the checkbox in place of its icon, or <kbd>Ctrl</kbd>/<kbd>⌘</kbd>-click or <kbd>Shift</kbd>-click (on a phone, long-press one or tap its icon, then tap more). **Delete** in the bar above the list removes them all in one save.
 - **⋯ → Export passwords…** (the **⋯** button at the top of the list) saves every item, once you've entered your master password. **Protected with your master password** (the default) makes an `.sbox` file that this vault opens without asking, and another vault opens with the master password it was exported with. **Plain text (.csv)** makes a CSV for another password manager: delete it once you're done.
 - **⋯ → Import passwords…** takes a CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others, or passwords exported from Secure Box.

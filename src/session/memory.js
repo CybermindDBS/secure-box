@@ -1,8 +1,9 @@
 /**
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
- * was backed up, why the last window locked, that a copied password is still on the clipboard.
- * Nothing secret. The demo keeps its own copy, so trying it never changes what the real app opens.
+ * was backed up, why the last window locked, that a copied password is still on the clipboard, and
+ * that you were told how Secure Box uses the clipboard. Nothing secret. The demo keeps its own
+ * copy, so trying it never changes what the real app opens.
  */
 import { BROWSER_VAULT } from '../experiments.js';
 import { DEMO } from './store.js';
@@ -16,6 +17,7 @@ const KEYS = {
   keyrings: `${ns}keyrings`, // { kid: { revision, changedAt } }: when a master password last changed (#19)
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
+  clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
   hint: (provider) => `secure-box.loginHint.${provider === 'microsoft' ? 'microsoft' : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
@@ -129,6 +131,16 @@ export function secretOnClipboard() {
   return at === '' ? null : Number(at) || 0;
 }
 export const noteSecretOnClipboard = (until) => write(localStorage, KEYS.clipboard, until === null ? null : String(until));
+/** Calls `fn(due)` when another Secure Box window notes a secret it copied (or one due at once, on locking). */
+export function watchSecretOnClipboard(fn) {
+  window.addEventListener('storage', (event) => {
+    if (event.key === KEYS.clipboard && event.newValue) fn(Number(event.newValue) || 0);
+  });
+}
+
+// The first secret copied in this browser says how Secure Box uses the clipboard; later ones don't.
+export const clipboardExplained = () => readText(localStorage, KEYS.clipboardExplained) === '1';
+export const noteClipboardExplained = () => write(localStorage, KEYS.clipboardExplained, '1');
 
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;

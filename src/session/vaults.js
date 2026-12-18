@@ -34,9 +34,10 @@ import { driveFresh, ensureDrive, lock, noteActivity, setSyncStatus, startAutoLo
 import { bringOver } from './bringover.js';
 import { checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, showMissingDevice } from './device.js';
 import { files } from './files.js';
-import { copyText, downloadFile } from './io.js';
+import { copyAndTell, downloadFile } from './io.js';
 import * as memory from './memory.js';
 import { replaceNav } from './nav.js';
+import { leaveUnsavedItems } from './passwords.js';
 import { PROVIDERS, backendFor, cipherFor, clientIdOf, cloudApp, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, microsoftReady, movedTo, placeOfVault, previousClientId, providerName, yourVault } from './places.js';
 import { pref } from './prefs.js';
 import { DEMO, pause, publish, state } from './store.js';
@@ -649,10 +650,7 @@ export function downloadKit(recovery = state.pendingKit) {
 }
 
 /** Another way to keep it, where downloads don't land anywhere visible (#19). */
-export async function copyRecoveryKey(recovery = state.pendingKit) {
-  await copyText(recovery.text, { sensitive: true });
-  toast('Recovery key copied · cleared from the clipboard in 30 s');
-}
+export const copyRecoveryKey = (recovery = state.pendingKit) => copyAndTell(recovery.text, { label: 'Recovery key' });
 
 export const pendingRecoveryKey = () => state.pendingKit?.text || '';
 
@@ -868,6 +866,9 @@ export async function switchVault(provider) {
   let backend = null;
   let goneHere = null; // this device's vault turned out deleted or moved outside Secure Box
   try {
+    // Items still being saved go into the open vault first; ones that weren't saved are let go
+    // (once you say so), or the open vault stays.
+    if (!(await leaveUnsavedItems())) return;
     let auth = null;
     if (provider === 'local') {
       setSwitchStep('find');

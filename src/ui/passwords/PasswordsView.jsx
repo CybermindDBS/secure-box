@@ -4,7 +4,28 @@ import { hostnameOf, safeHref } from '../../core/vault.js';
 import { confirmDialog } from '../../session/bridge.js';
 import { syncLabel } from '../../session/cloud.js';
 import { formatDate, relativeTime } from '../../session/io.js';
-import { askExport, chooseAll, chooseNothing, chooseRange, chosenIds, closeDetail, copyValue, deleteChosen, deleteItem, importPasswords, saveItem, selectItem, subtitleOf, toggleChosen, toggleReveal, visibleItems } from '../../session/passwords.js';
+import {
+  askExport,
+  chooseAll,
+  chooseNothing,
+  chooseRange,
+  chosenIds,
+  closeDetail,
+  copyValue,
+  deleteChosen,
+  deleteItem,
+  discardItem,
+  importPasswords,
+  itemById,
+  saveItem,
+  selectItem,
+  subtitleOf,
+  toggleChosen,
+  toggleReveal,
+  trySavingAgain,
+  visibleItems,
+  withDrafts,
+} from '../../session/passwords.js';
 import { pref, setPref } from '../../session/prefs.js';
 import { state } from '../../session/store.js';
 import { switchTitle } from '../../session/vaults.js';
@@ -47,13 +68,16 @@ export function SyncStatus() {
 // ---------------------------------------------------------------------------
 const touchLike = (type) => type === 'touch' || type === 'pen';
 
-/** One entry: drawn again only when it, or whether it's open, chosen or busy, changes. */
-const ItemRow = memo(function ItemRow({ item, open, busy, chosen, events }) {
+/**
+ * One entry: drawn again only when it, or whether it's open, chosen, busy or not saved, changes.
+ * One being saved opens as usual; one being deleted is dimmed, with nothing to press.
+ */
+const ItemRow = memo(function ItemRow({ item, open, busy, failed, chosen, events }) {
   return (
     <li className={chosen ? 'is-chosen' : undefined}>
       <button
         type="button"
-        className={`row${open ? ' is-selected' : ''}${busy ? ' is-pending' : ''}`}
+        className={`row${open ? ' is-selected' : ''}${busy ? ` is-pending is-${busy}` : ''}${failed && !busy ? ' is-failed' : ''}`}
         data-id={item.id}
         aria-current={open ? 'true' : undefined}
         aria-busy={busy ? 'true' : undefined}
@@ -67,9 +91,15 @@ const ItemRow = memo(function ItemRow({ item, open, busy, chosen, events }) {
         <Avatar item={item} />
         <span className="row-text">
           <span className="row-title">{item.title}</span>
-          <span className="row-sub">{busy === 'deleting' ? 'Deleting…' : busy === 'saving' ? 'Saving…' : subtitleOf(item)}</span>
+          <span className="row-sub">{busy === 'deleting' ? 'Deleting…' : busy === 'saving' ? 'Saving…' : failed ? 'Not saved' : subtitleOf(item)}</span>
         </span>
-        {busy ? <Spinner small /> : null}
+        {busy ? (
+          <Spinner small />
+        ) : failed ? (
+          <span className="row-alert">
+            <Icon name="alert" size={18} />
+          </span>
+        ) : null}
       </button>
       {/* Over the icon: it shows when the row is pointed at, or while choosing. On a phone, a tap
           on the icon chooses too. */}
@@ -82,11 +112,11 @@ const ItemRow = memo(function ItemRow({ item, open, busy, chosen, events }) {
   );
 });
 
-function ItemList({ items, choosing, onNew }) {
-  const vault = useSession((s) => s.vault);
+function ItemList({ items, total, choosing, onNew }) {
   const query = useSession((s) => s.query);
   const selectedId = useSession((s) => s.selectedId);
   const pending = useSession((s) => s.pending);
+  const drafts = useSession((s) => s.drafts);
   const chosen = useSession((s) => s.chosen);
   const switching = useSession((s) => Boolean(s.switching));
   const listRef = useRef(null);
@@ -159,7 +189,6 @@ function ItemList({ items, choosing, onNew }) {
       </div>
     );
   }
-  const total = vault?.items.length || 0;
   return (
     <>
       <ul
@@ -188,7 +217,7 @@ function ItemList({ items, choosing, onNew }) {
         }}
       >
         {(count < items.length ? items.slice(0, count) : items).map((item) => (
-          <ItemRow key={item.id} item={item} open={item.id === selectedId} busy={pending.get(item.id)} chosen={chosen.has(item.id)} events={events} />
+          <ItemRow key={item.id} item={item} open={item.id === selectedId} busy={pending.get(item.id)} failed={Boolean(drafts.get(item.id)?.error)} chosen={chosen.has(item.id)} events={events} />
         ))}
         {more ? <li ref={sentinel} className="list-more" aria-hidden="true" /> : null}
       </ul>
@@ -398,13 +427,34 @@ function NoteReader({ item, mono: initialMono, onClose }) {
   );
 }
 
-function ItemDetail({ chosenCount, onEdit }) {
-  const vault = useSession((s) => s.vault);
+/** An item that wasn't saved: why, and Try again or Discard. */
+function NotSaved({ item, draft }) {
+  return (
+    <div className="save-failed" role="alert">
+      <Icon name="alert" size={20} />
+      <p>
+        <strong>Not saved.</strong> {draft.error} {draft.saved ? 'Your changes are kept here until you try again.' : 'It’s kept here until you try again.'}
+      </p>
+      <div className="save-failed-actions">
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => run(discardItem, item.id)}>
+          Discard
+        </button>
+        <button type="button" className="btn btn-primary btn-sm" onClick={() => trySavingAgain(item.id)}>
+          Try again
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ItemDetail({ total, chosenCount, onEdit }) {
+  useSession((s) => s.vault);
   const selectedId = useSession((s) => s.selectedId);
   const pending = useSession((s) => s.pending);
+  const draft = useSession((s) => s.drafts.get(s.selectedId) || null);
   const switching = useSession((s) => Boolean(s.switching));
   const [reader, setReader] = useState(null);
-  const item = vault?.items.find((it) => it.id === selectedId) || null;
+  const item = itemById(selectedId);
   if (switching) {
     return (
       <div className="detail-empty">
@@ -427,7 +477,7 @@ function ItemDetail({ chosenCount, onEdit }) {
           </>
         ) : (
           <>
-            <p className="empty-title">{vault?.items.length ? 'Select an item' : 'Passwords and notes you add show here'}</p>
+            <p className="empty-title">{total ? 'Select an item' : 'Passwords and notes you add show here'}</p>
             <p>Everything is encrypted in this browser before it is saved.</p>
           </>
         )}
@@ -436,8 +486,9 @@ function ItemDetail({ chosenCount, onEdit }) {
   }
   const href = safeHref(item.url);
   const busy = pending.get(item.id);
+  const failed = Boolean(draft?.error) && !busy;
   return (
-    <article key={item.id} className={`detail is-entering${item.type === 'note' ? ' is-note' : ''}${busy ? ' is-pending' : ''}`} aria-busy={busy ? 'true' : undefined}>
+    <article key={item.id} className={`detail is-entering${item.type === 'note' ? ' is-note' : ''}${busy === 'deleting' ? ' is-deleting' : ''}`} aria-busy={busy ? 'true' : undefined}>
       <header className="detail-head">
         <button type="button" className="icon-btn back-btn" aria-label="Back to list" onClick={closeDetail}>
           <Icon name="back" />
@@ -445,7 +496,14 @@ function ItemDetail({ chosenCount, onEdit }) {
         <Avatar item={item} size="lg" />
         <div className="detail-heading">
           <h2>{item.title}</h2>
-          <p>{busy === 'deleting' ? 'Deleting…' : busy === 'saving' ? 'Saving…' : item.type === 'note' ? 'Secure note' : hostnameOf(item.url) || 'Login'}</p>
+          {busy === 'saving' ? (
+            <p className="is-saving">
+              <Spinner small />
+              <span>Saving…</span>
+            </p>
+          ) : (
+            <p className={failed ? 'is-failed' : undefined}>{busy === 'deleting' ? 'Deleting…' : failed ? 'Not saved' : item.type === 'note' ? 'Secure note' : hostnameOf(item.url) || 'Login'}</p>
+          )}
         </div>
         <div className="detail-actions">
           <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busy)} onClick={() => onEdit(item)}>
@@ -457,6 +515,7 @@ function ItemDetail({ chosenCount, onEdit }) {
           </button>
         </div>
       </header>
+      {failed ? <NotSaved item={item} draft={draft} /> : null}
       {item.type === 'note' ? (
         <NotePage item={item} onExpand={(mono) => setReader({ mono })} />
       ) : item.username || item.password || item.url || item.notes ? (
@@ -534,7 +593,6 @@ function ItemEditor({ item, onClose }) {
   const [generator, setGenerator] = useState(false);
   const [options, setOptions] = useState(() => pref('generator'));
   const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
   const snapshot = useRef(JSON.stringify(valuesOf(item)));
   const set = (patch) => setValues((v) => ({ ...v, ...patch }));
   const note = values.type === 'note';
@@ -551,11 +609,9 @@ function ItemEditor({ item, onClose }) {
     }
     onClose();
   };
-  const save = async () => {
-    setBusy(true);
-    setError('');
-    const problem = await saveItem(values, item);
-    setBusy(false);
+  // Nothing to wait for: the item is saved in the background, and shows how that goes.
+  const save = () => {
+    const problem = saveItem(values, item);
     if (problem) setError(problem);
     else onClose();
   };
@@ -567,7 +623,7 @@ function ItemEditor({ item, onClose }) {
   };
 
   return (
-    <Modal onDismiss={close} className={`dialog editor${note ? ' is-note' : ''}`} labelledBy="editor-title" busy={busy}>
+    <Modal onDismiss={close} className={`dialog editor${note ? ' is-note' : ''}`} labelledBy="editor-title">
       <div className="dialog-head">
         <h2 id="editor-title">{item ? 'Edit item' : 'New item'}</h2>
         <button type="button" className="icon-btn" aria-label="Close" onClick={close}>
@@ -671,12 +727,11 @@ function ItemEditor({ item, onClose }) {
         ) : null}
       </div>
       <div className="dialog-foot">
-        <button type="button" className="btn btn-ghost" onClick={close} disabled={busy}>
+        <button type="button" className="btn btn-ghost" onClick={close}>
           Cancel
         </button>
-        <button type="button" className={`btn btn-primary${busy ? ' is-busy' : ''}`} disabled={busy} onClick={save}>
-          <span className="btn-spinner" aria-hidden="true" />
-          <span>Save</span>
+        <button type="button" className="btn btn-primary" onClick={save}>
+          Save
         </button>
       </div>
     </Modal>
@@ -687,11 +742,13 @@ function ItemEditor({ item, onClose }) {
 export function PasswordsView() {
   useVersion();
   const vault = useSession((s) => s.vault);
+  const drafts = useSession((s) => s.drafts);
   const query = useSession((s) => s.query);
   const [editing, setEditing] = useState(null); // null, 'new' or the item
-  const items = useMemo(() => visibleItems(vault, query), [vault, query]);
+  const total = useMemo(() => withDrafts(vault, drafts).length, [vault, drafts]); // with new items still being saved, or not saved
+  const items = useMemo(() => visibleItems(vault, query, drafts), [vault, query, drafts]);
   const chosenCount = state.chosen.size ? chosenIds(items).length : 0;
-  const selected = Boolean(state.selectedId && state.vault?.items.some((it) => it.id === state.selectedId));
+  const selected = Boolean(itemById(state.selectedId));
   useEffect(() => {
     const open = () => setEditing('new');
     window.addEventListener('secure-box:new-item', open);
@@ -704,7 +761,7 @@ export function PasswordsView() {
         {/* The header and, while choosing, the bar under it: both stay put as the list scrolls. */}
         <div className="list-top">
           <div className="list-head">
-            <span id="count">{state.switching ? '' : state.query ? `${items.length} of ${state.vault.items.length}` : `${state.vault.items.length} ${state.vault.items.length === 1 ? 'item' : 'items'}`}</span>
+            <span id="count">{state.switching ? '' : state.query ? `${items.length} of ${total}` : `${total} ${total === 1 ? 'item' : 'items'}`}</span>
             <SyncStatus />
             <div className="list-tools">
               <Menu
@@ -730,10 +787,10 @@ export function PasswordsView() {
           </div>
           <ChosenBar items={items} count={chosenCount} />
         </div>
-        <ItemList items={items} choosing={chosenCount > 0} onNew={() => setEditing('new')} />
+        <ItemList items={items} total={total} choosing={chosenCount > 0} onNew={() => setEditing('new')} />
       </section>
       <section id="detail" className="detail-pane" aria-label="Item details">
-        <ItemDetail chosenCount={chosenCount} onEdit={(item) => setEditing(item)} />
+        <ItemDetail total={total} chosenCount={chosenCount} onEdit={(item) => setEditing(item)} />
       </section>
       {editing ? <ItemEditor item={editing === 'new' ? null : editing} onClose={() => setEditing(null)} /> : null}
     </div>

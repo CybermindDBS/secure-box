@@ -1111,14 +1111,15 @@ export async function stopAll() {
 const unfinished = () => reading > 0 || tasks.some((t) => ACTIVE.has(t.status));
 
 // Leaving the page while anything a lock would stop is under way (cloud.js workHere: uploads,
-// downloads, a move, Encrypt & decrypt...), or with a text file's changes unsaved, asks first:
-// a download needs a Secure Box window for its keys (and, from a vault on this device, for its
-// bytes), so closing the last one stops it. A lock never asks: it must always go through, and
-// the lock button has asked already when it should.
+// downloads, a move, Encrypt & decrypt, an item being saved...), or with something unsaved (a
+// text file's changes, an item that wasn't saved), asks first: a download needs a Secure Box
+// window for its keys (and, from a vault on this device, for its bytes), so closing the last one
+// stops it. A lock never asks: it must always go through, and the lock button has asked already
+// when it should.
 window.addEventListener('beforeunload', (event) => {
   if (!state.unlocked) return;
   const work = workHere();
-  if (unfinished() || downloadsUnderWay() > 0 || work.downloads || work.tasks.length || work.unsaved.length) event.preventDefault();
+  if (unfinished() || downloadsUnderWay() > 0 || work.downloads || work.tasks.length || work.unsaved.length || work.unsavedNew.length) event.preventDefault();
 });
 
 // ===========================================================================

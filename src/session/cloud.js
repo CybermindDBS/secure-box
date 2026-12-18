@@ -17,7 +17,7 @@ import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
 import { channel } from './windows.js';
-import { workCount } from './work.js';
+import { workCount, workWhat } from './work.js';
 
 // ===========================================================================
 // Saving & syncing
@@ -91,7 +91,8 @@ export async function syncNow({ quiet = false } = {}) {
   try {
     await saveChain;
     const changed = await pullLatest();
-    if (changed && !state.vault.items.some((it) => it.id === state.selectedId)) state.selectedId = null;
+    // The open item stays open unless it's gone (one still being saved here, or not saved, isn't).
+    if (changed && !state.vault.items.some((it) => it.id === state.selectedId) && !state.drafts.has(state.selectedId)) state.selectedId = null;
     setSyncStatus('saved');
     files.vaultChanged();
     if (!quiet) toast(changed ? 'Updated with changes from another device' : 'Already up to date');
@@ -141,6 +142,16 @@ export function describeSaveError(err) {
   if (cloud && err.code === 'network') return 'You seem to be offline — nothing was saved. Try again.';
   if (err?.code === 'cancelled') return err.message;
   return `Couldn’t save: ${err.message}`;
+}
+
+/** Why a save didn't happen, in a sentence, for words that already say it wasn't saved. */
+export function whyNotSaved(err) {
+  const cloud = err instanceof GoogleError || err instanceof MicrosoftError;
+  if (cloud && err.code === 'expired') return `${providerName()} access expired.`;
+  if (cloud && err.code === 'network') return 'You seem to be offline.';
+  if (err?.code === 'cancelled') return `${providerName()} is disconnected.`; // Reconnect was turned down (ensureDrive)
+  const text = String(err?.message || err || '').trim() || 'Something went wrong.';
+  return /[.!?…]$/.test(text) ? text : `${text}.`;
 }
 
 // ===========================================================================
@@ -328,14 +339,16 @@ export async function checkAutoLock() {
 }
 
 const DEVICE_WORK = { backup: 'backing up your vault on this device', restore: 'restoring a backup on this device', delete: 'deleting your vault on this device' };
-const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [], unsaved: [] });
+const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [], unsaved: [], unsavedNew: [] });
 
 /**
  * What this window has under way that a lock would cut short: { uploads, paused, downloads,
- * tasks, unsaved }. `tasks` says in words what else is under way ("moving your vault",
- * "encrypting 3 files"). Paused uploads (they wait for Reconnect) and unsaved changes wait for
- * you: Lock asks about them, but Auto-lock doesn't wait for them. The other windows hear it too
- * (windows.js), since a lock locks them all.
+ * tasks, unsaved, unsavedNew }. `tasks` says in words what else is under way ("moving your
+ * vault", "encrypting 3 files", "saving “GitHub”"). Paused uploads (they wait for Reconnect) and
+ * what isn't saved wait for you: Lock asks about them, but Auto-lock doesn't wait for them.
+ * `unsaved` names what has changes that aren't saved (a text file, an item); `unsavedNew`, new
+ * items that aren't saved, including ones about to be (waiting for Reconnect, say). The other
+ * windows hear it too (windows.js), since a lock locks them all.
  */
 export function workHere() {
   if (!state.unlocked) return nothingUnderWay();
@@ -346,7 +359,23 @@ export function workHere() {
   if (tool) tasks.push(tool);
   if (workCount('export')) tasks.push('exporting your passwords');
   if (workCount('import')) tasks.push('importing passwords');
-  return { uploads: files.runningCount(), paused: files.pausedCount(), downloads: workCount('download'), tasks, unsaved: editingDirty() ? [editingName()] : [] };
+  // Items (passwords.js): the ones being written to the vault are under way; the rest of the ones
+  // saved here that the vault doesn't have yet aren't saved.
+  const writing = new Set(workWhat('save')); // their ids
+  const drafts = [...state.drafts.values()];
+  const saving = drafts.filter((draft) => writing.has(draft.item.id)).map((draft) => `“${draft.item.title}”`);
+  if (saving.length) tasks.push(`saving ${listOf(saving)}`);
+  const deleting = workWhat('delete');
+  if (deleting.length) tasks.push(`deleting ${listOf(deleting)}`);
+  const waiting = drafts.filter((draft) => !writing.has(draft.item.id));
+  return {
+    uploads: files.runningCount(),
+    paused: files.pausedCount(),
+    downloads: workCount('download'),
+    tasks,
+    unsaved: [...(editingDirty() ? [editingName()] : []), ...waiting.filter((draft) => draft.saved).map((draft) => draft.item.title)],
+    unsavedNew: waiting.filter((draft) => !draft.saved).map((draft) => draft.item.title),
+  };
 }
 
 /** How much under way keeps Secure Box unlocked: everything but paused uploads and unsaved changes. */
@@ -366,6 +395,7 @@ export async function workUnderWay() {
     downloads: downloads + sum('downloads'),
     tasks: [...new Set(all.flatMap((work) => work.tasks))],
     unsaved: [...new Set(all.flatMap((work) => work.unsaved))],
+    unsavedNew: [...new Set(all.flatMap((work) => work.unsavedNew))],
   };
 }
 
@@ -388,7 +418,7 @@ function busyElsewhere(expected = null, wait = 300) {
     };
     const onMessage = ({ data }) => {
       if (data?.type !== 'busy' || data.id !== id) return;
-      found.push({ uploads: Number(data.uploads) || 0, paused: Number(data.paused) || 0, downloads: Number(data.downloads) || 0, tasks: strings(data.tasks), unsaved: strings(data.unsaved) });
+      found.push({ uploads: Number(data.uploads) || 0, paused: Number(data.paused) || 0, downloads: Number(data.downloads) || 0, tasks: strings(data.tasks), unsaved: strings(data.unsaved), unsavedNew: strings(data.unsavedNew) });
       if (found.length === expected) done();
     };
     const timer = setTimeout(done, wait);
@@ -411,16 +441,26 @@ function underWayText(work, { paused = false } = {}) {
   return { list: listOf(parts), one: parts.length === 1 && uploads + work.downloads <= 1 };
 }
 
+/**
+ * What isn't saved, in words ("“Dropbox” and your changes to “notes.txt”"): `added` names new
+ * things, `changed` the ones with changes. `one`: it's a single new thing (it "isn't" saved).
+ */
+export function notSavedWords(added, changed) {
+  const quoted = (names) => names.map((name) => `“${name}”`);
+  const text = listOf([...quoted(added), ...(changed.length ? [`your changes to ${listOf(quoted(changed))}`] : [])]);
+  return { text: text && `${text[0].toUpperCase()}${text.slice(1)}`, one: added.length === 1 && !changed.length };
+}
+
 /** Lock (button, menu): asks first when locking would stop something, in any window, since nothing asks after. */
 export async function lockWhenAsked() {
   const work = await workUnderWay();
   const { list, one } = underWayText(work, { paused: true });
-  const unsaved = work.unsaved.map((name) => `“${name}”`);
-  if (list || unsaved.length) {
+  const notSaved = notSavedWords(work.unsavedNew, work.unsaved);
+  if (list || notSaved.text) {
     const ok = await confirmDialog({
       title: 'Lock now?',
       message: [
-        unsaved.length && `Your changes to ${listOf(unsaved)} aren’t saved, and locking discards them.`,
+        notSaved.text && `${notSaved.text} ${notSaved.one ? 'isn’t' : 'aren’t'} saved, and locking discards ${notSaved.one ? 'it' : 'them'}.`,
         list && `${list[0].toUpperCase()}${list.slice(1)} ${one ? 'hasn’t' : 'haven’t'} finished. Locking now stops ${one ? 'it' : 'them'}.`,
       ]
         .filter(Boolean)
@@ -439,7 +479,8 @@ export async function lockWhenAsked() {
  *
  * It takes effect at once: before anything is waited for, the vault leaves the screen and this
  * page's memory, the streaming worker drops its keys and stops decrypting, and a copied password
- * leaves the clipboard. Only a save still on its way keeps the vault and its key, for up to 4
+ * leaves the clipboard (at the click on Lock, or else at the next click: wipeClipboard). Only a
+ * save still on its way keeps the vault and its key, for up to 4
  * seconds, so a change isn't lost. Then the page reloads, which drops whatever is left.
  */
 export async function lock(reason = 'manual', { fromOtherWindow = false } = {}) {
@@ -480,7 +521,7 @@ function letGoOfDecrypted() {
   stopWorkers();
   revokeDownloads();
   window.dispatchEvent(new Event('secure-box:locking'));
-  Object.assign(state, { section: 'vault', gate: { panel: 'loading' }, selectedId: null, query: '', chosen: new Set(), chosenAnchor: null, revealed: new Set(), pendingKit: null });
+  Object.assign(state, { section: 'vault', gate: { panel: 'loading' }, selectedId: null, query: '', chosen: new Set(), chosenAnchor: null, revealed: new Set(), pending: new Map(), drafts: new Map(), pendingKit: null });
   publish();
 }
 

@@ -2,7 +2,7 @@ import { memo, useMemo, useState } from 'react';
 import { EXPORT_KIND } from '../../core/exportbox.js';
 import { BOX_EXTENSION } from '../../core/localbox.js';
 import { toast } from '../../session/bridge.js';
-import { copyText, pickFile, pickFiles } from '../../session/io.js';
+import { copyAndTell, pickFile, pickFiles } from '../../session/io.js';
 import { vaultLabel } from '../../session/places.js';
 import { pref } from '../../session/prefs.js';
 import {
@@ -155,10 +155,7 @@ function SharingPassword({ password, setPassword, confirm, setConfirm, onEnter, 
           type="button"
           className="btn btn-ghost btn-sm"
           disabled={!password}
-          onClick={() => run(async () => {
-            await copyText(password, { sensitive: true });
-            toast('Password copied · cleared from the clipboard in 30 s');
-          })}
+          onClick={() => copyAndTell(password, { label: 'Password' })}
         >
           <Icon name="copy" size={16} />
           <span>Copy</span>

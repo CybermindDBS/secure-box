@@ -1326,16 +1326,17 @@ a.menu-item {
 }
 
 /* ---------- Toasts ---------- */
+/* The whole width, less a margin: centered toasts on a phone use it, instead of half the screen. */
 .toasts {
   position: fixed;
-  left: 50%;
+  left: 16px;
+  right: 16px;
   bottom: max(20px, env(safe-area-inset-bottom));
   z-index: 50;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  transform: translateX(-50%);
   pointer-events: none;
 }
 
@@ -1361,11 +1362,69 @@ a.menu-item {
 }
 
 .toast .icon {
+  flex: none;
   color: #7ee2a8;
 }
 
 .toast-error .icon {
   color: #ff8a80;
+}
+
+/* Two lines: what happened, then what follows from it. */
+.toast.has-detail {
+  align-items: flex-start;
+}
+
+.toast.has-detail > .icon {
+  margin-top: 2px;
+}
+
+.toast-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+
+.toast-text > strong {
+  font-weight: 600;
+  color: inherit;
+}
+
+.toast-text > span {
+  opacity: 0.82;
+}
+
+/* A note stays until pressed, so it takes clicks; other toasts let them through. */
+.toast.is-note {
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 14px;
+  gap: 12px;
+  pointer-events: auto;
+}
+
+.toast-button {
+  flex: none;
+  align-self: flex-end;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.14);
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.toast-button:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.toast-button:focus-visible {
+  outline: 2px solid #7ee2a8;
+  outline-offset: 2px;
 }
 
 /* ---------- Small screens ---------- */

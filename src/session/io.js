@@ -1,8 +1,9 @@
 /**
  * Small browser helpers the session uses: choosing files, saving a download, the clipboard
- * (sensitive values are wiped after 30 seconds, and when Secure Box locks), and dates in words.
+ * (sensitive values are cleared after 30 seconds, and when Secure Box locks), and dates in words.
  */
-import { noteSecretOnClipboard, secretOnClipboard } from './memory.js';
+import { toast } from './bridge.js';
+import { clipboardExplained, noteClipboardExplained, noteSecretOnClipboard, secretOnClipboard, watchSecretOnClipboard } from './memory.js';
 
 /** Opens the browser's file picker for one file; resolves null when cancelled. */
 export function pickFile(accept = '') {
@@ -55,8 +56,19 @@ export function revokeDownloads() {
   downloadUrls.clear();
 }
 
-let clipboardGeneration = 0;
-let secretCopied = false; // the last thing this window copied is sensitive, and not wiped yet
+// ---------------------------------------------------------------------------------------------
+// The clipboard. Secure Box only ever writes to it: what you copy, and later nothing, to clear a
+// password or secret it copied (30 seconds on, and when it locks). It never reads it.
+//
+// A browser lets a page write to the clipboard right after you click or tap in it. Without that,
+// Chrome wants its clipboard permission, which it words as seeing what's on your clipboard, and
+// asks for it: a prompt out of the blue, over whatever you're doing. So Secure Box never writes
+// without your click unless the browser already allows it: a secret that's due to go is cleared
+// at your next click or tap in Secure Box, or right away where the browser allows that.
+// ---------------------------------------------------------------------------------------------
+const CLEAR_AFTER = 30_000;
+let secretCopied = false; // the last thing this window copied is sensitive, and not cleared yet
+let waitingForClick = false;
 
 async function writeClipboard(value) {
   try {
@@ -80,52 +92,146 @@ async function writeClipboard(value) {
 }
 
 /**
- * Copies text. A sensitive value is wiped from the clipboard after 30 seconds, and at once when
- * Secure Box locks (wipeClipboard).
+ * Copies text. A sensitive value leaves the clipboard once 30 seconds have passed, and when
+ * Secure Box locks (wipeClipboard): at your next click or tap, or right away where the browser
+ * allows that (clearsBy). copyAndTell also says so.
  */
 export async function copyText(value, { sensitive = true } = {}) {
   await writeClipboard(value);
-  const generation = ++clipboardGeneration;
   secretCopied = sensitive;
-  noteSecretOnClipboard(sensitive ? Date.now() + 30_000 : null);
-  if (!sensitive) return;
-  setTimeout(() => whenFocused(() => generation === clipboardGeneration && emptyClipboard()), 30_000);
+  if (!sensitive) {
+    noteSecretOnClipboard(null);
+    return;
+  }
+  const due = Date.now() + CLEAR_AFTER;
+  noteSecretOnClipboard(due); // shared, so that any Secure Box window can clear it
+  setTimeout(() => clearWhenDue(due), CLEAR_AFTER);
 }
 
-/** Runs `fn` now if this window is in front, or else once it is: only then may it write to the clipboard. */
-function whenFocused(fn) {
-  if (document.hasFocus()) fn();
-  else window.addEventListener('focus', fn, { once: true });
+/**
+ * Whether this browser lets Secure Box write to the clipboard without a click: in Chrome, once its
+ * clipboard permission was given. This only looks; it never makes the browser ask.
+ */
+async function mayWriteUnasked() {
+  try {
+    return (await navigator.permissions.query({ name: 'clipboard-read' })).state === 'granted';
+  } catch {
+    return false; // Firefox and Safari: never
+  }
+}
+
+/** When a secret copied now leaves the clipboard: 'click' (your next click or tap once it's due) or 'due' (right then). */
+const clearsBy = async () => ((await mayWriteUnasked()) ? 'due' : 'click');
+
+const isDue = () => {
+  const due = secretOnClipboard();
+  return due !== null && due <= Date.now();
+};
+
+/** A secret is due to leave the clipboard: clears it now if this window may, or else at the next click. */
+async function clearWhenDue(due) {
+  if (secretOnClipboard() !== due) return; // something else was copied since, here or in another window, or it's gone
+  if (!(await clearNow())) clearAtNextClick();
+}
+
+/** Clears the clipboard if this window may write to it without asking: it's in front, and you've just clicked or the browser allows it anyway. */
+async function clearNow() {
+  if (!document.hasFocus()) return false;
+  if (!navigator.userActivation?.isActive && !(await mayWriteUnasked())) return false;
+  return emptyClipboard();
+}
+
+function clearAtNextClick() {
+  if (waitingForClick) return;
+  waitingForClick = true;
+  window.addEventListener('click', clearOnClick, true);
+  window.addEventListener('focus', clearOnFocus);
+}
+
+function stopWaiting() {
+  waitingForClick = false;
+  window.removeEventListener('click', clearOnClick, true);
+  window.removeEventListener('focus', clearOnFocus);
+}
+
+// A click or tap is all the browser needs to let the write through, without asking anything.
+function clearOnClick() {
+  if (secretOnClipboard() === null) stopWaiting();
+  else if (isDue()) {
+    stopWaiting();
+    emptyClipboard();
+  }
+}
+
+// Back in front: enough where the browser allows writing without a click.
+async function clearOnFocus() {
+  if (secretOnClipboard() === null) stopWaiting();
+  else if (isDue() && (await clearNow())) stopWaiting();
 }
 
 /** Empties the clipboard. Resolves false when the browser doesn't let this window write to it. */
 async function emptyClipboard() {
+  const due = secretOnClipboard();
   try {
     await navigator.clipboard.writeText('');
   } catch {
     return false;
   }
-  secretCopied = false;
-  noteSecretOnClipboard(null);
+  if (secretOnClipboard() === due) {
+    // Not copied over meanwhile (a click on Copy clears the old secret, then copies the new one).
+    secretCopied = false;
+    noteSecretOnClipboard(null);
+  }
   return true;
 }
 
 /**
- * Locking: a password copied from the vault, in this window or another, leaves the clipboard at
- * once. Only the window in front may write to the clipboard: when this one isn't, the next Secure
- * Box page that is wipes it (below).
+ * Locking: a password copied from the vault, in this window or another, leaves the clipboard.
+ * Clicking Lock lets it go at once; when this window may not write (Auto-lock, or locking from
+ * another window), it's due at once, and the next click or tap in a Secure Box page clears it.
  */
 export async function wipeClipboard() {
   if (!secretCopied && secretOnClipboard() === null) return;
-  if (document.hasFocus() && (await emptyClipboard())) return;
+  if (await clearNow()) return;
   noteSecretOnClipboard(0);
 }
 
-// A password copied before this page loaded (before a lock or a reload, or in a window closed
-// since) is wiped all the same: once it's due, when this page is in front.
-const due = secretOnClipboard();
-if (due !== null) {
-  setTimeout(() => whenFocused(() => secretOnClipboard() === due && emptyClipboard()), Math.max(0, due - Date.now()));
+// A secret copied before this page loaded (before a lock or a reload, or in a window closed since),
+// or copied in another window meanwhile, is cleared all the same once it's due.
+const clearOnceDue = (due) => setTimeout(() => clearWhenDue(due), Math.max(0, due - Date.now()));
+if (secretOnClipboard() !== null) clearOnceDue(secretOnClipboard());
+watchSecretOnClipboard(clearOnceDue);
+
+const clickWord = () => (matchMedia('(hover: none) and (pointer: coarse)').matches ? 'tap' : 'click');
+
+/**
+ * Copies `value` and says so: for a secret, when it leaves the clipboard; the first time in this
+ * browser, also that Secure Box never reads the clipboard, so the browser won't ask about it.
+ * Resolves false (and says why) when the browser didn't let it copy.
+ */
+export async function copyAndTell(value, { label = '', sensitive = true } = {}) {
+  try {
+    await copyText(value, { sensitive });
+  } catch {
+    toast('Couldn’t copy. Your browser didn’t let Secure Box write to the clipboard.', 'error');
+    return false;
+  }
+  const title = label ? `${label} copied` : 'Copied';
+  if (!sensitive) {
+    toast(title);
+    return true;
+  }
+  const when = (await clearsBy()) === 'due' ? 'after 30' : `at your next ${clickWord()} after 30`;
+  if (clipboardExplained()) {
+    toast(title, 'info', { detail: `Cleared from your clipboard ${when}\u00a0s` });
+  } else {
+    noteClipboardExplained();
+    toast(title, 'info', {
+      detail: `Secure Box clears it from your clipboard ${when}\u00a0seconds. It never reads your clipboard, so your browser won’t ask for access.`,
+      button: 'Got it',
+    });
+  }
+  return true;
 }
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });

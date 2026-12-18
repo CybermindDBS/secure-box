@@ -65,6 +65,7 @@ export const state = {
   chosenAnchor: null, // where a Shift-click range starts
   revealed: new Set(), // "itemId:field" shown in the clear
   pending: new Map(), // itemId -> what's happening to it ('saving', 'deleting')
+  drafts: new Map(), // itemId -> an item saved here that the vault doesn't have yet: being saved, or not saved (passwords.js)
   device: { busy: '', doing: '', strays: [], protection: '' }, // this device's vault: the bar under the tabs; doing: 'backup' | 'restore' | 'delete'
   arriving: 0, // when a vault last appeared (it rises in)
   returnTo: null, // 'tools': unlocking was asked for by the tools, so go back there
