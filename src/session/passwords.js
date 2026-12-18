@@ -9,7 +9,8 @@ import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unloc
 import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, describeSaveError, ensureDrive, notSavedWords, setSyncStatus, whyNotSaved } from './cloud.js';
+import { commit, describeSaveError, ensureDrive, notSavedWords } from './cloud.js';
+import { notSavedText, savesWhenOnline, storagePageFor, tellFailed } from './explain.js';
 import { copyAndTell, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
@@ -167,7 +168,6 @@ function setDraft(id, draft) {
 }
 
 const isInVault = (id) => state.vault.items.some((it) => it.id === id);
-const failedDrafts = () => [...state.drafts.values()].filter((draft) => draft.error);
 
 /**
  * The editor's Save: with its values in order, the item is saved in the background (persist)
@@ -209,9 +209,13 @@ function persist(id) {
         if (mine()) setDraft(id, null);
       } catch (err) {
         if (!mine()) return;
-        const why = whyNotSaved(err);
-        setDraft(id, { ...state.drafts.get(id), error: why });
-        if (state.section !== 'passwords' || state.selectedId !== id) toast(`${draft.saved ? `Your changes to “${item.title}” weren’t` : `“${item.title}” wasn’t`} saved. ${why}`, 'error');
+        const why = notSavedText(err, { edit: Boolean(draft.saved) });
+        // `page`: the cloud's storage page, when it's full; `whenOnline`: it goes again by itself then.
+        setDraft(id, { ...state.drafts.get(id), error: why, page: storagePageFor(err), whenOnline: savesWhenOnline(err) });
+        if (state.section !== 'passwords' || state.selectedId !== id) {
+          const page = storagePageFor(err);
+          toast(`${draft.saved ? `Your changes to “${item.title}” weren’t` : `“${item.title}” wasn’t`} saved`, 'error', page ? { detail: why, button: 'Manage storage', href: page } : { detail: why });
+        }
       } finally {
         if (state.pending.get(id) === 'saving') setPending(id, null);
       }
@@ -221,6 +225,11 @@ function persist(id) {
 
 /** "Not saved" → Try again. */
 export const trySavingAgain = (id) => persist(id);
+
+// Back online: what wasn't saved because the browser was offline is saved now, by itself.
+window.addEventListener('secure-box:online', () => {
+  for (const [id, draft] of state.drafts) if (draft.error && draft.whenOnline) persist(id);
+});
 
 /** "Not saved" → Discard: after asking, the item is as the vault has it again (a new one goes). */
 export async function discardItem(id) {
@@ -241,8 +250,6 @@ function forget(id) {
     if (state.chosen.has(id)) state.chosen = new Set([...state.chosen].filter((other) => other !== id));
     if (state.selectedId === id) closeDetail();
   }
-  // The list's "Not saved" was about it, and nothing is waiting to be saved now.
-  if (state.sync === 'error' && !failedDrafts().length) setSyncStatus('idle');
   publish();
 }
 
@@ -285,7 +292,7 @@ export async function deleteItem(item) {
         publish();
         toast('Item deleted');
       } catch (err) {
-        toast(describeSaveError(err), 'error');
+        tellFailed(`delete “${item.title}”`, err, 'it’s still in your vault');
       } finally {
         setPending(item.id, null);
       }
@@ -318,7 +325,7 @@ export async function deleteChosen() {
         publish();
         toast(`${ids.length} items deleted`);
       } catch (err) {
-        toast(describeSaveError(err), 'error');
+        tellFailed(`delete ${saved.length === 1 ? `“${itemById(saved[0])?.title}”` : `${saved.length} items`}`, err, saved.length === 1 ? 'it’s still in your vault' : 'they’re still in your vault');
       } finally {
         setPending(saved, null);
       }
@@ -438,7 +445,7 @@ export async function importPasswords() {
     publish();
     toast(`Imported ${added} item${plural}`);
   } catch (err) {
-    toast(describeSaveError(err), 'error');
+    tellFailed(`import ${added === 1 ? 'the item' : `the ${added} items`}`, err, 'nothing was imported');
   }
 }
 
@@ -540,7 +547,7 @@ export async function newEmergencyKit() {
     spreadKeyring(state.backend).catch((err) => console.warn('Key ring update:', err));
     toast('New Emergency Kit ready: the old one no longer works');
   } catch (err) {
-    toast(describeSaveError(err), 'error');
+    tellFailed('make a new Emergency Kit', err, 'your current one still works');
   }
 }
 

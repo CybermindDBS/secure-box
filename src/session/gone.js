@@ -8,13 +8,18 @@
  *   Save it again   write what's open back: passwords, notes and folders, though not its files
  *   Open it there   it was moved away (from another device): open it in its new place
  *   Lock
- * The save that noticed it goes ahead once the vault is back (cloud.js, commit).
+ * The same dialog takes a vault file that's damaged (it can't be read, even after reading it
+ * again): what's open is saved again over it, with anything newer from the last version the
+ * cloud kept that opens. The save that noticed it goes ahead once the vault is back (cloud.js,
+ * commit).
  */
 import { serializeKeyring } from '../core/keyring.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { forgetFolder, localSupport, vaultIn } from '../core/localstore.js';
+import { compareVaults, mergeVaults } from '../core/vault.js';
 import { ask, toast } from './bridge.js';
-import { isGone, lock, pullLatest, setSyncStatus } from './cloud.js';
+import { isGone, lock, pullLatest, setSyncStatus, vaultPlace } from './cloud.js';
+import { newestVaultThatOpens, savedOn } from './damaged.js';
 import { deviceBackend, pickVaultFolder, refreshDeviceStatus } from './device.js';
 import { files } from './files.js';
 import * as memory from './memory.js';
@@ -24,9 +29,25 @@ import { switchVault } from './vaults.js';
 
 const NOT_ITS_FILES = 'your passwords, notes and folders come back, but not its files';
 
+// What a damaged vault file is saved again from: what's open, with what the last version that
+// opens has besides (found when the dialog was made).
+let repair = null;
+
 /** What the dialog says, and the ways back it offers, for how the open vault went missing. */
 async function describe(err) {
   const backend = state.backend;
+  if (err.code === 'damaged') {
+    // What's open is the vault as this device last read it, with its own changes. A later version
+    // the cloud kept may have changes from other devices too: they're added.
+    const found = await newestVaultThatOpens(backend, state.cipher).catch(() => null);
+    const adds = found && !compareVaults(found.vault, state.vault).earlierCopy;
+    repair = { rev: err.rev, found: adds ? found : null };
+    return {
+      title: 'Your vault file is damaged',
+      text: `Your vault’s file in ${vaultPlace()} can’t be read, even after reading it again. Secure Box still has your vault open, so it can save it again over the damaged file${adds ? `, with what the last version that opens (saved on ${savedOn(found.at)}) has besides` : ''}. What the damaged version itself changed can’t be read, so that’s lost.`,
+      actions: [{ id: 'save-open', label: 'Save what’s open', primary: true }],
+    };
+  }
   if (err.code === 'moved') {
     // Moved away from another window or device: nothing more can be saved here.
     const note = err.note || { to: '' };
@@ -54,6 +75,17 @@ async function describe(err) {
       };
     }
     const there = await backend.placeIsThere();
+    if (!there && backend.where === 'folder') {
+      // Not necessarily deleted: a USB or network drive unplugged, or the folder renamed or moved.
+      return {
+        title: 'Your vault’s folder can’t be found',
+        text: `The folder “${backend.name}” isn’t there any more. If it’s on a USB or network drive, connect it again. If it was renamed or moved, put it back. If it was deleted by mistake, restore it from the Recycle Bin (the Trash on a Mac). Then choose Try again. Or save what’s open again ${BROWSER_VAULT && localSupport().browser ? 'in this browser' : 'in a folder you choose'}: ${NOT_ITS_FILES}.`,
+        actions: [
+          { id: 'again', label: 'Save it again' },
+          { id: 'retry', label: 'Try again', primary: true },
+        ],
+      };
+    }
     return {
       title: 'Your vault on this device was deleted',
       text: `${err.message} If that was a mistake, restore it from the Recycle Bin (the Trash on a Mac), then choose Try again: everything comes back, files too. Or save what’s open again ${there ? `in “${backend.name}”` : BROWSER_VAULT && localSupport().browser ? 'in this browser, as its folder is gone too' : 'in a folder you choose, as its folder is gone too'}: ${NOT_ITS_FILES}.`,
@@ -116,6 +148,14 @@ export async function recoverWith(action) {
     await backend.restoreFromBin();
     await pullLatest();
     return back('Your vault is out of the bin, as it was.');
+  }
+  if (action === 'save-open') {
+    // Over the damaged file (its revision: nothing newer is replaced), sealed afresh.
+    const vault = repair?.found ? mergeVaults(state.vault, repair.found.vault) : state.vault;
+    state.rev = await backend.writeVault(await state.cipher.seal(vault), repair?.rev ?? (await backend.vaultRevision()));
+    state.vault = vault;
+    repair = null;
+    return back('Your vault is saved again.');
   }
   // Save it again, from what's open.
   const kid = state.master.kid;

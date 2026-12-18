@@ -11,13 +11,14 @@ function Toast({ toast }) {
     return () => cancelAnimationFrame(frame);
   }, []);
   const note = Boolean(toast.button); // stays until pressed; the others let clicks through
+  const alarming = toast.tone === 'error' || toast.tone === 'warn';
   return (
     <div
       className={`toast toast-${toast.tone}${toast.detail ? ' has-detail' : ''}${note ? ' is-note' : ''}${shown ? ' is-in' : ''}`}
-      role={toast.tone === 'error' ? 'alert' : 'status'}
+      role={alarming ? 'alert' : 'status'}
       onClick={() => dismissToast(toast.id)}
     >
-      <Icon name={toast.tone === 'error' ? 'alert' : 'check'} size={16} />
+      <Icon name={alarming ? 'alert' : 'check'} size={16} />
       {toast.detail ? (
         <div className="toast-text">
           <strong>{toast.message}</strong>
@@ -26,7 +27,13 @@ function Toast({ toast }) {
       ) : (
         <span>{toast.message}</span>
       )}
-      {note ? (
+      {note && toast.href ? (
+        // A page of another site (the cloud's storage page, say), in a new tab.
+        <a className="toast-button" href={toast.href} target="_blank" rel="noopener noreferrer">
+          {toast.button}
+          <Icon name="external" size={14} />
+        </a>
+      ) : note ? (
         <button type="button" className="toast-button">
           {toast.button}
         </button>

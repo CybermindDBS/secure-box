@@ -241,6 +241,58 @@ export async function restoreDeviceFromGate() {
   }
 }
 
+/**
+ * Problem card for a damaged vault file on this device → Restore a backup: the backup's vault
+ * file (the same vault, so the same master key) takes the damaged one's place, with its key ring
+ * when that's damaged too, and encrypted files the backup has that are missing here come back.
+ */
+export async function restoreDamagedDevice() {
+  if (!isDevice()) return;
+  const backend = state.backend;
+  const files = await pickRestore();
+  if (!files.length) return;
+  const again = (message) =>
+    showError({ title: 'Your vault file is damaged', message, action: 'device-restore-damaged', actionLabel: 'Restore a backup', deletable: true });
+  try {
+    const backup = await readBackup(files);
+    const what = backup.from === 'download' ? 'download' : 'backup';
+    if (backend.kid && backup.manifest.kid !== backend.kid) return again(`That ${what} is of another vault, which has its own master key, so it can’t take this one’s place. Choose a backup of this vault.`);
+    showWorking('Restoring your vault…');
+    const { keyring } = await backend.load().catch(() => ({ keyring: null }));
+    let keyringOk = false;
+    try {
+      keyringOk = Boolean(keyring && parseKeyring(keyring));
+    } catch {
+      /* damaged too: the backup's goes in its place */
+    }
+    if (!keyringOk && backup.keyring) await backend.saveKeyring(backup.keyring);
+    await backend.writeVault(backup.vault, await backend.vaultRevision());
+    const missing = new Set(await backend.absent(backup.names()));
+    const total = backup.names().reduce((n, name) => n + (missing.has(name) ? backup.blob(name).size : 0), 0) || 1;
+    let done = 0;
+    for (const name of missing) {
+      await backend.restoreBlob(backup, name, (n) => {
+        done += n;
+        showWorking(`Restoring your vault… ${Math.floor((done / total) * 100)}%`);
+      });
+    }
+    toast(`Restored from the ${what}. Unlock it with your master password.`);
+    await openAccount();
+  } catch (err) {
+    again(`Couldn’t restore it: ${err.message}`);
+  }
+}
+
+/** Problem card → Allow it again: the browser took back the permission to use the vault's folder. */
+export async function allowDeviceAgain() {
+  const backend = state.backend;
+  if (!isDevice() || !backend?.allowAgain) return openDeviceVault();
+  if (!(await backend.allowAgain().catch(() => false))) {
+    return showError({ title: 'Can’t open your vault right now', message: `The browser didn’t allow Secure Box to use “${backend.name}”. Choose Allow it again to be asked again.`, action: 'device-allow-again', actionLabel: 'Allow it again' });
+  }
+  await openAccount();
+}
+
 /** Recovery or problem card → Delete this vault: for a vault on this device that can't be opened any more. */
 export async function deleteDeviceAtGate() {
   if (!isDevice()) return;

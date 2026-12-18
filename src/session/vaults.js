@@ -29,10 +29,11 @@ import { LocalError, allowFolder, createLocalBackend, findLocalVaults } from '..
 import { MicrosoftError, beginMicrosoftSignIn, reconnectMicrosoftWithPopup, takeMicrosoftRedirect } from '../core/microsoft.js';
 import { forgetStreams, startStreaming } from '../core/stream.js';
 import { VaultError, emptyVault, movedNote, parseEnvelope } from '../core/vault.js';
-import { ask, confirmDialog, crossFade, reducedMotion, toast } from './bridge.js';
-import { driveFresh, ensureDrive, lock, noteActivity, setSyncStatus, startAutoLock } from './cloud.js';
+import { ask, confirmDialog, crossFade, loadPart, reducedMotion, toast } from './bridge.js';
+import { openPage } from './explain.js';
+import { driveFresh, ensureDrive, isDamage, lock, noteActivity, setSyncStatus, startAutoLock } from './cloud.js';
 import { bringOver } from './bringover.js';
-import { checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, showMissingDevice } from './device.js';
+import { allowDeviceAgain, checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, restoreDamagedDevice, showMissingDevice } from './device.js';
 import { files } from './files.js';
 import { copyAndTell, downloadFile } from './io.js';
 import * as memory from './memory.js';
@@ -40,6 +41,8 @@ import { replaceNav } from './nav.js';
 import { leaveUnsavedItems } from './passwords.js';
 import { PROVIDERS, backendFor, cipherFor, clientIdOf, cloudApp, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, microsoftReady, movedTo, placeOfVault, previousClientId, providerName, yourVault } from './places.js';
 import { pref } from './prefs.js';
+import { noteStorage } from './storage.js';
+import { waitingVaultChanged } from './waiting.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { leaveEditing } from './viewer.js';
@@ -143,7 +146,8 @@ export async function boot() {
     auth = (await takeMicrosoftRedirect(state.config.microsoftClientId)) || takeGoogleRedirect(state.config.googleClientId);
   } catch (err) {
     // A background sign-in that needs the person (signed out, another account…) just shows the places.
-    showWelcome(err.silent ? { message: state.lockMessage } : { message: err.message, tone: 'error' });
+    if (err?.code === 'registration') showRegistrationProblem(err);
+    else showWelcome(err.silent ? { message: state.lockMessage } : { message: err.message, tone: 'error' });
     return;
   }
   // Another unlocked Secure Box window in this browser can hand over its session: no sign-in,
@@ -313,8 +317,12 @@ export function problemAction(action) {
     'signin-microsoft': () => signIn('', 'microsoft'),
     'signin-consent': () => signIn('consent', currentProvider()),
     'device-relocate': () => relocateDevice(),
+    'device-allow-again': () => allowDeviceAgain(),
     'show-welcome': () => showWelcome(),
     'bring-over': () => bringOver(),
+    report: () => openPage(REPORT_PROBLEM),
+    'device-restore-damaged': () => restoreDamagedDevice(),
+    'keyring-restore': async () => (await loadPart(() => import('./damaged.js'))).restoreKeyringBackup(),
   }[action];
   return (run || retry)();
 }
@@ -351,7 +359,11 @@ export async function openAccount() {
   showWorking('Opening your Secure Box…');
   try {
     state.loaded = await state.backend.load();
-    state.keyringDoc = state.loaded.keyring ? parseKeyring(state.loaded.keyring) : null;
+    state.keyringDoc = state.loaded.keyring ? await readKeyring() : null;
+    if (state.keyringDoc === DAMAGED) {
+      state.keyringDoc = null;
+      return (await loadPart(() => import('./damaged.js'))).restoreKeyring();
+    }
     const note = state.loaded.vault && movedNote(state.loaded.vault.text);
     // The vault moved away from here (from another device, say): where it went, and the way there.
     if (note) showPanel('vault-moved', { to: note.to, at: note.at, text: movedTo(note, state.provider) });
@@ -387,6 +399,25 @@ export async function openAccount() {
   }
 }
 
+const DAMAGED = Symbol('damaged');
+
+/**
+ * The key ring just loaded, read again up to twice when it can't be read (a download cut off
+ * part-way, say); DAMAGED when it still can't be.
+ */
+async function readKeyring() {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return parseKeyring(state.loaded.keyring);
+    } catch (err) {
+      if (err?.code !== 'bad-keyring') throw err;
+      if (attempt >= 2) return DAMAGED;
+      state.loaded = await state.backend.load();
+      if (!state.loaded.keyring) return null;
+    }
+  }
+}
+
 /** Vault-missing card (Google Drive) → Restore it: takes the vault out of the bin, then opens it. */
 export async function restoreFromBin() {
   showWorking('Taking your vault out of the bin…');
@@ -394,7 +425,7 @@ export async function restoreFromBin() {
     await state.backend.restoreFromBin();
     await openAccount();
   } catch (err) {
-    handleError(err);
+    handleError(err, { title: 'Couldn’t take your vault out of the bin' });
   }
 }
 
@@ -460,10 +491,27 @@ export async function openVault(master, { unlockedAt } = {}) {
     showPanel('missing-vault');
     return;
   }
-  const envelope = parseEnvelope(state.loaded.vault.text);
-  if (envelope.kid !== master.kid) throw new VaultError('wrong-key', 'Your vault and key ring belong to different keys. Restore the matching files from the trash (recycle bin) where they’re stored.');
-  const vault = await cipher.open(envelope);
-  enterApp({ master, cipher, vault, rev: state.loaded.vault.rev, unlockedAt });
+  let { text, rev } = state.loaded.vault;
+  let vault = null;
+  for (let attempt = 0; !vault; attempt++) {
+    try {
+      const envelope = parseEnvelope(text);
+      if (envelope.kid !== master.kid) throw new VaultError('wrong-key', 'Your vault and key ring belong to different keys. Restore the matching files from the trash (recycle bin) where they’re stored.');
+      vault = await cipher.open(envelope);
+    } catch (err) {
+      if (!isDamage(err)) throw err;
+      if (attempt < 2) {
+        // Read it again: a download cut off part-way, say.
+        ({ text, rev } = await state.backend.readVault());
+        continue;
+      }
+      // Still damaged: an earlier version, if one opens and it's wanted.
+      const restored = await (await loadPart(() => import('./damaged.js'))).restoreVault({ cipher, rev });
+      if (!restored) return;
+      ({ vault, rev } = restored);
+    }
+  }
+  enterApp({ master, cipher, vault, rev, unlockedAt });
 }
 
 export async function startNewVault() {
@@ -474,7 +522,7 @@ export async function startNewVault() {
     const rev = await state.backend.createVault(await cipher.seal(vault), master.kid);
     enterApp({ master, cipher, vault, rev });
   } catch (err) {
-    handleError(err);
+    handleError(err, { title: 'Couldn’t create your vault' });
   }
 }
 
@@ -493,7 +541,7 @@ export async function createAccount(password, confirm) {
     state.pendingKit = recovery;
     showPanel('kit', { id: recovery.id });
   } catch (err) {
-    handleError(err);
+    handleError(err, { title: 'Couldn’t create your vault' });
   }
 }
 
@@ -638,7 +686,7 @@ export async function adoptKeyring(secret) {
     toast(`${yourVault(state.provider).replace(/^y/, 'Y')} is ready, with the same master password`);
   } catch (err) {
     if (err instanceof KeyringError) setGateError(err.message, err.code);
-    else handleError(err);
+    else handleError(err, { title: 'Couldn’t create your vault' });
   }
 }
 
@@ -707,21 +755,34 @@ export async function recover({ key, password, confirm }) {
 // ---------------------------------------------------------------------------
 // Problems: what happened and the way on
 // ---------------------------------------------------------------------------
-export function handleError(err) {
+/** Where a problem with Secure Box itself is reported. */
+const REPORT_PROBLEM = 'https://github.com/CybermindDBS/secure-box/issues/new';
+
+/** A sign-in that failed because of Secure Box's own registration at Google or Microsoft: what happened, and Report the problem. */
+export function showRegistrationProblem(err) {
+  showError({ title: err.title, message: err.body, action: 'report', actionLabel: 'Report the problem' });
+}
+
+/**
+ * What went wrong while `doing` something at the Vault tab (opening a vault, unless it says
+ * otherwise), and the way on: the cause in words (core/failure.js), and that the vault is safe.
+ */
+export function handleError(err, { title = 'Can’t open your vault right now' } = {}) {
   console.error(err);
-  if (err instanceof MicrosoftError) {
-    if (err.code === 'expired') return showError({ title: 'Please sign in again', message: err.message, action: 'signin-microsoft', actionLabel: 'Continue with Microsoft' });
-    if (err.code === 'drive-scope') return showError({ title: 'OneDrive access is needed', message: err.message, action: 'signin-consent', actionLabel: 'Continue with Microsoft' });
-    if (err.code === 'network') return showError({ title: 'OneDrive can’t be reached', message: 'Check your connection and try again. Your vault is safe where it is.' });
-    return showError({ title: 'OneDrive problem', message: err.message });
-  }
-  if (err instanceof GoogleError) {
-    if (err.code === 'expired') return showError({ title: 'Please sign in again', message: err.message, action: 'signin', actionLabel: 'Continue with Google' });
-    if (err.code === 'drive-scope') return showError({ title: 'Google Drive access is needed', message: err.message, action: 'signin-consent', actionLabel: 'Continue with Google' });
-    if (err.code === 'network') return showError({ title: 'Google Drive can’t be reached', message: 'Check your connection and try again. Your vault is safe where it is.' });
-    return showError({ title: err.code === 'drive-disabled' ? 'Turn on the Google Drive API' : 'Google Drive problem', message: err.message });
+  if (err instanceof MicrosoftError || err instanceof GoogleError) {
+    const microsoft = err instanceof MicrosoftError;
+    const company = microsoft ? 'Microsoft' : 'Google';
+    if (err.code === 'expired') return showError({ title: 'Please sign in again', message: err.message, action: microsoft ? 'signin-microsoft' : 'signin', actionLabel: `Continue with ${company}` });
+    // Its folder wasn't allowed when signing in: signing in again asks for it.
+    if (err.code === 'drive-scope') return showError({ title: `${microsoft ? 'OneDrive' : 'Google Drive'} access is needed`, message: err.message, action: 'signin-consent', actionLabel: `Continue with ${company}` });
+    if (err.code === 'registration') return showRegistrationProblem(err);
+    if (err.code === 'drive-disabled') return showError({ title: 'Turn on the Google Drive API', message: err.message });
+    // Whatever else: why, what to do (core/failure.js), and that nothing happened to the vault.
+    return showError({ title, message: `${err.message} Your vault is safe where it is.` });
   }
   if (err instanceof LocalError && err.code === 'gone') return showMissingDevice(err.message);
+  if (err instanceof LocalError && err.code === 'permission' && isDevice()) return showError({ title, message: err.message, action: 'device-allow-again', actionLabel: 'Allow it again' });
+  if (err instanceof LocalError && err.why) return showError({ title, message: `${err.message}${err.unchanged ? ' Your vault on the disk wasn’t changed.' : ''}` });
   if ((err instanceof KeyringError || err instanceof VaultError) && err.code === 'other-version') {
     const startOver = isDevice()
       ? 'You can delete it below and start over.'
@@ -729,6 +790,9 @@ export function handleError(err) {
         ? 'To start over, delete what’s in “Apps/Secure Box” in your OneDrive, then reload this page.'
         : 'To start over, move the “Secure Box” folder in your Google Drive to the bin, then reload this page.';
     return showError({ title: 'This vault is from another version', message: `${err.message} ${startOver}`, deletable: isDevice() });
+  }
+  if ((err instanceof KeyringError || err instanceof VaultError) && err.code === 'newer-version') {
+    return showError({ title: 'This vault is from a newer version', message: `${err.message} Reload this page to get the newest Secure Box, then try again.`, action: 'reload', actionLabel: 'Reload' });
   }
   if (err instanceof VaultError || err instanceof KeyringError) return showError({ title: 'Couldn’t open your vault', message: err.message, deletable: isDevice() });
   return showError({ title: 'Something went wrong', message: err?.message || String(err) });
@@ -778,6 +842,7 @@ export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }
   if (fromTools) tools.afterUnlock(); // a message waiting to be read opens now
   files.vaultChanged(); // and encrypted copies still to delete from earlier get another try
   files.checkCopies(); // and ones deleted outside Secure Box are marked
+  setTimeout(noteStorage, 2500); // almost full? Said once, after the vault has settled in
   // Every copy of the key ring this device can reach goes to the newest revision.
   verifyRevision(state.keyringDoc, master)
     .then((revision) => {
@@ -1004,6 +1069,7 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
   refreshDeviceStatus();
   if (provider === 'local') checkStrays();
   files.checkCopies();
+  waitingVaultChanged(); // deletes waiting for room in this vault's storage
 }
 
 /** A vault with its own key ring: its master password (or recovery key), asked in place. Null if cancelled. */

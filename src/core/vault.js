@@ -6,6 +6,8 @@
  *   vault key   HKDF-SHA-256(master key, fresh random salt, "secure-box/vault-encryption/v1")
  *               -> AES-256-GCM. A brand-new key is derived for every save.
  *   file keys   32 random bytes per file, kept inside the encrypted vault (see fileformat.js)
+ *   note key    HKDF-SHA-256(master key, fresh random salt, "secure-box/device-note/v1"): a note one
+ *               device keeps for the vault, outside it (session/waiting.js). A new key every time.
  *
  * The stored vault only ever contains the envelope below; plaintext and keys never leave
  * the browser.
@@ -41,7 +43,8 @@ export function parseEnvelope(text) {
   // Intact, but in a format this version doesn't read (Secure Box is still changing its formats).
   const otherVersion = () => new VaultError('other-version', 'This vault was made by another version of Secure Box, so this one can’t open it.');
   if (env?.format !== VAULT_FORMAT) throw typeof env?.format === 'string' && env.format.startsWith('secure-box-') ? otherVersion() : new VaultError('bad-vault', 'The file is not a Secure Box vault.');
-  if (env.version !== VAULT_VERSION) throw env.version > VAULT_VERSION ? new VaultError('bad-vault', 'This vault was written by a newer version of Secure Box.') : otherVersion();
+  // A newer version's vault is intact, not damaged: its own code ('newer-version').
+  if (env.version !== VAULT_VERSION) throw env.version > VAULT_VERSION ? new VaultError('newer-version', 'This vault was written by a newer version of Secure Box.') : otherVersion();
   for (const field of ['kid', 'salt', 'iv', 'ct']) {
     if (typeof env[field] !== 'string' || !env[field]) throw new VaultError('bad-vault', 'The vault file is incomplete.');
   }
@@ -50,6 +53,11 @@ export function parseEnvelope(text) {
 
 // Binds the header (format, version, key id, salt) to the ciphertext, so swapping any of it is detected.
 const aadFor = (format, version, kid, salt) => utf8(`${format}:${version}:${kid}:${salt}`);
+
+// A note kept on one device for the vault (VaultCipher.sealNote): its own key and header, never a vault's.
+const NOTE_FORMAT = 'secure-box-device-note';
+const NOTE_INFO = 'secure-box/device-note/v1';
+const noteAad = (kid, label, salt) => utf8(`${NOTE_FORMAT}:1:${kid}:${label}:${salt}`);
 
 // The same names in every place a vault lives (Google Drive, OneDrive, this device), so a vault
 // looks the same wherever you find it: the key ring, the vault, and a folder of encrypted files.
@@ -91,6 +99,40 @@ export class VaultCipher {
       iv: toBase64(iv),
       ct: toBase64(ciphertext),
     });
+  }
+
+  /**
+   * A note this device keeps for the vault (session/waiting.js: deletes waiting for room in the
+   * storage), sealed with a key of its own derived from the master key, so only this vault's key
+   * opens it. `label` names the place it's for, and is bound to it: a note can't stand in for
+   * another place's (a copy of this vault elsewhere has the same key).
+   */
+  async sealNote(data, label) {
+    const salt = randomBytes(16);
+    const key = await deriveAesKey(this.baseKey, salt, NOTE_INFO);
+    const saltText = toBase64(salt);
+    const { iv, ciphertext } = await encryptAesGcm(key, utf8(JSON.stringify(data)), noteAad(this.kid, label, saltText));
+    return JSON.stringify({ format: NOTE_FORMAT, kid: this.kid, salt: saltText, iv: toBase64(iv), ct: toBase64(ciphertext) });
+  }
+
+  /** A note sealed by sealNote for `label`, as it was; VaultError if it isn't one, or not this key's. */
+  async openNote(text, label) {
+    let env;
+    try {
+      env = JSON.parse(text);
+    } catch {
+      throw new VaultError('bad-note', 'The note is not valid JSON.');
+    }
+    if (env?.format !== NOTE_FORMAT || ['kid', 'salt', 'iv', 'ct'].some((f) => typeof env[f] !== 'string')) throw new VaultError('bad-note', 'The note is incomplete.');
+    if (env.kid !== this.kid) throw new VaultError('wrong-key', 'This key does not belong to the note.');
+    let plain;
+    try {
+      const key = await deriveAesKey(this.baseKey, fromBase64(env.salt), NOTE_INFO);
+      plain = await decryptAesGcm(key, fromBase64(env.iv), fromBase64(env.ct), noteAad(env.kid, label, env.salt));
+    } catch {
+      throw new VaultError('decrypt-failed', 'The note could not be decrypted: the key or place does not match, or it was altered.');
+    }
+    return JSON.parse(fromUtf8(plain));
   }
 
   async open(env) {

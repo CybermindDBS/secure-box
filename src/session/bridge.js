@@ -29,13 +29,16 @@ let toastId = 0;
 
 /**
  * Shows a short message. `detail` adds a second line; `button` makes it a note that stays until
- * you press it (or click it anywhere).
+ * you press it (or click it anywhere); with `href` too, the button opens that page (of another
+ * site) in a new tab. `tone`: 'info', 'error', or 'warn' (something that will fail soon).
  */
-export function toast(message, tone = 'info', { detail = '', button = '' } = {}) {
+export function toast(message, tone = 'info', { detail = '', button = '', href = '' } = {}) {
   if (state.locking) return 0; // the page reloads in a moment
   const id = ++toastId;
-  toasts.set((list) => [...list.slice(-2), { id, message: String(message), tone, detail, button }]);
-  if (!button) setTimeout(() => dismissToast(id), tone === 'error' ? 6000 : detail ? 4500 : 2600);
+  toasts.set((list) => [...list.slice(-2), { id, message: String(message), tone, detail, button, href }]);
+  // Long enough to read: what went wrong and what to do takes longer than a confirmation.
+  const alarming = tone === 'error' || tone === 'warn';
+  if (!button) setTimeout(() => dismissToast(id), alarming ? (detail ? 9000 : 6000) : detail ? 4500 : 2600);
   return id;
 }
 

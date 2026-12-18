@@ -4,8 +4,9 @@
  * No Google JavaScript is loaded into the page.
  */
 import { randomBytes, toBase64Url, toHex, fromBase64Url, fromUtf8 } from './crypto.js';
+import { browserOffline, cloudWords, registrationWords, worded } from './failure.js';
 import { watchPopup } from './popup.js';
-import { MAX_PIECE_ATTEMPTS, backoff, transient, wait } from './retry.js';
+import { MAX_PIECE_ATTEMPTS, SMALL_REQUEST, backoff, fetchWithin, retryAfterOf, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
 
 const AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const API = 'https://www.googleapis.com/drive/v3';
@@ -72,9 +73,19 @@ const OAUTH_ERRORS = {
   login_required: 'Please sign in to your Google account.',
   account_selection_required: 'Choose your Google account to continue.',
   consent_required: 'Please allow the requested permissions to continue.',
-  invalid_request: 'Google rejected the sign-in request. Check the OAuth client settings.',
-  unauthorized_client: 'This OAuth client is not allowed to sign in this way. Use a "Web application" client.',
+  // An admin of a work or school account blocks Secure Box (or apps like it).
+  admin_policy_enforced: 'Your account’s admin doesn’t allow Secure Box. Ask them, or use a personal account.',
+  org_internal: 'Your account’s admin doesn’t allow Secure Box. Ask them, or use a personal account.',
 };
+
+/** Sign-in failures on Secure Box's side, its registration at Google: vaults.js offers to report them. */
+const REGISTRATION_ERRORS = new Set(['deleted_client', 'disabled_client', 'invalid_client', 'unauthorized_client', 'invalid_request', 'unsupported_response_type', 'invalid_scope']);
+
+function registrationError(detail) {
+  const { title, why } = registrationWords('Google');
+  console.warn(`Google sign-in failed: ${detail}.`);
+  return Object.assign(worded(new GoogleError('registration', ''), `${title}. ${why}`), { title, body: `${why}.`, detail });
+}
 
 /** Validates a token response (fragment parameters) against the pending state/nonce. */
 function parseAuthResponse(params, { clientId, state, nonce }) {
@@ -82,6 +93,7 @@ function parseAuthResponse(params, { clientId, state, nonce }) {
     throw new GoogleError('state', 'The sign-in response did not match this browser tab. Please try again.');
   }
   const error = params.get('error');
+  if (REGISTRATION_ERRORS.has(error)) throw registrationError(error);
   if (error) throw new GoogleError(error, OAUTH_ERRORS[error] || `Google sign-in failed (${error}).`);
   const accessToken = params.get('access_token');
   const idToken = params.get('id_token');
@@ -189,6 +201,21 @@ export function reconnectWithPopup({ clientId, loginHint, expectedSub, prompt = 
 // ---------------------------------------------------------------------------
 // Google Drive
 // ---------------------------------------------------------------------------
+/** A GoogleError of kind `code`, in the words failure.js has for it, or in `why` and `advice`. */
+export function driveFailure(code, status = 0, why = '', advice = '') {
+  const [said, todo] = (!why && cloudWords(code, 'Google Drive')) || [why, advice];
+  const err = worded(new GoogleError(code, '', status), said, todo);
+  if (code === 'network') err.offline = browserOffline();
+  return err;
+}
+
+/** The words for Google storage that's full (saves and uploads say them). */
+export const GOOGLE_FULL = 'Your Google storage is full. Gmail and Google Photos share it, and files in the Drive bin count until the bin is emptied';
+
+/**
+ * Google Drive's answer to a request that failed, as a GoogleError whose message says what
+ * happened and what to do. Google's own words only for a failure Secure Box doesn't know of.
+ */
 async function driveError(res) {
   let message = '';
   let reasons = '';
@@ -199,37 +226,60 @@ async function driveError(res) {
   } catch {
     /* not JSON */
   }
-  if (res.status === 401) return new GoogleError('expired', 'Your Google access expired. Reconnect to continue.', 401);
-  if (/accessNotConfigured|SERVICE_DISABLED/i.test(reasons) || /has not been used|is disabled/i.test(message)) {
+  const { status } = res;
+  const has = (pattern) => pattern.test(reasons);
+  if (status === 401) return new GoogleError('expired', 'Your Google access expired. Reconnect to continue.', 401);
+  if (has(/accessNotConfigured|SERVICE_DISABLED/i) || /has not been used|is disabled/i.test(message)) {
     return new GoogleError('drive-disabled', 'The Google Drive API is turned off for this Google Cloud project. Enable it in the Cloud Console, wait a minute, then try again.', 403);
   }
-  if (res.status === 403 && /insufficient/i.test(`${reasons} ${message}`)) {
+  if (status === 403 && /insufficient/i.test(`${reasons} ${message}`)) {
     return new GoogleError('drive-scope', 'Secure Box needs permission to use Google Drive.', 403);
   }
-  if (res.status === 403 && /storageQuota|quotaExceeded/i.test(reasons)) {
-    return new GoogleError('quota', 'Your Google Drive is full.', 403);
-  }
-  return new GoogleError('drive', message || `Google Drive returned an error (${res.status}).`, res.status);
+  if (has(/storageQuotaExceeded/i)) return driveFailure('quota', status, GOOGLE_FULL, 'free up space, then try again');
+  // A limit on Secure Box (its Google Cloud project), not on the account.
+  if (has(/dailyLimitExceeded/i)) return driveFailure('app-limit', status);
+  if (status === 429 || has(/rateLimitExceeded/i)) return Object.assign(driveFailure('throttled', status), { retryAfter: retryAfterOf(res) });
+  if (has(/numChildrenInNonRootLimitExceeded/i)) return driveFailure('folder-limit', status, 'Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items');
+  if (has(/domainPolicy/i)) return driveFailure('admin', status, 'The admin of your Google account doesn’t let apps like Secure Box use Google Drive');
+  if (has(/cannotDownloadAbusiveFile/i)) return driveFailure('harmful', status, 'Google Drive won’t hand over this file: it flagged it as possibly harmful');
+  if (status === 408) return driveFailure('timeout', status);
+  if (status >= 500 && status !== 501) return Object.assign(driveFailure('busy', status), { retryAfter: retryAfterOf(res) });
+  if (status === 404) return driveFailure('not-found', 404, 'Google Drive couldn’t find a file Secure Box needs. It may have been deleted a moment ago', 'try again');
+  // Something Secure Box doesn't know of: Google's own words, quoted as theirs.
+  const said = String(message).trim().replace(/[.!]\s*$/, '');
+  return driveFailure('drive', status, said ? `Google Drive answered with an error: “${said}”` : `Google Drive answered with an error (${status})`, 'try again');
 }
+
+/** When a request is tried again after a passing failure. */
+const RETRY = {
+  // A read, or a change that's the same however often it's made (a name, the bin).
+  safe: transient,
+  // A request that makes something (a file, a folder): only when Google certainly didn't take it.
+  unprocessed: (err) => err.code === 'throttled',
+  never: () => false,
+};
 
 export class Drive {
   constructor(getToken) {
     this.getToken = getToken;
   }
 
-  async call(url, init = {}, { raw = false } = {}) {
-    let res;
-    try {
-      res = await fetch(url, {
-        ...init,
-        headers: { Authorization: `Bearer ${this.getToken()}`, ...(init.headers || {}) },
-        cache: 'no-store',
-        credentials: 'omit',
-      });
-    } catch (err) {
-      if (err?.name === 'AbortError') throw err; // cancelled, not offline
-      throw new GoogleError('network', 'Could not reach Google Drive. Check your connection and try again.');
-    }
+  /**
+   * One Drive request, tried again after a passing failure as `retry` allows (by default: reads
+   * are, changes aren't), within time limits: `timeout` for the answer to start. The answer is
+   * read before this resolves, unless `stream` (then its body is read as it arrives).
+   */
+  async call(url, init = {}, { raw = false, retry = init.method && init.method !== 'GET' ? 'never' : 'safe', timeout = SMALL_REQUEST, stream = false } = {}) {
+    return retrying(() => this.send(url, init, { raw, timeout, stream }), { again: RETRY[retry], signal: init.signal });
+  }
+
+  /** One Drive request, once. */
+  async send(url, init, { raw = false, timeout = SMALL_REQUEST, stream = false } = {}) {
+    const res = await fetchWithin(
+      url,
+      { ...init, headers: { Authorization: `Bearer ${this.getToken()}`, ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
+      { timeout, stream, fail: (kind) => driveFailure(kind) },
+    );
     if (!res.ok && !(raw && res.status === 308)) throw await driveError(res);
     return res;
   }
@@ -298,7 +348,7 @@ export class Drive {
 
   async createFolder(name, parentId, kind) {
     const body = { name, mimeType: FOLDER, appProperties: { [TAG]: kind }, ...(parentId ? { parents: [parentId] } : {}) };
-    const res = await this.call(`${API}/files?fields=id`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await this.call(`${API}/files?fields=id`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, { retry: 'unprocessed' });
     return (await res.json()).id;
   }
 
@@ -308,11 +358,11 @@ export class Drive {
     const body =
       `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
       `--${boundary}\r\nContent-Type: application/json\r\n\r\n${text}\r\n--${boundary}--`;
-    const res = await this.call(`${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId`, {
-      method: 'POST',
-      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
-      body,
-    });
+    const res = await this.call(
+      `${UPLOAD}/files?uploadType=multipart&fields=id,headRevisionId`,
+      { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body },
+      { retry: 'unprocessed', timeout: timeFor(body.length) },
+    );
     return res.json();
   }
 
@@ -339,20 +389,21 @@ export class Drive {
 
   /** Gives a file or folder another name. */
   async rename(id, name) {
-    await this.call(`${API}/files/${encodeURIComponent(id)}?fields=id`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
-    });
+    await this.patch(id, { name });
   }
 
   /** Takes a file (or a folder, with what's in it) out of the bin. */
   async untrash(id) {
-    await this.call(`${API}/files/${encodeURIComponent(id)}?fields=id`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trashed: false }),
-    });
+    await this.patch(id, { trashed: false });
+  }
+
+  /** Changes a file's details: the same however often it's done, so it's tried again freely. */
+  async patch(id, details) {
+    await this.call(
+      `${API}/files/${encodeURIComponent(id)}?fields=id`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(details) },
+      { retry: 'safe' },
+    );
   }
 
   /**
@@ -379,8 +430,38 @@ export class Drive {
 
   /** Free space in this Google account, in bytes, or null when it has no limit. */
   async freeSpace() {
+    return (await this.storage()).free;
+  }
+
+  /**
+   * This Google account's storage: { free, total } in bytes (null when it has no limit), how far
+   * it's `over` its limit (0 if it isn't), and what the Drive `bin` holds (null if not said).
+   */
+  async storage() {
     const { storageQuota: q = {} } = await (await this.call(`${API}/about?fields=storageQuota`)).json();
-    return q.limit ? Math.max(0, Number(q.limit) - Number(q.usage || 0)) : null;
+    const bin = q.usageInDriveTrash == null || !Number.isFinite(Number(q.usageInDriveTrash)) ? null : Number(q.usageInDriveTrash);
+    if (!q.limit) return { free: null, total: null, over: 0, bin };
+    const limit = Number(q.limit);
+    const usage = Number(q.usage || 0);
+    return { free: Math.max(0, limit - usage), total: limit, over: Math.max(0, usage - limit), bin };
+  }
+
+  /** A file's earlier revisions, newest first, without its current one: [{ id, at }]. */
+  async revisions(fileId) {
+    const all = [];
+    let pageToken = '';
+    do {
+      const params = new URLSearchParams({ fields: 'nextPageToken,revisions(id,modifiedTime)', pageSize: '1000' });
+      if (pageToken) params.set('pageToken', pageToken);
+      const page = await (await this.call(`${API}/files/${encodeURIComponent(fileId)}/revisions?${params}`)).json();
+      all.push(...(page.revisions || []));
+      pageToken = page.nextPageToken || '';
+    } while (pageToken);
+    // Oldest first, the current one last.
+    return all
+      .slice(0, -1)
+      .reverse()
+      .map((r) => ({ id: r.id, at: Date.parse(r.modifiedTime) || 0 }));
   }
 
   /** What a file held at an earlier revision. */
@@ -388,54 +469,77 @@ export class Drive {
     return (await this.call(`${API}/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`)).text();
   }
 
-  async updateText(id, text) {
-    const res = await this.call(`${UPLOAD}/files/${encodeURIComponent(id)}?uploadType=media&fields=headRevisionId`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: text,
-    });
+  /**
+   * Replaces a text file. By default never tried again here: when the answer is lost, the save
+   * may have gone through, so whoever saves checks first (commit() in cloud.js, by the vault's
+   * revision). `retry`: 'safe' for a file that's the same however often it's written (the key ring).
+   */
+  async updateText(id, text, { retry = 'never' } = {}) {
+    const res = await this.call(
+      `${UPLOAD}/files/${encodeURIComponent(id)}?uploadType=media&fields=headRevisionId`,
+      { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: text },
+      { retry, timeout: timeFor(text.length) },
+    );
     return (await res.json()).headRevisionId;
   }
 
   async trash(id) {
-    await this.call(`${API}/files/${encodeURIComponent(id)}?fields=id`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trashed: true }),
-    });
+    await this.patch(id, { trashed: true });
   }
 
-  /** Starts a resumable upload of `size` encrypted bytes; returns a function that sends pieces. */
-  async startUpload({ name, parentId, size, appProperties, signal }) {
-    const res = await this.call(`${UPLOAD}/files?uploadType=resumable&fields=id`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': 'application/octet-stream',
-        'X-Upload-Content-Length': String(size),
+  /** Deletes a file for good, past the bin (one that's gone already counts as deleted). */
+  async remove(id) {
+    try {
+      await this.call(`${API}/files/${encodeURIComponent(id)}`, { method: 'DELETE' }, { retry: 'safe' });
+    } catch (err) {
+      if (err.status !== 404) throw err;
+    }
+  }
+
+  /**
+   * Starts a resumable upload of `size` encrypted bytes; returns a function that sends pieces.
+   * Starting one makes no file yet (the last piece does), so it's tried again freely. An upload
+   * Google no longer knows (it ran out) is a GoogleError 'session-gone': that file starts over
+   * (files.js). Offline, it waits for the connection, telling `onWait`, then goes on where it
+   * stopped (retry.js waitForConnection).
+   */
+  async startUpload({ name, parentId, size, appProperties, signal, onWait }) {
+    const res = await this.call(
+      `${UPLOAD}/files?uploadType=resumable&fields=id`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': 'application/octet-stream',
+          'X-Upload-Content-Length': String(size),
+        },
+        body: JSON.stringify({ name, mimeType: 'application/octet-stream', parents: [parentId], appProperties }),
+        signal,
       },
-      body: JSON.stringify({ name, mimeType: 'application/octet-stream', parents: [parentId], appProperties }),
-    });
+      { retry: 'safe' },
+    );
     const session = res.headers.get('Location');
-    if (!session) throw new GoogleError('upload', 'Google Drive did not start the upload.');
+    if (!session) throw driveFailure('busy', 0, 'Google Drive didn’t start the upload', 'try again');
+    const put = (headers, body) =>
+      this.send(session, { method: 'PUT', headers, body, signal }, { raw: true, timeout: timeFor(body?.length) }).catch((err) => {
+        if (err?.status === 404 || err?.status === 410) err.code = 'session-gone';
+        throw err;
+      });
     return async (piece, offset, total) => {
       let from = offset;
       let bytes = piece;
       for (let attempt = 1; ; attempt++) {
         try {
-          const put = await this.call(
-            session,
-            { method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${from + bytes.length - 1}/${total}` }, body: bytes, signal },
-            { raw: true },
-          );
-          return put.status === 308 ? null : (await put.json()).id;
+          const sent = await put({ 'Content-Range': `bytes ${from}-${from + bytes.length - 1}/${total}` }, bytes);
+          return sent.status === 308 ? null : (await sent.json()).id;
         } catch (err) {
-          // Offline for a moment, or Drive busy: wait, ask how far the upload got, and go on from there.
-          if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
-          await wait(backoff(attempt - 1), signal);
+          // Offline, or Drive busy: wait, ask how far the upload got, and go on from there.
+          if (await waitForConnection(err, signal, onWait)) attempt = 0;
+          else if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
+          else await wait(backoff(attempt - 1, err.retryAfter), signal);
           let status = null;
           try {
-            status = await this.call(session, { method: 'PUT', headers: { 'Content-Range': `bytes */${total}` }, signal }, { raw: true });
+            status = await put({ 'Content-Range': `bytes */${total}` });
           } catch (statusErr) {
             if (!transient(statusErr)) throw statusErr;
             continue; // still unreachable: send the same bytes again after the next wait
@@ -445,7 +549,7 @@ export class Drive {
           if (!range) continue; // Drive didn't say (or got nothing yet): send the same bytes again
           const have = Number(range[1]) + 1;
           if (have >= offset + piece.length) return null; // this piece arrived; only the answer was lost
-          if (have < offset) throw new GoogleError('upload', 'Google Drive lost part of the upload. Try uploading the file again.');
+          if (have < offset) throw driveFailure('session-gone', 0, 'Google Drive lost part of the upload', 'try uploading the file again');
           from = have;
           bytes = piece.subarray(have - offset);
         }
@@ -453,8 +557,9 @@ export class Drive {
     };
   }
 
+  /** Encrypted bytes [start, end], as a stream that fails if they stop arriving for a while. */
   async readRange(id, start, end) {
-    const res = await this.call(`${API}/files/${encodeURIComponent(id)}?alt=media`, { headers: { Range: `bytes=${start}-${end}` } });
+    const res = await this.call(`${API}/files/${encodeURIComponent(id)}?alt=media`, { headers: { Range: `bytes=${start}-${end}` } }, { stream: true });
     return res.body;
   }
 }

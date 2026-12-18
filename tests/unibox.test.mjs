@@ -780,6 +780,8 @@ class MemFile {
   }
   async getFile() {
     ensureThere(this);
+    const failure = this.opts.failRead?.(this.name); // what the disk says instead, if anything
+    if (failure) throw failure;
     return new File([this.data], this.name, this.opts.clock ? { lastModified: this.opts.clock } : undefined); // `clock`: a disk that shows every file at one time
   }
   async createWritable() {
@@ -787,7 +789,8 @@ class MemFile {
     const parts = [];
     return {
       write: async (chunk) => {
-        if (this.opts.failWrite?.(this.name)) throw new Error(`Disk full while writing ${this.name}`);
+        const failure = this.opts.failWrite?.(this.name); // true, or what the disk says
+        if (failure) throw failure instanceof Error ? failure : new Error(`Disk full while writing ${this.name}`);
         parts.push(Buffer.from(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk));
       },
       close: async () => {
@@ -1027,6 +1030,50 @@ test('two vaults are combined with nothing lost: the latest version of the same 
   assert.deepEqual(mergeVaults(listed, b).trash, [listed.trash[1]]);
 });
 
+test('a folder vault the disk won’t let Secure Box use says why, what to do, and that the vault on the disk is as it was', async () => {
+  let writing = null; // what the disk says to the next write
+  let reading = null; // and to the next read
+  // `clock`: one time for every file, so a revision changes only with what's in the file.
+  const picked = new MemDir('Vaults', { failWrite: () => writing, failRead: () => reading, clock: 1_700_000_000_000 });
+  const backend = await folderVault(picked, 0);
+  const rev = await backend.vaultRevision();
+  const text = JSON.stringify({ format: 'secure-box-vault', version: 3, kid: deviceKid, salt: 's2', iv: 'i', ct: 'c2' });
+  const says = (name, message = 'The disk said no.') => new DOMException(message, name);
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    for (const [name, expected] of [
+      ['QuotaExceededError', { code: 'disk-full', unchanged: true, message: 'The drive with the folder “Vaults” is full. Free up space on this computer, then try again.' }],
+      ['NotAllowedError', { code: 'permission', message: 'The browser took back Secure Box’s permission to use “Vaults”. Allow it again.' }],
+      ['NoModificationAllowedError', { code: 'in-use', message: 'Another program on this computer is using your vault’s file (a backup or sync app, say). Try again in a moment.' }],
+      ['InvalidStateError', { code: 'in-use' }],
+      ['EncodingError', { code: 'disk', message: 'The disk with “Vaults” answered with an error: “Something odd”. Try again.' }],
+    ]) {
+      writing = says(name, name === 'EncodingError' ? 'Something odd.' : undefined);
+      await assert.rejects(backend.writeVault(text, rev), expected, name);
+    }
+    writing = null;
+    assert.equal(await backend.vaultRevision(), rev, 'what was on the disk is as it was');
+    reading = says('NotReadableError');
+    await assert.rejects(backend.readVault(), {
+      code: 'unreadable',
+      message: 'Couldn’t read your vault from “Vaults”. If a cloud app keeps this folder online-only, connect to the internet, or set the folder to stay on this device.',
+    });
+    reading = says('InvalidStateError'); // it changed while it was being read
+    await assert.rejects(backend.readVault(), { code: 'unreadable' });
+    reading = null;
+    // An encrypted copy that can't be saved for want of space says so too.
+    writing = says('QuotaExceededError');
+    const bytes = random(100);
+    await assert.rejects(
+      (async () => (await backend.openUpload({ name: crypto.randomUUID() }))(bytes, 0, bytes.length))(),
+      (err) => err.code === 'disk-full' || /full/i.test(err.message),
+    );
+  } finally {
+    console.warn = warn;
+  }
+});
+
 test('a folder vault moved or deleted outside Secure Box says so, and is never quietly made again', async () => {
   const home = new MemDir('Home');
   const documents = await home.getDirectoryHandle('Documents', { create: true });
@@ -1043,7 +1090,7 @@ test('a folder vault moved or deleted outside Secure Box says so, and is never q
 
   // The chosen folder itself deleted by hand.
   await home.removeEntry('Documents', { recursive: true });
-  await assert.rejects(inFolder(documents).load(), { code: 'gone', message: /“Documents” that held your vault .* isn’t there any more/ });
+  await assert.rejects(inFolder(documents).load(), { code: 'gone', message: /“Documents” that held your vault .* can’t be found. If it’s on a USB or network drive, connect it again./ });
 
   // A newly chosen folder (no key id yet) is a new vault, not a missing one.
   assert.deepEqual(await createLocalBackend({ where: 'folder', handle: new MemDir('New') }).load(), { keyring: null, vault: null });
@@ -1078,7 +1125,7 @@ test('a vault is the same in every place: one format and key, and files named, n
   // Vaults from earlier builds are refused plainly, not half read.
   assert.throws(() => parseEnvelope(JSON.stringify({ ...JSON.parse(sealed), format: 'secure-box-local-index' })), { code: 'other-version' });
   assert.throws(() => parseEnvelope(JSON.stringify({ ...JSON.parse(sealed), version: 2 })), { code: 'other-version', message: /another version of Secure Box/ });
-  assert.throws(() => parseEnvelope(JSON.stringify({ ...JSON.parse(sealed), version: 4 })), { code: 'bad-vault', message: /newer version/ });
+  assert.throws(() => parseEnvelope(JSON.stringify({ ...JSON.parse(sealed), version: 4 })), { code: 'newer-version', message: /newer version/ });
   assert.throws(() => parseEnvelope(JSON.stringify({ ...JSON.parse(sealed), format: 'something-else' })), { code: 'bad-vault' });
 });
 
@@ -1548,8 +1595,10 @@ test('OneDrive uploads: the session names the file, pieces go without the token,
   );
   const invalid = () => new Response(JSON.stringify({ error: { code: 'invalidRequest', message: 'Invalid request' } }), { status: 400 });
   await withFakeFetch([[':/createUploadSession', invalid]], async () => {
+    // Microsoft's own words, quoted as theirs: Secure Box doesn't know this one.
     await assert.rejects(new OneDrive(() => 't').startUpload({ parentId: 'P!1', name: 'f' }), {
-      message: 'Invalid request (OneDrive: POST createUploadSession, 400 invalidRequest)',
+      code: 'drive',
+      message: 'OneDrive answered with an error: “Invalid request”. Try again.',
     });
   });
   await withFakeFetch(
@@ -1559,8 +1608,8 @@ test('OneDrive uploads: the session names the file, pieces go without the token,
     ],
     async () => {
       const send = await new OneDrive(() => 't').startUpload({ parentId: 'P!1', name: 'f' });
-      // Only the host: the link's key never shows up in a message.
-      await assert.rejects(send(new Uint8Array(4), 0, 4), { message: 'Invalid request (OneDrive: PUT my.microsoftpersonalcontent.com, 400 invalidRequest)' });
+      // The link (and its key) never shows up in a message.
+      await assert.rejects(send(new Uint8Array(4), 0, 4), { message: 'OneDrive answered with an error: “Invalid request”. Try again.' });
     },
   );
 });

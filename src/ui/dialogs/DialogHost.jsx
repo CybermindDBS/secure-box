@@ -44,7 +44,11 @@ function ConfirmDialog({ id, props, close }) {
 }
 
 // ---------------------------------------------------------------------------
-/** A question with a few ways on: { title, message, choices: [{ id, label, primary }], cancelLabel }. Resolves with the id chosen, or null. */
+/**
+ * A question with a few ways on: { title, message, steps, choices: [{ id, label, primary }],
+ * cancelLabel, stack }. `steps`: what happens, in order, as a numbered list; `stack`: on a phone,
+ * the buttons one above the other, the main one first. Resolves with the id chosen, or null.
+ */
 function ChooseDialog({ id, props, close }) {
   const titleId = `choose-${id}`;
   return (
@@ -52,8 +56,15 @@ function ChooseDialog({ id, props, close }) {
       <div className="dialog-body">
         <h2 id={titleId}>{props.title}</h2>
         {props.message ? <p className="panel-text">{props.message}</p> : null}
+        {props.steps?.length ? (
+          <ol className="panel-text dialog-steps">
+            {props.steps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ol>
+        ) : null}
       </div>
-      <div className="dialog-foot is-wrap">
+      <div className={`dialog-foot is-wrap${props.stack ? ' is-stack' : ''}`}>
         <button type="button" className="btn btn-ghost" onClick={() => close(null)}>
           {props.cancelLabel || 'Not now'}
         </button>

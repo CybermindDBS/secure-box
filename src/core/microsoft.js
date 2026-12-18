@@ -11,9 +11,10 @@
  * in OneDrive ("Apps/Secure Box") and nothing else.
  */
 import { fromBase64Url, fromUtf8, randomBytes, toBase64Url, utf8 } from './crypto.js';
+import { browserOffline, cloudWords, registrationWords, worded } from './failure.js';
 import { redirectUri } from './google.js';
 import { watchPopup } from './popup.js';
-import { MAX_PIECE_ATTEMPTS, backoff, transient, wait } from './retry.js';
+import { MAX_PIECE_ATTEMPTS, SMALL_REQUEST, backoff, fetchWithin, retryAfterOf, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
 
 const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
 const GRAPH = 'https://graph.microsoft.com/v1.0';
@@ -80,10 +81,29 @@ const OAUTH_ERRORS = {
   interaction_required: 'Microsoft needs you to confirm the sign-in. Please try again.',
   login_required: 'Please sign in to your Microsoft account.',
   consent_required: 'Please allow the requested permissions to continue.',
-  invalid_request: 'Microsoft rejected the sign-in request. Check the app registration’s settings.',
-  unauthorized_client: 'This app registration doesn’t allow this sign-in. Its redirect address must be of the “Single-page application” type.',
   invalid_grant: 'The Microsoft sign-in expired. Please sign in again.',
 };
+
+const ADMIN_BLOCKS = 'Your account’s admin doesn’t allow Secure Box. Ask them, or use a personal account.';
+// Microsoft's numbered reasons (AADSTS…) for a sign-in failing on Secure Box's side, its app
+// registration (not found, turned off, set up wrongly)...
+const REGISTRATION_REASONS = new Set(['700016', '7000112', '50011', '9002326', '700054', '50194', '700025', '50020', '500011', '7000215']);
+// ...and for an admin of a work or school account blocking it (consent, conditional access, assignment).
+const ADMIN_REASONS = new Set(['90094', '90095', '53003', '53000', '53001', '53002', '50105', '65002']);
+const REGISTRATION_ERRORS = new Set(['unauthorized_client', 'invalid_client', 'invalid_request', 'unsupported_response_type', 'invalid_scope']);
+
+/** A Microsoft sign-in failure `error` (with Microsoft's `description`), in words that say whose side it's on. */
+function signInError(error, description = '', status = 0) {
+  const reason = /AADSTS(\d+)/.exec(description)?.[1] || '';
+  if (REGISTRATION_REASONS.has(reason) || (REGISTRATION_ERRORS.has(error) && !ADMIN_REASONS.has(reason))) {
+    const { title, why } = registrationWords('Microsoft');
+    console.warn(`Microsoft sign-in failed: ${error}${reason ? ` (AADSTS${reason})` : ''}.`);
+    return Object.assign(worded(new MicrosoftError('registration', '', status), `${title}. ${why}`), { title, body: `${why}.`, detail: reason || error });
+  }
+  if (ADMIN_REASONS.has(reason)) return new MicrosoftError('admin', ADMIN_BLOCKS, status);
+  const first = String(description).split(/\r?\n/)[0];
+  return new MicrosoftError(error || 'token', OAUTH_ERRORS[error] || first || `Microsoft sign-in failed (${error || status}).`, status);
+}
 
 const claimsOf = (idToken) => {
   try {
@@ -130,13 +150,13 @@ async function tokenRequest(clientId, fields) {
       credentials: 'omit',
     });
   } catch {
-    throw new MicrosoftError('network', 'Could not reach Microsoft. Check your connection and try again.');
+    throw Object.assign(
+      worded(new MicrosoftError('network', ''), ...(browserOffline() ? ['You’re offline', 'connect to the internet, then try again'] : ['Secure Box couldn’t reach Microsoft', 'check your connection and try again'])),
+      { offline: browserOffline() },
+    );
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const first = String(data.error_description || '').split(/\r?\n/)[0];
-    throw new MicrosoftError(data.error || 'token', OAUTH_ERRORS[data.error] || first || `Microsoft sign-in failed (${res.status}).`, res.status);
-  }
+  if (!res.ok) throw signInError(data.error, data.error_description, res.status);
   return data;
 }
 
@@ -159,7 +179,7 @@ export async function takeMicrosoftRedirect(clientId) {
     if (!clientId) throw new MicrosoftError('setup', 'This copy of Secure Box isn’t set up for Microsoft sign-in.');
     if (!pending || params.get('state') !== pending.state) throw new MicrosoftError('state', 'The sign-in response did not match this browser tab. Please try again.');
     const error = params.get('error');
-    if (error) throw new MicrosoftError(error, OAUTH_ERRORS[error] || `Microsoft sign-in failed (${error}).`);
+    if (error) throw signInError(error, params.get('error_description') || '');
     const code = params.get('code');
     if (!code) throw new MicrosoftError('incomplete', 'Microsoft did not return a sign-in code.');
     const data = await tokenRequest(clientId, { grant_type: 'authorization_code', code, redirect_uri: redirectUri(), code_verifier: pending.verifier });
@@ -208,7 +228,7 @@ export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, pro
       if (params.get('state') !== state) return;
       try {
         const error = params.get('error');
-        if (error) throw new MicrosoftError(error, OAUTH_ERRORS[error] || `Microsoft sign-in failed (${error}).`);
+        if (error) throw signInError(error, params.get('error_description') || '');
         const data = await tokenRequest(clientId, { grant_type: 'authorization_code', code: params.get('code') || '', redirect_uri: redirectUri(), code_verifier: verifier });
         finish(resolve, toAuth(clientId, data, { nonce, previous }));
       } catch (err) {
@@ -227,7 +247,24 @@ export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, pro
 // ---------------------------------------------------------------------------
 // OneDrive (Microsoft Graph), inside the app's own folder
 // ---------------------------------------------------------------------------
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** A MicrosoftError of kind `code`, in the words failure.js has for it, or in `why` and `advice`. */
+export function oneDriveFailure(code, status = 0, why = '', advice = '') {
+  const [said, todo] = (!why && cloudWords(code, 'OneDrive')) || [why, advice];
+  const err = worded(new MicrosoftError(code, '', status), said, todo);
+  if (code === 'network') err.offline = browserOffline();
+  return err;
+}
+
+/** The words for a full OneDrive. */
+export const ONEDRIVE_FULL = 'Your OneDrive is full. Files in its recycle bin count until the bin is emptied';
+
+/** When a request is tried again after a passing failure (see OneDrive.call). */
+const RETRY = {
+  safe: transient,
+  // Microsoft asked to slow down: the request wasn't taken, whatever it was.
+  unprocessed: (err) => err.code === 'throttled',
+  never: () => false,
+};
 
 /** "POST createUploadSession": which request it was, without item ids or the keys in links. */
 export function requestLabel(method, url) {
@@ -237,7 +274,13 @@ export function requestLabel(method, url) {
   return `${method} ${/^(content|children|createUploadSession|contentStream|approot)$/.test(step) ? step : 'item'}`;
 }
 
-async function graphError(res, label) {
+/**
+ * OneDrive's answer to a request that failed, as a MicrosoftError whose message says what
+ * happened and what to do (Microsoft's own messages aren't meant for people, it says). Its words
+ * only for a failure Secure Box doesn't know of. `granted`: whether the sign-in has Secure Box's
+ * permission, so a refusal isn't taken for a missing permission (signing in again wouldn't help).
+ */
+async function graphError(res, label, granted = true) {
   const codes = []; // Graph's error code, then any more precise inner ones
   let message = '';
   try {
@@ -247,49 +290,71 @@ async function graphError(res, label) {
   } catch {
     /* not JSON */
   }
-  const detail = `${res.status}${codes.length ? ` ${codes.join('/')}` : ''}`;
+  const { status } = res;
+  const detail = `${status}${codes.length ? ` ${codes.join('/')}` : ''}`;
   console.warn(`OneDrive: ${label} failed (${detail}).`, message);
-  if (res.status === 401) return new MicrosoftError('expired', 'Your Microsoft access expired. Reconnect to continue.', 401);
-  if (res.status === 403) return new MicrosoftError('drive-scope', 'Secure Box needs permission to use its folder in your OneDrive.', 403);
-  if (res.status === 404) return new MicrosoftError('not-found', 'That file is missing from your OneDrive.', 404);
-  if (res.status === 409) return new MicrosoftError('exists', message || 'A file with that name already exists in OneDrive.', 409);
-  if (res.status === 412) return new MicrosoftError('conflict', 'The file changed on another device.', 412);
-  if (res.status === 507 || codes.includes('quotaLimitReached')) return new MicrosoftError('quota', 'Your OneDrive is full.', res.status);
-  // Anything else: say which request it was, so the message alone tells what to fix.
-  return new MicrosoftError('drive', `${message || 'OneDrive returned an error'} (OneDrive: ${label}, ${detail})`, res.status);
+  const has = (...names) => names.some((name) => codes.includes(name));
+  const retryAfter = retryAfterOf(res);
+  if (status === 401) return new MicrosoftError('expired', 'Your Microsoft access expired. Reconnect to continue.', 401);
+  if (status === 507 || has('quotaLimitReached', 'insufficientStorage')) return oneDriveFailure('quota', status, ONEDRIVE_FULL, 'free up space, then try again');
+  if (has('malwareDetected', 'virusSuspicious')) return oneDriveFailure('harmful', status, 'OneDrive won’t hand over this file: it flagged it as possibly harmful');
+  if (has('serviceReadOnly')) return oneDriveFailure('read-only', status, 'OneDrive is read-only for a while (Microsoft maintenance)', 'try again later');
+  if (status === 429 || status === 509 || has('activityLimitReached') || (status === 503 && retryAfter > 0)) return Object.assign(oneDriveFailure('throttled', status), { retryAfter });
+  if (status === 403) {
+    if (!granted) return new MicrosoftError('drive-scope', 'Secure Box needs permission to use its folder in your OneDrive.', 403);
+    // Its permission is there, yet OneDrive refuses: signing in again wouldn't change that.
+    return oneDriveFailure('refused', 403, 'OneDrive refused Secure Box access to its folder. Sign in at onedrive.live.com to see why: a OneDrive that stays over its storage limit gets frozen');
+  }
+  if (status === 404) return oneDriveFailure('not-found', 404, 'OneDrive couldn’t find a file Secure Box needs. It may have been deleted a moment ago', 'try again');
+  if (status === 409) return new MicrosoftError('exists', 'A file with that name already exists in OneDrive.', 409);
+  if (status === 412) return new MicrosoftError('conflict', 'The file changed on another device.', 412);
+  if (status === 423) return oneDriveFailure('busy', 423, 'OneDrive is keeping this file locked for now', 'try again in a few minutes');
+  if (status === 408) return oneDriveFailure('timeout', status);
+  if (status >= 500 && status !== 501) return Object.assign(oneDriveFailure('busy', status), { retryAfter });
+  // Something Secure Box doesn't know of: Microsoft's own words, quoted as theirs.
+  const said = String(message).trim().replace(/[.!]\s*$/, '');
+  return oneDriveFailure('drive', status, said ? `OneDrive answered with an error: “${said}”` : `OneDrive answered with an error (${status})`, 'try again');
 }
 
 export class OneDrive {
-  constructor(getToken) {
+  /** `granted()`: whether the sign-in has Secure Box's permission to use its folder. */
+  constructor(getToken, granted = () => true) {
     this.getToken = getToken;
+    this.granted = granted;
     this.urls = new Map(); // item id -> { url, until }: OneDrive's short-lived download links
     this.way = null; // the way of reading files that last worked for this account
   }
 
-  /** One Graph call; busy servers (429/503) are asked again after the wait they name. */
-  async call(path, init = {}, { auth = true, okStatuses = [] } = {}) {
+  /**
+   * One Graph call, tried again after a passing failure as `retry` allows: by default reads and
+   * deletes are ('safe'), and anything else only when Microsoft asked to slow down, as it then
+   * took nothing ('unprocessed'). Within time limits: `timeout` for the answer to start. The
+   * answer is read before this resolves, unless `stream` (then its body is read as it arrives).
+   */
+  async call(path, init = {}, { auth = true, okStatuses = [], retry, timeout = SMALL_REQUEST, stream = false } = {}) {
     const url = path.startsWith('https://') ? path : `${GRAPH}${path}`;
-    for (let attempt = 0; ; attempt++) {
-      let res;
-      try {
-        res = await fetch(url, {
-          ...init,
-          headers: { ...(auth ? { Authorization: `Bearer ${this.getToken()}` } : {}), ...(init.headers || {}) },
-          cache: 'no-store',
-          credentials: 'omit',
-        });
-      } catch (err) {
-        if (err?.name === 'AbortError') throw err; // cancelled, not offline
-        console.warn(`OneDrive: ${requestLabel(init.method || 'GET', url)} could not be sent.`, err?.message);
-        throw new MicrosoftError('network', 'Could not reach OneDrive. Check your connection and try again.');
-      }
-      if ((res.status === 429 || res.status === 503) && attempt < 3) {
-        await pause(Math.min(30, Number(res.headers.get('Retry-After')) || 2 ** attempt) * 1000);
-        continue;
-      }
-      if (!res.ok && !okStatuses.includes(res.status)) throw await graphError(res, requestLabel(init.method || 'GET', url));
-      return res;
-    }
+    const method = init.method || 'GET';
+    const way = retry || (['GET', 'HEAD', 'DELETE'].includes(method) ? 'safe' : 'unprocessed');
+    return retrying(() => this.send(url, init, { auth, okStatuses, timeout, stream }), { again: RETRY[way], signal: init.signal });
+  }
+
+  /** One Graph call, once. */
+  async send(url, init, { auth = true, okStatuses = [], timeout = SMALL_REQUEST, stream = false } = {}) {
+    const label = requestLabel(init.method || 'GET', url);
+    const res = await fetchWithin(
+      url,
+      { ...init, headers: { ...(auth ? { Authorization: `Bearer ${this.getToken()}` } : {}), ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
+      {
+        timeout,
+        stream,
+        fail: (kind, err) => {
+          console.warn(`OneDrive: ${label} ${kind === 'timeout' ? 'got no answer in time' : 'could not be sent'}.`, err?.message || '');
+          return oneDriveFailure(kind);
+        },
+      },
+    );
+    if (!res.ok && !okStatuses.includes(res.status)) throw await graphError(res, label, this.granted());
+    return res;
   }
 
   async json(path, init, options) {
@@ -316,6 +381,10 @@ export class OneDrive {
    *             these links, and asked for by name ($select) they're often left out already.
    *   redirect  /content, which redirects to that same link.
    */
+  /**
+   * Tried once each way here: whoever reads tries all of it again after a passing failure
+   * (readText, readRange), so an outage isn't waited out once for each way.
+   */
   async content(id, range) {
     const headers = range ? { Range: `bytes=${range[0]}-${range[1]}` } : {};
     const ways = this.way ? [this.way, ...READ_WAYS.filter((w) => w !== this.way)] : READ_WAYS;
@@ -326,7 +395,7 @@ export class OneDrive {
         this.way = way;
         return res;
       } catch (err) {
-        if (err?.name === 'AbortError' || err?.code === 'expired') throw err; // no other way does better
+        if (err?.name === 'AbortError' || err?.code === 'expired' || err?.code === 'harmful') throw err; // no other way does better
         console.warn(`OneDrive: reading a file via "${way}" failed (${err?.status || err?.code}).`, err?.message);
         failure ??= err;
       }
@@ -336,13 +405,14 @@ export class OneDrive {
 
   async readVia(way, id, headers) {
     const item = `/me/drive/items/${encodeURIComponent(id)}`;
-    if (way === 'stream') return this.call(`${GRAPH_BETA}${item}/contentStream`, { headers });
-    if (way === 'redirect') return this.call(`${item}/content`, { headers }); // the browser follows it to the file
+    const once = { retry: 'never', stream: true };
+    if (way === 'stream') return this.call(`${GRAPH_BETA}${item}/contentStream`, { headers }, once);
+    if (way === 'redirect') return this.call(`${item}/content`, { headers }, once); // the browser follows it to the file
     // The download link is already authorized: no token goes with it.
     for (let attempt = 0; ; attempt++) {
-      const url = await this.downloadUrl(id); // asks Graph (with the token) unless the link is fresh
+      const url = await this.downloadUrl(id, { retry: 'never' }); // asks Graph (with the token) unless the link is fresh
       try {
-        return await this.call(url, { headers }, { auth: false });
+        return await this.call(url, { headers }, { ...once, auth: false });
       } catch (err) {
         if (![401, 403].includes(err.status)) throw err;
         this.urls.delete(id); // the link ran out: ask for a new one, once
@@ -352,11 +422,11 @@ export class OneDrive {
     }
   }
 
-  async downloadUrl(id) {
+  async downloadUrl(id, options = {}) {
     const hit = this.urls.get(id);
     if (hit && hit.until > Date.now()) return hit.url;
     // The whole item: asked for by name ($select), the link is often left out.
-    const item = await this.json(`/me/drive/items/${encodeURIComponent(id)}`);
+    const item = await this.json(`/me/drive/items/${encodeURIComponent(id)}`, {}, options);
     const url = item['@microsoft.graph.downloadUrl'] || item['@content.downloadUrl'];
     if (!url) throw new MicrosoftError('no-link', 'OneDrive didn’t offer a download link for that file.');
     this.urls.set(id, { url, until: Date.now() + 20 * 60_000 });
@@ -371,7 +441,7 @@ export class OneDrive {
    */
   async streamSources(id, { fresh = false } = {}) {
     if (fresh) this.urls.delete(id);
-    const direct = await this.downloadUrl(id)
+    const direct = await this.downloadUrl(id, { retry: 'never' })
       .catch(() => this.followContent(id))
       .catch(() => null);
     const stream = { url: `${GRAPH_BETA}/me/drive/items/${encodeURIComponent(id)}/contentStream`, token: this.getToken() };
@@ -380,19 +450,47 @@ export class OneDrive {
 
   /** The download address /content redirects to (asked for one byte), kept like a download link. */
   async followContent(id) {
-    const res = await this.call(`/me/drive/items/${encodeURIComponent(id)}/content`, { headers: { Range: 'bytes=0-0' } });
-    Promise.resolve(res.body?.cancel()).catch(() => {});
+    const res = await this.call(`/me/drive/items/${encodeURIComponent(id)}/content`, { headers: { Range: 'bytes=0-0' } }, { retry: 'never', stream: true });
+    Promise.resolve(res.body?.cancel()).catch(() => {}); // the whole file, if the range was ignored
     if (!res.url || new URL(res.url).hostname === 'graph.microsoft.com') return null; // not a download address
     this.urls.set(id, { url: res.url, until: Date.now() + 20 * 60_000 });
     return res.url;
   }
 
-  async readText(id) {
-    return (await this.content(id)).text();
+  /** A file's earlier versions, newest first, without its current one: [{ id, at }]. */
+  async versions(id) {
+    const { value = [] } = await this.json(`/me/drive/items/${encodeURIComponent(id)}/versions`);
+    return value
+      .slice(1) // the first is the current one
+      .map((v) => ({ id: v.id, at: Date.parse(v.lastModifiedDateTime) || 0 }))
+      .sort((a, b) => b.at - a.at);
   }
 
-  /** Encrypted bytes [start, end], as a Response. */
+  /** What a file held at an earlier version: its content (the browser follows OneDrive to it), or its download link. */
+  async readVersion(id, versionId) {
+    const path = `/me/drive/items/${encodeURIComponent(id)}/versions/${encodeURIComponent(versionId)}`;
+    try {
+      return await (await this.call(`${path}/content`, {}, { retry: 'never' })).text();
+    } catch (err) {
+      if (err?.name === 'AbortError' || err?.code === 'expired') throw err;
+      const version = await this.json(path);
+      const url = version['@microsoft.graph.downloadUrl'] || version['@content.downloadUrl'];
+      if (!url) throw err;
+      return (await this.call(url, {}, { auth: false })).text();
+    }
+  }
+
+  /** A text file, read again after a passing failure. */
+  async readText(id) {
+    return retrying(async () => (await this.content(id)).text());
+  }
+
+  /** Encrypted bytes [start, end], as a Response; read again after a passing failure. */
   async readRange(id, start, end) {
+    return retrying(() => this.readRangeOnce(id, start, end));
+  }
+
+  async readRangeOnce(id, start, end) {
     if (this.whole?.id === id) return new Response(this.whole.bytes.subarray(start, end + 1));
     if (!this.wholeOnly) {
       try {
@@ -421,21 +519,25 @@ export class OneDrive {
 
   /** A new text file in Secure Box's folder; fails if the name is taken. Returns { id, eTag }. */
   async createText(name, text) {
-    const item = await this.json(`${APP_ROOT}:/${encodeURIComponent(name)}:/content?@microsoft.graph.conflictBehavior=fail`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: text,
-    });
+    const item = await this.json(
+      `${APP_ROOT}:/${encodeURIComponent(name)}:/content?@microsoft.graph.conflictBehavior=fail`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: text },
+      { timeout: timeFor(text.length) },
+    );
     return { id: item.id, eTag: item.eTag };
   }
 
-  /** Replaces a text file; with `ifMatch`, only if nobody else changed it since. Returns the new eTag. */
-  async updateText(id, text, ifMatch = '') {
-    const item = await this.json(`/me/drive/items/${encodeURIComponent(id)}/content`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', ...(ifMatch ? { 'If-Match': ifMatch } : {}) },
-      body: text,
-    });
+  /**
+   * Replaces a text file; with `ifMatch`, only if nobody else changed it since. Returns the new
+   * eTag. `retry`: 'safe' for a file that's the same however often it's written (the key ring);
+   * the vault is tried again by whoever saves it, who checks it first (commit() in cloud.js).
+   */
+  async updateText(id, text, ifMatch = '', { retry = 'unprocessed' } = {}) {
+    const item = await this.json(
+      `/me/drive/items/${encodeURIComponent(id)}/content`,
+      { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, body: text },
+      { retry, timeout: timeFor(text.length) },
+    );
     this.urls.delete(id);
     if (this.whole?.id === id) this.whole = null;
     return item.eTag;
@@ -455,11 +557,11 @@ export class OneDrive {
     try {
       // No conflictBehavior: the default fails if the name is taken. Never 'replace', which
       // would throw away the files in the folder.
-      const item = await this.json(`/me/drive/items/${encodeURIComponent(await this.rootId())}/children`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, folder: {} }),
-      });
+      const item = await this.json(
+        `/me/drive/items/${encodeURIComponent(await this.rootId())}/children`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, folder: {} }) },
+        { retry: 'safe' }, // made twice, the second fails as "exists", which is found below
+      );
       return item.id;
     } catch (err) {
       if (err.code !== 'exists') throw err;
@@ -476,8 +578,20 @@ export class OneDrive {
 
   /** Free space in this OneDrive, in bytes, or null when OneDrive doesn't say. */
   async freeSpace() {
-    const { quota } = await this.json('/me/drive?$select=quota');
-    return Number.isFinite(quota?.remaining) ? quota.remaining : null;
+    return (await this.storage()).free;
+  }
+
+  /**
+   * This OneDrive's storage: { free, total } in bytes (null when unknown), `state`: OneDrive's own
+   * word for it ('normal', 'nearing', 'critical', or 'exceeded': over its limit, read-only), how
+   * far it's `over` its limit (0 if it isn't), and what its recycle `bin` holds (null if not said).
+   */
+  async storage() {
+    const { quota = {} } = await this.json('/me/drive?$select=quota');
+    const number = (n) => (Number.isFinite(n) ? n : null);
+    const [remaining, total, used] = [number(quota.remaining), number(quota.total), number(quota.used)];
+    const over = remaining !== null && remaining < 0 ? -remaining : used !== null && total !== null && used > total ? used - total : 0;
+    return { free: remaining === null ? null : Math.max(0, remaining), total, state: quota.state || '', over, bin: number(quota.deleted) };
   }
 
   /** A file by its path inside Secure Box's folder ("Encrypted files/<name>"): { id, size }, or null if there's none. */
@@ -501,34 +615,47 @@ export class OneDrive {
 
   /**
    * Starts a resumable upload into `parentId`. Returns send(piece, offset, total) for the piece
-   * writer: null until the last piece, then the new file's id.
+   * writer: null until the last piece, then the new file's id. Starting one makes no file yet, so
+   * it's tried again freely. An upload OneDrive no longer knows (it ran out) is a MicrosoftError
+   * 'session-gone': that file starts over (files.js).
    */
-  async startUpload({ parentId, folderName, name, signal }) {
+  async startUpload({ parentId, folderName, name, signal, onWait }) {
     // Into a folder by its id, or by its name inside Secure Box's folder (OneDrive makes it if needed).
     const where = parentId ? `/me/drive/items/${encodeURIComponent(parentId)}` : `${APP_ROOT}:/${encodeURIComponent(folderName)}/`;
-    const session = await this.json(`${where}${parentId ? ':/' : ''}${encodeURIComponent(name)}:/createUploadSession`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail', name } }), // the name matches the path
-    });
+    const session = await this.json(
+      `${where}${parentId ? ':/' : ''}${encodeURIComponent(name)}:/createUploadSession`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'fail', name } }), // the name matches the path
+        signal,
+      },
+      { retry: 'safe' },
+    );
     const { uploadUrl } = session;
-    if (!uploadUrl) throw new MicrosoftError('upload', 'OneDrive did not start the upload.');
+    if (!uploadUrl) throw oneDriveFailure('busy', 0, 'OneDrive didn’t start the upload', 'try again');
+    // The upload link is already authorized: no token goes with it.
+    const ask = (init, options) =>
+      this.send(uploadUrl, { ...init, signal }, { auth: false, ...options }).catch((err) => {
+        if (err?.status === 404 || err?.status === 410) err.code = 'session-gone';
+        throw err;
+      });
     const send = async (piece, offset, total) => {
       let from = offset;
       let bytes = piece;
       for (let attempt = 1; ; attempt++) {
         try {
-          // The upload link is already authorized: no token goes with it.
-          const res = await this.call(uploadUrl, { method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${from + bytes.length - 1}/${total}` }, body: bytes, signal }, { auth: false });
+          const res = await ask({ method: 'PUT', headers: { 'Content-Range': `bytes ${from}-${from + bytes.length - 1}/${total}` }, body: bytes }, { timeout: timeFor(bytes.length) });
           if (res.status === 202) return null;
           return (await res.json()).id;
         } catch (err) {
-          // Offline for a moment, or OneDrive failing: wait, ask what it still expects, go on from there.
-          if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
-          await wait(backoff(attempt - 1), signal);
+          // Offline, or OneDrive failing: wait, ask what it still expects, go on from there.
+          if (await waitForConnection(err, signal, onWait)) attempt = 0;
+          else if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
+          else await wait(backoff(attempt - 1, err.retryAfter), signal);
           let expected;
           try {
-            expected = (await (await this.call(uploadUrl, { signal }, { auth: false })).json()).nextExpectedRanges || [];
+            expected = (await (await ask({})).json()).nextExpectedRanges || [];
           } catch (statusErr) {
             if (!transient(statusErr)) throw statusErr;
             continue;
@@ -536,14 +663,14 @@ export class OneDrive {
           const next = Number(String(expected[0] ?? '').split('-')[0]);
           if (!expected.length) continue; // nothing reported: send the piece again
           if (next >= offset + piece.length) return null; // this piece arrived; only the answer was lost
-          if (next < offset) throw new MicrosoftError('upload', 'OneDrive lost part of the upload. Try uploading the file again.');
+          if (next < offset) throw oneDriveFailure('session-gone', 0, 'OneDrive lost part of the upload', 'try uploading the file again');
           from = next;
           bytes = piece.subarray(next - offset);
         }
       }
     };
     send.pieceSize = ONEDRIVE_PIECE;
-    send.abort = () => this.call(uploadUrl, { method: 'DELETE' }, { auth: false, okStatuses: [404] }).catch(() => {});
+    send.abort = () => this.call(uploadUrl, { method: 'DELETE' }, { auth: false, okStatuses: [404], retry: 'never' }).catch(() => {}); // it runs out by itself anyway
     return send;
   }
 }

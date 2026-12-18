@@ -25,6 +25,7 @@ import { zipEntries, zipEntryData, zipFolder } from './localbox.js';
 import { KEYRING_FILE_NAME, parseKeyring } from './keyring.js';
 import { FILES_FOLDER, VAULT_FILE_NAME, isBlobName, parseEnvelope } from './vault.js';
 import { BROWSER_VAULT } from '../experiments.js';
+import { worded } from './failure.js';
 
 const VAULT_DIR = 'Secure Box';
 const KEYRING = KEYRING_FILE_NAME;
@@ -258,7 +259,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     if (lost) return lost;
     let message;
     if (BROWSER_VAULT && where === 'browser') message = BROWSER_GONE;
-    else if (!(await reachable(handle))) message = `The folder “${handle.name}” that held your vault on this device isn’t there any more.`;
+    else if (!(await reachable(handle))) message = `The folder “${handle.name}” that held your vault on this device can’t be found. If it’s on a USB or network drive, connect it again.`;
     else if (emptied) message = `Your vault’s files aren’t in “${handle.name}” any more: they were moved or deleted.`;
     else message = `Your vault isn’t in “${handle.name}” any more: its “${VAULT_DIR}” folder was moved or deleted.`;
     lost = new LocalError('gone', message);
@@ -294,13 +295,68 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     try {
       handleOf = await (await open(true)).getFileHandle(name, { create: true });
     } catch (err) {
-      throw err.name === 'NotFoundError' ? await goneError() : err;
+      throw err.name === 'NotFoundError' ? await goneError() : asLocal(err, { file: name });
     }
-    const writable = await handleOf.createWritable(); // replaces the old file in one step, on close()
-    await writable.write(text);
-    await writable.close();
+    let writable = null;
+    try {
+      writable = await handleOf.createWritable(); // replaces the old file in one step, on close()
+      await writable.write(text);
+      await writable.close();
+    } catch (err) {
+      // The half-written copy goes (it would take up space); the file itself is as it was.
+      await writable?.abort().catch(() => {});
+      throw err.name === 'NotFoundError' ? await notFound(err) : asLocal(err, { file: name, unchanged: true });
+    }
     return handleOf.getFile();
   }
+
+  /**
+   * A failure of the disk (a DOMException) as a LocalError that says what happened and what to
+   * do: `file` is the one it happened to (the vault's, the key ring's, or an encrypted copy's),
+   * `reading` whether it was being read; `unchanged`: what was on the disk stayed as it was.
+   * Anything else is returned as it is.
+   */
+  function asLocal(err, { file = INDEX, reading = false, unchanged = false } = {}) {
+    if (!(err instanceof DOMException) || err.name === 'AbortError' || err.name === 'NotFoundError') return err;
+    const folder = where === 'folder' ? `“${handle.name}”` : '';
+    const what = file === INDEX || file === KEYRING ? 'your vault’s file' : 'a file in your vault’s folder';
+    const made = (code, why, advice) => Object.assign(worded(new LocalError(code, ''), why, advice), { unchanged, detail: err.name });
+    console.warn(`Secure Box: the disk said ${err.name}.`, err.message);
+    switch (err.name) {
+      case 'NotAllowedError':
+      case 'SecurityError':
+        return folder ? made('permission', `The browser took back Secure Box’s permission to use ${folder}`, 'allow it again') : made('permission', 'The browser refused Secure Box access to its storage', 'try again');
+      case 'QuotaExceededError':
+        return folder ? made('disk-full', `The drive with the folder ${folder} is full`, 'free up space on this computer, then try again') : made('disk-full', 'This browser’s storage for Secure Box is full', 'free up space on this computer, then try again');
+      case 'NoModificationAllowedError':
+      case 'InvalidModificationError':
+        return made('in-use', `Another program on this computer is using ${what} (a backup or sync app, say)`, 'try again in a moment');
+      case 'InvalidStateError':
+        if (!reading) return made('in-use', `Another program on this computer is using ${what} (a backup or sync app, say)`, 'try again in a moment');
+      // falls through: it changed while it was being read
+      case 'NotReadableError': {
+        const which = file === INDEX || file === KEYRING ? 'your vault' : 'this file';
+        return folder
+          ? made('unreadable', `Couldn’t read ${which} from ${folder}`, 'if a cloud app keeps this folder online-only, connect to the internet, or set the folder to stay on this device')
+          : made('unreadable', `Couldn’t read ${which} from this browser’s storage`, 'try again');
+      }
+      default: {
+        // Something Secure Box doesn't know of: the browser's own words, quoted as theirs.
+        const said = String(err.message || err.name).trim().replace(/[.!]\s*$/, '');
+        return made('disk', `${folder ? `The disk with ${folder}` : 'This browser’s storage'} answered with an error: “${said}”`, 'try again');
+      }
+    }
+  }
+
+  /** `run`, with what the disk says put in words (asLocal). */
+  const inWords = (run, options) =>
+    async function guarded(...args) {
+      try {
+        return await run.apply(this, args);
+      } catch (err) {
+        throw asLocal(err, options);
+      }
+    };
 
   /**
    * The vault file's revision: when it was saved, and the random salt that save sealed it with,
@@ -406,6 +462,12 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     placeIsThere: async () => (BROWSER_VAULT && where === 'browser') || reachable(handle),
 
     /**
+     * Asks for the permission to use the vault's folder again, after the browser took it back;
+     * resolves true once it's allowed. Must come straight from a click (the browser asks then).
+     */
+    allowAgain: async () => where === 'folder' && allowFolder(handle),
+
+    /**
      * Saves an open vault again where it was, after it was deleted outside Secure Box: its key
      * ring and vault, from what's open. Its encrypted files can't come back this way.
      */
@@ -464,7 +526,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       try {
         writable = await (await dir.getFileHandle(checked(name), { create: true })).createWritable();
       } catch (err) {
-        throw await notFound(err);
+        throw asLocal(await notFound(err), { file: name });
       }
       const send = async (piece, offset, total) => {
         try {
@@ -472,7 +534,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
           if (offset + piece.length < total) return null;
           await writable.close();
         } catch (err) {
-          throw await notFound(err);
+          throw asLocal(await notFound(err), { file: name });
         }
         return name;
       };
@@ -672,9 +734,32 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       } catch (err) {
         await writable.abort().catch(() => {});
         await dir.removeEntry(name).catch(() => {});
-        throw err;
+        throw asLocal(err, { file: name });
       }
     },
+  };
+  // What the disk says, in words, from everything that reads or writes it.
+  const reads = { reading: true };
+  const copies = { file: 'copy' };
+  const wrap = { load: reads, readVault: reads, vaultRevision: reads, findAgain: reads, create: {}, createVault: {}, recreate: {}, saveKeyring: { file: KEYRING }, writeVault: {}, listBlobs: { ...reads, ...copies }, absent: { ...reads, ...copies }, trash: copies, backup: reads };
+  for (const [name, options] of Object.entries(wrap)) backend[name] = inWords(backend[name], options);
+  backend.readBytes = inWords(backend.readBytes, { ...reads, ...copies });
+  // A copy's bytes, read as they're needed: what the disk says then is put in words too.
+  const readRange = inWords(backend.readRange, { ...reads, ...copies });
+  backend.readRange = async (name, start, end) => {
+    const reader = (await readRange(name, start, end)).getReader();
+    return new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) controller.close();
+          else controller.enqueue(value);
+        } catch (err) {
+          controller.error(asLocal(err, { ...reads, ...copies }));
+        }
+      },
+      cancel: (reason) => reader.cancel(reason),
+    });
   };
   return backend;
 }

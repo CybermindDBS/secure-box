@@ -3,6 +3,7 @@ import { canThumbnail, extOf, formatBytes, kindOf, typeLabel, viewerFor, TEXT_SN
 import { looksLikeText } from '../../core/readers.js';
 import { modalClosed, modalOpened, toast } from '../../session/bridge.js';
 import { driveFresh, ensureDrive } from '../../session/cloud.js';
+import { waitsOut } from '../../session/explain.js';
 import { KIND_ICON, copyGone, deleteEntries, download, fetchBytes, fetchRange, fileForSharing, files, folderPath, isMissingCopy, missingCopyText, moveEntries, noteCopy, releaseUrls, renameEntry, sourceUrl } from '../../session/files.js';
 import { formatDate } from '../../session/io.js';
 import { pref, setPref } from '../../session/prefs.js';
@@ -26,7 +27,7 @@ const canShareFiles = () => typeof navigator.share === 'function' && typeof navi
 // ---------------------------------------------------------------------------
 // Photos: fit, zoom, rotate, pan; on touch, pinch, double-tap and swipe
 // ---------------------------------------------------------------------------
-function ImageStage({ file, url, control, onSwipe, onMissing }) {
+function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
   const wrapRef = useRef(null);
   const imgRef = useRef(null);
   const view = useRef({ zoom: 1, rotate: 0, fit: true, fitZoom: 1, touchZoomAt: -Infinity });
@@ -216,8 +217,12 @@ function ImageStage({ file, url, control, onSwipe, onMissing }) {
         decoding="async"
         onLoad={apply}
         onError={async (e) => {
-          // Its encrypted copy went missing since the vault opened: say so, not a broken picture.
-          if ((await readProblem(e.currentTarget.currentSrc || url)).missing) onMissing();
+          // Not a broken picture: its encrypted copy went missing since the vault opened, it
+          // couldn't be read (the cloud failing, say), or this browser can't show its kind.
+          const { text, missing, status } = await readProblem(e.currentTarget.currentSrc || url);
+          if (missing) return onMissing();
+          const ext = extOf(file.name);
+          onFailed(Object.assign(new Error(text || `This browser can’t show ${ext ? `.${ext}` : 'this kind of'} pictures. Download it to see it in another app.`), { status: text ? status : 0 }));
         }}
         onDoubleClick={() => {
           // Touch double-taps are handled above; skip the dblclick some browsers add.
@@ -297,6 +302,30 @@ function ShareButton({ file, primary = false }) {
   );
 }
 
+const TryAgainButton = ({ onClick }) => (
+  <button type="button" className="btn btn-primary btn-sm" onClick={onClick}>
+    <Icon name="refresh" size={16} />
+    <span>Try again</span>
+  </button>
+);
+
+/** What a file is called in “Can’t show this … right now”. */
+const nounOf = (file) => ({ image: 'photo', video: 'video', audio: 'audio file', pdf: 'PDF' })[viewerFor(file)] || 'file';
+
+/**
+ * Something couldn't be read or shown: `err` says why. A failure that passes (the cloud busy, no
+ * connection) offers Try again first; anything else, Download.
+ */
+function Failed({ file, err, onRetry, title = '' }) {
+  const passing = waitsOut(err);
+  return (
+    <Message file={file} title={title || `Can’t show this ${nounOf(file)}${passing ? ' right now' : ''}`} text={err?.message || 'Something went wrong while decrypting it.'}>
+      {passing && onRetry ? <TryAgainButton onClick={onRetry} /> : null}
+      <DownloadButton file={file} primary={!(passing && onRetry)} />
+    </Message>
+  );
+}
+
 const DownloadButton = ({ file, primary = true }) => (
   <button type="button" className={`btn ${primary ? 'btn-primary' : 'btn-ghost'} btn-sm`} onClick={() => run(download, file)}>
     <Icon name="download" size={16} />
@@ -313,16 +342,16 @@ async function readProblem(src) {
   try {
     const res = await fetch(src, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' });
     const text = await res.text();
-    return res.ok ? { text: '' } : { text: text.slice(0, 300) || `The file couldn’t be read (${res.status}).`, missing: res.status === 404 };
+    return res.ok ? { text: '' } : { text: text.slice(0, 300) || `The file couldn’t be read (${res.status}).`, missing: res.status === 404, status: res.status };
   } catch (err) {
-    return { text: err?.message || 'The file couldn’t be read.' };
+    return { text: err?.message || 'The file couldn’t be read.', status: 503 };
   }
 }
 
 // Containers whose sound is often in a format browsers don't play (AC-3, DTS…).
 const ODD_SOUND = new Set(['mkv', 'avi', 'mov', 'wmv', 'ts', 'm2ts', 'mpg', 'mpeg']);
 
-function MediaStage({ file, url, tag, onMissing }) {
+function MediaStage({ file, url, tag, onMissing, onRetry }) {
   const ref = useRef(null);
   const [problem, setProblem] = useState(null); // { title, text }
   const [silent, setSilent] = useState(false);
@@ -331,12 +360,13 @@ function MediaStage({ file, url, tag, onMissing }) {
     if (!media) return undefined;
     let timer = 0;
     const onError = async () => {
-      const { text: read, missing } = await readProblem(media.currentSrc || media.src);
+      const { text: read, missing, status } = await readProblem(media.currentSrc || media.src);
       if (missing) return onMissing();
       const ext = extOf(file.name);
+      const passing = waitsOut({ status });
       setProblem(
         read || !driveFresh(30_000)
-          ? { title: 'Can’t play this file', text: read || 'Your sign-in expired. Reconnect, then open it again.' }
+          ? { title: `Can’t play this file${passing ? ' right now' : ''}`, text: read || 'Your sign-in expired. Reconnect, then open it again.', passing }
           : { title: `Can’t play this ${tag}`, text: `This browser doesn’t play ${ext ? `.${ext}` : 'this kind of'} ${tag} files. Download it${canShareFiles() ? ', or open it in another app,' : ''} to play it there.` },
       );
     };
@@ -362,7 +392,8 @@ function MediaStage({ file, url, tag, onMissing }) {
   if (problem) {
     return (
       <Message file={file} title={problem.title} text={problem.text}>
-        <DownloadButton file={file} />
+        {problem.passing && onRetry ? <TryAgainButton onClick={onRetry} /> : null}
+        <DownloadButton file={file} primary={!(problem.passing && onRetry)} />
         <ShareButton file={file} />
       </Message>
     );
@@ -392,7 +423,7 @@ function MediaStage({ file, url, tag, onMissing }) {
   );
 }
 
-function DocStage({ file, kind, note, onMissing }) {
+function DocStage({ file, kind, note, onMissing, onRetry }) {
   const [doc, setDoc] = useState(null);
   const [mono, setMono] = useState(pref('textMono') || kind === 'code');
   const textual = kind === 'text' || kind === 'code';
@@ -406,7 +437,7 @@ function DocStage({ file, kind, note, onMissing }) {
       // Parsing a big document is work: it happens off the page, in a worker (#21).
       const parsed = await runTask('parseDocument', { kind, buffer: bytes, mono });
       if (alive) setDoc(parsed);
-    })().catch((err) => alive && (isMissingCopy(err) ? onMissing() : setDoc({ error: err?.message || String(err) })));
+    })().catch((err) => alive && (isMissingCopy(err) ? onMissing() : setDoc({ error: err?.message || String(err), failure: err })));
     return () => {
       alive = false;
     };
@@ -420,13 +451,7 @@ function DocStage({ file, kind, note, onMissing }) {
       </div>
     );
   }
-  if (doc.error) {
-    return (
-      <Message file={file} title="Can’t show this file" text={doc.error}>
-        <DownloadButton file={file} />
-      </Message>
-    );
-  }
+  if (doc.error) return <Failed file={file} err={doc.failure || { message: doc.error }} onRetry={onRetry} />;
   const office = ['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'epub'].includes(kind);
   return (
     <div className="viewer-doc">
@@ -461,28 +486,22 @@ function DocStage({ file, kind, note, onMissing }) {
   );
 }
 
-function PdfStage({ file, url, onMissing }) {
+function PdfStage({ file, url, onMissing, onRetry }) {
   const [bytes, setBytes] = useState(null);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(null);
   const native = nativePdf();
   useEffect(() => {
     if (native) return undefined;
     let alive = true;
     fetchBytes(file)
       .then((b) => alive && setBytes(b))
-      .catch((err) => alive && (isMissingCopy(err) ? onMissing() : setError(err.message)));
+      .catch((err) => alive && (isMissingCopy(err) ? onMissing() : setError(err)));
     return () => {
       alive = false;
     };
   }, [file, native]);
   if (native) return <iframe className="viewer-pdf" title={file.name} src={url} />;
-  if (error) {
-    return (
-      <Message file={file} title="Can’t show this PDF" text={error}>
-        <DownloadButton file={file} />
-      </Message>
-    );
-  }
+  if (error) return <Failed file={file} err={error} onRetry={onRetry} />;
   if (!bytes) {
     return (
       <div className="viewer-loading">
@@ -503,6 +522,8 @@ function Stage({ file, control, onSwipe }) {
     noteCopy(file, false);
     setWhat({ kind: 'missing' });
   }, [file]);
+  const onRetry = useCallback(() => setAttempt((n) => n + 1), []);
+  const onFailed = useCallback((error) => setWhat({ kind: 'failed', error }), []);
   useEffect(() => {
     let alive = true;
     setWhat({ kind: 'loading' });
@@ -515,7 +536,9 @@ function Stage({ file, control, onSwipe }) {
       const kind = viewerFor(file);
       if (kind === 'image' || kind === 'video' || kind === 'audio' || kind === 'pdf') {
         const url = await sourceUrl(file);
-        if (alive) setWhat({ kind, url });
+        // Try again: an address of its own, so the browser asks for it anew (the worker ignores `try`).
+        const again = attempt && !url.startsWith('blob:') ? `${url}${url.includes('?') ? '&' : '?'}try=${attempt}` : url;
+        if (alive) setWhat({ kind, url: again });
       } else if (kind) {
         if (alive) setWhat({ kind: 'doc', doc: kind });
       } else if (file.size <= TEXT_SNIFF_LIMIT && (file.size === 0 || looksLikeText(await fetchRange(file, 0, Math.min(file.size, 65536) - 1)))) {
@@ -540,16 +563,16 @@ function Stage({ file, control, onSwipe }) {
         </div>
       );
     case 'missing':
-      return <MissingCopy file={file} onRetry={() => setAttempt((n) => n + 1)} />;
+      return <MissingCopy file={file} onRetry={onRetry} />;
     case 'image':
-      return <ImageStage file={file} url={what.url} control={control} onSwipe={onSwipe} onMissing={onMissing} />;
+      return <ImageStage file={file} url={what.url} control={control} onSwipe={onSwipe} onMissing={onMissing} onFailed={onFailed} />;
     case 'video':
     case 'audio':
-      return <MediaStage file={file} url={what.url} tag={what.kind} onMissing={onMissing} />;
+      return <MediaStage file={file} url={what.url} tag={what.kind} onMissing={onMissing} onRetry={onRetry} />;
     case 'pdf':
-      return <PdfStage file={file} url={what.url} onMissing={onMissing} />;
+      return <PdfStage file={file} url={what.url} onMissing={onMissing} onRetry={onRetry} />;
     case 'doc':
-      return <DocStage file={file} kind={what.doc} note={what.note} onMissing={onMissing} />;
+      return <DocStage file={file} kind={what.doc} note={what.note} onMissing={onMissing} onRetry={onRetry} />;
     case 'failed':
       return !driveFresh(30_000) ? (
         <Message file={file} title="Your sign-in expired" text="Reconnect to keep viewing your files.">
@@ -559,9 +582,7 @@ function Stage({ file, control, onSwipe }) {
           </button>
         </Message>
       ) : (
-        <Message file={file} title="Can’t show this file" text={what.error?.message || 'Something went wrong while decrypting it.'}>
-          <DownloadButton file={file} />
-        </Message>
+        <Failed file={file} err={what.error} onRetry={onRetry} />
       );
     default:
       return (
