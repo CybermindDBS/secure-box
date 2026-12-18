@@ -69,7 +69,7 @@ You don't have to take anyone's word for this:
 
 **Passwords and notes**
 - Logins and secure notes, with a password generator.
-- Copy buttons. A copied password leaves the clipboard after 30 seconds, and when you lock; Secure Box never reads your clipboard.
+- Copy buttons. Once 30 seconds have passed, or Secure Box locks, a copied password leaves the clipboard at your next click or tap in Secure Box, or right away where your browser allows it. Secure Box never reads your clipboard.
 - Select several and delete them together.
 - Export your passwords and notes protected with your master password, or as a CSV. Import CSVs from Chrome, Firefox, Bitwarden, 1Password, LastPass and others.
 
@@ -231,7 +231,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 ### Passwords
 
 - Logins and secure notes, with a password generator. **New** is at the top of the list.
-- Copy buttons. A copied password leaves the clipboard after 30 seconds, and when you lock; Secure Box never reads your clipboard.
+- Copy buttons. Once 30 seconds have passed, or Secure Box locks, a copied password leaves the clipboard at your next click or tap in Secure Box, or right away where your browser allows it. Secure Box never reads your clipboard.
 - **Select** several to delete them together: point at an item and tick the checkbox in place of its icon, or <kbd>Ctrl</kbd>/<kbd>⌘</kbd>-click or <kbd>Shift</kbd>-click (on a phone, long-press one or tap its icon, then tap more). **Delete** in the bar above the list removes them all in one save.
 - **⋯ → Export passwords…** (the **⋯** button at the top of the list) saves every item, once you've entered your master password. **Protected with your master password** (the default) makes an `.sbox` file that this vault opens without asking, and another vault opens with the master password it was exported with. **Plain text (.csv)** makes a CSV for another password manager: delete it once you're done.
 - **⋯ → Import passwords…** takes a CSV from Chrome, Firefox, Bitwarden, 1Password, LastPass and others, or passwords exported from Secure Box.

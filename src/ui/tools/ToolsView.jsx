@@ -570,7 +570,7 @@ function TextTool() {
           </header>
           <textarea className={`input textarea text-area${secret ? '' : ' mono'}`} rows={secret ? 6 : 8} readOnly spellCheck={false} aria-label="Result" value={out} />
           <p className="tool-note">
-            {secret ? 'Copies are cleared from the clipboard after 30 seconds.' : shared ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
+            {secret ? 'Once 30 seconds have passed, copies are cleared from the clipboard at your next click or tap, or right away where your browser allows it.' : shared ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
           </p>
           <button type="button" className="link-btn tool-clear" onClick={startOverText}>
             Start over

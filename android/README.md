@@ -28,7 +28,9 @@ in your cloud is the same vault in both.
 - **Play and view them right in your vault.** Videos and music stream with seeking, decrypted as
   they play, and photos and documents (PDF, Word, Excel, PowerPoint and more) open inside the app.
 - **Keep your passwords too:** logins and secure notes, a password generator, and copy buttons:
-  a copied password leaves the clipboard after 30 seconds, and Secure Box never reads your clipboard.
+  once 30 seconds have passed, or Secure Box locks, a copied password leaves the clipboard at your
+  next tap in Secure Box, or right away where your browser allows it. Secure Box never reads your
+  clipboard.
 - **Encrypt files, folders and text,** to keep or to share with a password. Whoever you send them
   to opens them in Secure Box, with no account.
 
