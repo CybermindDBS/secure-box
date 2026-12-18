@@ -3,6 +3,7 @@
  * ("which key/token for file X?", and in demo mode "give me these encrypted bytes").
  */
 import { trustedScriptUrl } from './trusted.js';
+import { PASSING } from './failure.js';
 
 let ready = false;
 const zipJobs = new Map(); // id -> { job, expires }: what a ZIP download contains (paths and file ids, no keys)
@@ -41,8 +42,9 @@ export async function startStreaming({ describe, read }) {
         port.postMessage({ bytes }, [bytes]);
       }
     } catch (err) {
-      // The worker answers with this: 404 for an encrypted copy that's missing.
-      port.postMessage({ error: String(err?.message || err), status: err?.status || (err?.code === 'not-found' ? 404 : 0) });
+      // The worker answers with this: 404 for an encrypted copy that's missing, 503 for a failure
+      // that passes (the viewer offers Try again then).
+      port.postMessage({ error: String(err?.message || err), status: err?.status || (err?.code === 'not-found' ? 404 : PASSING.has(err?.code) ? 503 : 0) });
     }
   });
   try {

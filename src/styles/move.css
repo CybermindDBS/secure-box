@@ -316,3 +316,24 @@
 .dialog-foot.is-wrap {
   flex-wrap: wrap;
 }
+
+/* What happens, in order (a ChooseDialog's steps) */
+.dialog-steps {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding-left: 22px;
+}
+
+/* On a phone, its buttons one above the other: the main one on top, then Cancel */
+@media (max-width: 520px) {
+  .dialog-foot.is-stack {
+    flex-direction: column-reverse;
+    flex-wrap: nowrap;
+    align-items: stretch;
+  }
+
+  .dialog-foot.is-stack .btn {
+    justify-content: center;
+  }
+}

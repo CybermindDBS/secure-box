@@ -63,6 +63,60 @@
   opacity: 0.45;
 }
 
+/* Waiting for room to finish deleting (session/waiting.js): dimmed with what it waits for, and a
+   click says so (a folder still opens) */
+.tile.is-waiting > :not(.item-pending),
+.frow.is-waiting > :not(.item-pending) {
+  opacity: 0.45;
+}
+
+.item-pending.is-waiting {
+  animation: none;
+}
+
+/* What waits, and what to do, above the files */
+.files-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 2px 20px 10px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, #d97706 13%, transparent);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.files-notice > .icon {
+  flex: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  color: #b45309;
+}
+
+.files-notice p {
+  flex: 1 1 260px;
+  margin: 0;
+}
+
+.files-notice .btn {
+  margin-left: auto;
+}
+
+@media (prefers-color-scheme: dark) {
+  .files-notice > .icon {
+    color: #fbbf24;
+  }
+}
+
+@media (max-width: 760px) {
+  .files-notice {
+    margin: 4px 12px 8px;
+  }
+}
+
 .item-pending {
   position: absolute;
   z-index: 2;
@@ -76,6 +130,7 @@
   color: var(--text-2);
   font-size: 11.5px;
   font-weight: 540;
+  white-space: nowrap;
   animation: rise 0.18s ease-out;
 }
 

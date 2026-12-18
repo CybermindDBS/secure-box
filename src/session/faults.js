@@ -23,8 +23,26 @@
  *   deleted opening finds no vault, not even in the bin, where this browser saw one before
  *   trashed once open, the vault is put in the bin: the next save or sync asks what to do
  *   gone    once open, the vault is deleted for good: likewise
+ * and the storage failing (with Google Drive's own words for each, core/google.js):
+ *   busy        the first two saves fail (Drive failing on its side): tried again, then saved
+ *   down        every save fails that way: after about a minute of trying, it says so
+ *   throttled   every save is refused as too many requests: likewise
+ *   dailylimit  every save meets a limit on Secure Box itself: said at once
+ *   full        the storage is full (just over its limit): saves and uploads say so, with Manage
+ *               storage; deleting a file offers to move it to the bin and finish once there's
+ *               room (session/waiting.js), and the note's Open the bin empties the demo's bin
+ *   offline     while the browser is offline, saves and uploads fail as they would
+ *   damaged     once open, another device saves a vault file that can't be read
+ *   damagedopen opening finds the vault file damaged: an earlier version is offered
+ *   keyring     opening finds the key ring file damaged
+ *   restart     the first upload's session runs out: that file starts over by itself
+ *   folderlimit uploads meet Google's limit of items in one folder
+ *   readbusy    reading files fails (Drive failing on its side): the viewer offers Try again
+ *   harmful     reading files is refused (flagged as harmful)
+ *   lowspace    the storage is almost full (180 MB left): a note when the vault opens
+ *   nospace     100 MB free, for the check before uploading
  */
-import { GoogleError } from '../core/google.js';
+import { GOOGLE_FULL, GoogleError, driveFailure } from '../core/google.js';
 import { movedNoteText } from '../core/vault.js';
 import { pause } from './store.js';
 
@@ -118,6 +136,114 @@ export function injectFaults(backend, list) {
       return readBytes(...args);
     };
   }
+  // The storage failing, in Google Drive's words (core/google.js).
+  const failing = (make, { times = Infinity, when = () => true } = {}) => (run) => {
+    let left = times;
+    return async (...args) => {
+      if (left > 0 && when()) {
+        left--;
+        throw make();
+      }
+      return run(...args);
+    };
+  };
+  const busy = () => driveFailure('busy', 503);
+  const full = () => driveFailure('quota', 403, GOOGLE_FULL, 'free up space, then try again');
+  const offline = () => navigator.onLine === false;
+  if (faults.has('busy')) backend.writeVault = failing(busy, { times: 2 })(backend.writeVault.bind(backend));
+  if (faults.has('down')) backend.writeVault = failing(busy)(backend.writeVault.bind(backend));
+  if (faults.has('throttled')) backend.writeVault = failing(() => Object.assign(driveFailure('throttled', 429), { retryAfter: 2 }))(backend.writeVault.bind(backend));
+  if (faults.has('dailylimit')) backend.writeVault = failing(() => driveFailure('app-limit', 403))(backend.writeVault.bind(backend));
+  if (faults.has('full')) {
+    // 40 KB over a 15 GB limit, the rest taken by Gmail, Photos and the like: deleting a file and
+    // emptying the bin makes room, unless the file is smaller than that.
+    const limit = 15 * 1024 ** 3;
+    let others = limit + 40 * 1024 - backend.bytesUsed();
+    const usage = () => others + backend.bytesUsed() + backend.binBytes();
+    backend.makeRoom = (bytes) => {
+      others -= bytes; // as if Gmail or Photos were tidied
+    };
+    const over = () => usage() > limit;
+    backend.storage = async () => ({ free: Math.max(0, limit - usage()), total: limit, over: Math.max(0, usage() - limit), bin: backend.binBytes() });
+    backend.writeVault = failing(full, { when: over })(backend.writeVault.bind(backend));
+    backend.openUpload = failing(full, { when: over })(backend.openUpload.bind(backend));
+  }
+  if (faults.has('offline')) {
+    for (const name of ['writeVault', 'vaultRevision', 'readVault']) backend[name] = failing(() => driveFailure('network'), { when: offline })(backend[name].bind(backend));
+    // An upload under way waits for the connection (as the clouds' uploads do), then goes on.
+    const open = backend.openUpload.bind(backend);
+    backend.openUpload = async (options) => {
+      if (offline()) throw driveFailure('network');
+      const send = await open(options);
+      const piece = async (...args) => {
+        if (offline()) {
+          options.onWait?.(true);
+          await new Promise((resolve) => window.addEventListener('online', resolve, { once: true }));
+          options.onWait?.(false);
+        }
+        await pause(400);
+        return send(...args);
+      };
+      return Object.assign(piece, { pieceSize: send.pieceSize, abort: send.abort });
+    };
+  }
+  if (faults.has('damaged')) {
+    const load = backend.load.bind(backend);
+    let opened = false;
+    backend.load = async () => {
+      opened = true;
+      return load();
+    };
+    // Once open, "another device" saves a vault file that can't be read: the next save or sync finds it.
+    let damaged = false;
+    const damaging = (run) => async (...args) => {
+      if (opened && !damaged) {
+        damaged = true;
+        backend.damageVault();
+      }
+      return run(...args);
+    };
+    backend.vaultRevision = damaging(backend.vaultRevision.bind(backend));
+    backend.readVault = damaging(backend.readVault.bind(backend));
+  }
+  if (faults.has('damagedopen')) {
+    const load = backend.load.bind(backend);
+    let done = false;
+    backend.load = async () => {
+      if (!done) {
+        done = true;
+        backend.damageVault();
+      }
+      return load();
+    };
+  }
+  if (faults.has('keyring')) {
+    const load = backend.load.bind(backend);
+    backend.load = async () => ({ ...(await load()), keyring: '{"format": "secure-box-keyring", "kid": ' });
+  }
+  if (faults.has('restart')) {
+    const open = backend.openUpload.bind(backend);
+    let first = true;
+    backend.openUpload = async (options) => {
+      const send = await open(options);
+      const piece = async (...args) => {
+        if (first) {
+          first = false;
+          throw driveFailure('session-gone', 404, 'Google Drive lost part of the upload', 'try uploading the file again');
+        }
+        return send(...args);
+      };
+      return Object.assign(piece, { pieceSize: send.pieceSize, abort: send.abort });
+    };
+  }
+  if (faults.has('folderlimit')) backend.openUpload = failing(() => driveFailure('folder-limit', 403, 'Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items'))(backend.openUpload.bind(backend));
+  if (faults.has('readbusy') || faults.has('harmful')) {
+    const make = faults.has('harmful') ? () => driveFailure('harmful', 403, 'Google Drive won’t hand over this file: it flagged it as possibly harmful') : busy;
+    backend.readRange = failing(make)(backend.readRange.bind(backend));
+    backend.readBytes = failing(make)(backend.readBytes.bind(backend));
+  }
+  if (faults.has('lowspace')) backend.storage = async () => ({ free: 180 * 1024 ** 2, total: 15 * 1024 ** 3 });
+  if (faults.has('nospace')) backend.storage = async () => ({ free: 100 * 1024 ** 2, total: 15 * 1024 ** 3 });
   if (faults.has('save')) {
     const write = backend.writeVault.bind(backend);
     let failed = false;

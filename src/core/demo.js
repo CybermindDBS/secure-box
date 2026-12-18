@@ -206,6 +206,8 @@ async function sampleFiles() {
  */
 export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
   const blobs = new Map(); // the encrypted copies, by name, like a cloud's "Encrypted files" folder
+  const bin = new Map(); // copies deleted: out of the folder, still taking space, until it's emptied
+  const bytesIn = (map) => [...map.values()].reduce((n, bytes) => n + bytes.length, 0);
   const store = {
     async open({ name }) {
       const parts = [];
@@ -302,9 +304,11 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
   vault = null;
   let revision = 1;
   const history = new Map(current ? [[current.rev, current.text]] : []); // every save, as Google Drive keeps them
+  const times = new Map(current ? [[current.rev, Date.now()]] : []);
   const save = (text) => {
     current = { text, rev: String(++revision) };
     history.set(current.rev, text);
+    times.set(current.rev, Date.now());
     return current.rev;
   };
 
@@ -340,6 +344,7 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
     async retire(noteText) {
       keyringText = null;
       blobs.clear();
+      bin.clear();
       save(noteText);
     },
     vaultRevision: async () => current.rev,
@@ -352,6 +357,20 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
       if (!history.has(rev)) throw new Error('That version of the demo vault isn’t kept.');
       return history.get(rev);
     },
+    /** Earlier versions of the vault, newest first, as a cloud keeps them (damaged.js); no earlier key rings. */
+    async versions(which) {
+      if (which !== 'vault') return [];
+      return [...history.keys()]
+        .filter((rev) => rev !== current?.rev)
+        .reverse()
+        .map((id) => ({ id, at: times.get(id) || 0 }));
+    },
+    readVersion: async (which, id) => history.get(id),
+    /** For ?demo&faults=damaged (faults.js): a save that can't be read, as if the file were damaged. */
+    damageVault() {
+      const envelope = JSON.parse(current.text);
+      return save(JSON.stringify({ ...envelope, ct: `AAAA${envelope.ct.slice(4)}` }));
+    },
     /** For ?demo&faults=race (faults.js): another device saves a change of its own. Resolves with its revision. */
     async saveFromAnotherDevice() {
       const theirs = await cipher.open(parseEnvelope(current.text));
@@ -359,9 +378,22 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
       return save(await cipher.seal(applyChange(theirs, { op: 'put', item })));
     },
     openUpload: ({ name }) => store.open({ name }),
+    /** To the bin, as the clouds do: out of the folder, still taking space. */
     async trash(name) {
+      if (blobs.has(name)) bin.set(name, blobs.get(name));
       blobs.delete(name);
     },
+    /** The demo's own bin (session/waiting.js): emptied, or everything in it put back. */
+    emptyBin() {
+      bin.clear();
+    },
+    restoreBin() {
+      for (const [name, bytes] of bin) blobs.set(name, bytes);
+      bin.clear();
+    },
+    /** The bytes its copies take (faults.js 'full'), and what its bin holds. */
+    bytesUsed: () => bytesIn(blobs),
+    binBytes: () => bytesIn(bin),
     async listBlobs() {
       return new Map([...blobs].map(([name, bytes]) => [name, { size: bytes.length }]));
     },
@@ -372,6 +404,7 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
       keyringText = null;
       current = null;
       blobs.clear();
+      bin.clear();
     },
     async readRange(name, start, end) {
       return new Blob([blobOf(name).subarray(start, end + 1)]).stream();

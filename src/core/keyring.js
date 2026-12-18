@@ -154,7 +154,7 @@ export function parseKeyring(text) {
   if (!doc || doc.format !== FORMAT || typeof doc.kid !== 'string' || !slotOk(doc.password) || !slotOk(doc.recovery)) {
     throw new KeyringError('bad-keyring', 'The key ring file is damaged.');
   }
-  if (doc.version !== 1) throw new KeyringError('bad-keyring', 'This key ring was written by a newer version of Secure Box.');
+  if (doc.version !== 1) throw new KeyringError('newer-version', 'This key ring was written by a newer version of Secure Box.'); // intact, not damaged
   return doc;
 }
 

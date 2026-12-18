@@ -29,7 +29,9 @@ import {
 import { relativeTime } from '../../session/io.js';
 import { holdThumb, keptThumb, wantThumb } from '../../session/thumbs.js';
 import { setPref } from '../../session/prefs.js';
-import { state } from '../../session/store.js';
+import { DEMO, state } from '../../session/store.js';
+import { openBin, tellWaiting, waitingStore } from '../../session/waiting.js';
+import { pillWords } from '../../core/waiting.js';
 import { openViewer } from '../../session/viewer.js';
 import { vaultIndex } from '../../core/vault.js';
 import { Icon, Spinner } from '../common/Icon.jsx';
@@ -419,10 +421,12 @@ function Art({ entry, isFolder, size = 'lg', thumbnails, missing = false }) {
  * that one. A folder's counts come from FilesBody (`inside`, `filesInside`), as they change with
  * what's in it rather than with the folder itself.
  */
-const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, focused, pending, added = false, missing = false, inside = 0, filesInside = 0, thumbnails, events }) {
+const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, focused, pending, waiting = '', added = false, missing = false, inside = 0, filesInside = 0, thumbnails, events }) {
   const [over, setOver] = useState(false);
-  // A file whose encrypted copy is missing (deleted outside Secure Box) says so where its size was.
-  const meta = isFolder ? `${inside} ${inside === 1 ? 'item' : 'items'}` : missing ? 'Encrypted copy missing' : `${formatBytes(entry.size)} · ${relativeTime(entry.updated)}`;
+  // A file whose encrypted copy is missing (deleted outside Secure Box) says so where its size
+  // was; one waiting for room to finish deleting (its copy in the bin) says that instead.
+  const lost = missing && !waiting;
+  const meta = isFolder ? `${inside} ${inside === 1 ? 'item' : 'items'}` : lost ? 'Encrypted copy missing' : `${formatBytes(entry.size)} · ${relativeTime(entry.updated)}`;
   const busyText = { deleting: 'Deleting…', moving: 'Moving…', renaming: 'Renaming…' }[pending];
   const common = {
     'data-id': entry.id,
@@ -430,7 +434,7 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
     tabIndex: focused ? 0 : -1,
     'aria-selected': selected,
     'aria-busy': pending ? 'true' : undefined,
-    draggable: !pending,
+    draggable: !pending && !waiting,
     onPointerDown: (e) => events.pointerDown(e, entry),
     onPointerUp: events.pointerUp,
     onPointerMove: events.pointerMove,
@@ -441,7 +445,7 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
     onDragStart: (e) => events.dragStart(e, entry),
     ...(isFolder ? dropProps(entry.id, setOver) : {}),
   };
-  const state_ = `${selected ? ' is-selected' : ''}${pending ? ' is-pending' : ''}${over ? ' is-drop' : ''}${added ? ' is-added' : ''}${missing ? ' is-missing' : ''}`;
+  const state_ = `${selected ? ' is-selected' : ''}${pending ? ' is-pending' : waiting ? ' is-waiting' : ''}${over ? ' is-drop' : ''}${added ? ' is-added' : ''}${lost ? ' is-missing' : ''}`;
   const check = (
     <span
       className="item-check"
@@ -476,13 +480,18 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
       <Spinner small />
       <span>{busyText}</span>
     </span>
+  ) : waiting ? (
+    <span className="item-pending is-waiting">
+      <Icon name="trash" size={14} />
+      <span>{pillWords(state.provider, waiting)}</span>
+    </span>
   ) : null;
   if (layout === 'grid') {
     return (
       <div className={`tile${state_}`} role="gridcell" {...common}>
         {check}
         {more}
-        <Art entry={entry} isFolder={isFolder} thumbnails={thumbnails} missing={missing} />
+        <Art entry={entry} isFolder={isFolder} thumbnails={thumbnails} missing={lost} />
         <span className="tile-name" title={entry.name}>
           {entry.name}
         </span>
@@ -494,12 +503,12 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
   return (
     <div className={`frow${state_}`} role="row" {...common}>
       {check}
-      <Art entry={entry} isFolder={isFolder} size="sm" thumbnails={thumbnails} missing={missing} />
+      <Art entry={entry} isFolder={isFolder} size="sm" thumbnails={thumbnails} missing={lost} />
       <span className="frow-name" title={entry.name}>
         {entry.name}
       </span>
       <span className="frow-kind">{isFolder ? 'Folder' : typeLabel(entry)}</span>
-      <span className="frow-size">{isFolder ? `${filesInside} ${filesInside === 1 ? 'file' : 'files'}` : missing ? 'Missing' : formatBytes(entry.size)}</span>
+      <span className="frow-size">{isFolder ? `${filesInside} ${filesInside === 1 ? 'file' : 'files'}` : lost ? 'Missing' : formatBytes(entry.size)}</span>
       <span className="frow-date">{relativeTime(entry.updated)}</span>
       {more}
       {loader}
@@ -578,6 +587,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
   const pending = useStore(files.store, (v) => v.pending);
   const added = useStore(files.store, (v) => v.added);
   const missing = useStore(files.store, (v) => v.missing);
+  const waits = useStore(waitingStore, (v) => v.items);
   const vault = useSession((s) => s.vault);
   const narrow = useNarrow();
   const bodyRef = useRef(null);
@@ -587,7 +597,8 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
   const press = useRef({ type: 'mouse', timer: 0, x: 0, y: 0, long: false });
   const order = useMemo(() => [...entries.folders.map((f) => f.id), ...entries.files.map((f) => f.id)], [entries]);
   const places = useMemo(() => new Map(order.map((id, i) => [id, i])), [order]); // id -> where it is in the list
-  const fileIds = useMemo(() => entries.files.map((f) => f.id), [entries]);
+  // The viewer goes through these (a file waiting for room to finish deleting can't be opened).
+  const fileIds = useMemo(() => entries.files.filter((f) => !waits.has(f.id)).map((f) => f.id), [entries, waits]);
   const isFolderId = (id) => Boolean(folderById(id));
   const selecting = selected.size > 0;
   // Another folder, search or order starts again from the first batch.
@@ -598,7 +609,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
   // The handlers the cards share, made once: they read what they need when called, so a change
   // (one more card chosen, say) doesn't redraw every card.
   const latest = useRef(null);
-  latest.current = { selected, pending, selecting, order, places, fileIds };
+  latest.current = { selected, pending, waits, selecting, order, places, fileIds };
 
   // Focus goes back to a card when the list changes under it.
   useEffect(() => {
@@ -661,9 +672,11 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
         press.current.timer = 0;
       },
       click(event, entry, isFolder) {
-        const { pending: busy, selecting: choosing, order: list, fileIds: ids } = latest.current;
+        const { pending: busy, waits: waiting, selecting: choosing, order: list, fileIds: ids } = latest.current;
         if (busy.get(entry.id)) return;
         setFocusId(entry.id);
+        // A file waiting for room to finish deleting can't be opened: it says why. A folder opens.
+        const open = () => (waiting.has(entry.id) && !isFolder ? tellWaiting(entry) : openEntry(entry, isFolder, ids));
         if (touchLike(press.current.type)) {
           if (press.current.long) {
             press.current.long = false;
@@ -671,7 +684,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
           }
           // Choosing on a phone: taps add and remove; otherwise a tap opens.
           if (choosing) toggleSelected(entry.id);
-          else openEntry(entry, isFolder, ids);
+          else open();
           return;
         }
         // A mouse: a click opens, like a tap. Choosing is the checkbox's job, or Ctrl/⌘ and Shift's.
@@ -679,7 +692,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
         else if (event.shiftKey) selectRange(entry.id, list);
         else if (event.detail < 2) {
           ignoreRestOfDoubleClick();
-          openEntry(entry, isFolder, ids);
+          open();
         }
       },
       contextMenu(event, entry, isFolder) {
@@ -692,9 +705,11 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
         // chooses nothing itself.
         const chosen = latest.current.selected;
         const many = chosen.has(entry.id) && chosen.size > 1 ? selection() : null;
+        if (!many && latest.current.waits.has(entry.id)) return tellWaiting(entry);
         setMenu({ x: event.clientX, y: event.clientY, entry, isFolder, many });
       },
       menu(rect, entry, isFolder) {
+        if (latest.current.waits.has(entry.id)) return tellWaiting(entry);
         setMenu({ x: rect.right - 220, y: rect.bottom + 6, entry, isFolder, many: null });
       },
       focus(id) {
@@ -730,7 +745,8 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
     const entry = folderById(id) || fileById(id);
     if (event.key === 'Enter') {
       event.preventDefault();
-      openEntry(entry, isFolderId(id), fileIds);
+      if (waits.has(id) && !isFolderId(id)) tellWaiting(entry);
+      else openEntry(entry, isFolderId(id), fileIds);
     } else if (event.key === ' ') {
       event.preventDefault();
       toggleSelected(id);
@@ -744,6 +760,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
       else run(deleteEntries, isFolderId(id) ? [id] : [], isFolderId(id) ? [] : [id]);
     } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
       event.preventDefault();
+      if (waits.has(id) && !(selected.has(id) && selected.size > 1)) return tellWaiting(entry);
       const rect = card.getBoundingClientRect();
       setMenu({ x: rect.left + 16, y: rect.top + 24, entry, isFolder: isFolderId(id), many: selected.has(id) && selected.size > 1 ? selection() : null });
     }
@@ -865,6 +882,7 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
                 selected={selected.has(f.id)}
                 focused={f.id === focusable}
                 pending={pending.get(f.id)}
+                waiting={waits.get(f.id)}
                 added={f.id === added}
                 inside={inside.files + inside.folders}
                 filesInside={inside.files}
@@ -874,13 +892,42 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
             );
           })}
           {shownFiles.map((f) => (
-            <EntryCard key={f.id} entry={f} isFolder={false} layout={layout} selected={selected.has(f.id)} focused={f.id === focusable} pending={pending.get(f.id)} missing={missing.has(f.blob)} thumbnails={thumbnails} events={events} />
+            <EntryCard key={f.id} entry={f} isFolder={false} layout={layout} selected={selected.has(f.id)} focused={f.id === focusable} pending={pending.get(f.id)} waiting={waits.get(f.id)} missing={missing.has(f.blob)} thumbnails={thumbnails} events={events} />
           ))}
           {more ? <div ref={sentinel} className="files-more" aria-hidden="true" /> : null}
         </>
       )}
       {box ? <span className="marquee" style={{ left: `${box.left}px`, top: `${box.top}px`, width: `${box.right - box.left}px`, height: `${box.bottom - box.top}px` }} aria-hidden="true" /> : null}
       <ItemMenu menu={menu} onClose={() => setMenu(null)} fileIds={fileIds} />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+/** Deletes waiting for room in a full storage (session/waiting.js): what's happening, and what to do. */
+function WaitingNotice() {
+  const notice = useStore(waitingStore, (v) => v.notice);
+  if (!notice) return null;
+  return (
+    <div className="files-notice" role="status">
+      <Icon name="trash" size={18} />
+      <p>
+        <strong>{notice.title}</strong> {notice.text}
+      </p>
+      <a
+        className="btn btn-ghost btn-sm"
+        href={notice.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => {
+          if (!DEMO) return;
+          event.preventDefault(); // the demo's own bin
+          openBin(notice.href);
+        }}
+      >
+        <span>{notice.button}</span>
+        <Icon name="external" size={14} />
+      </a>
     </div>
   );
 }
@@ -893,6 +940,7 @@ export function FilesView() {
   const folder = useStore(files.store, (v) => v.folder);
   const query = useStore(files.store, (v) => v.query);
   const selectedCount = useStore(files.store, (v) => v.selected.size);
+  const waiting = useStore(waitingStore, (v) => Boolean(v.notice));
   const layout = usePref('layout');
   const sort = usePref('sort');
   const thumbnails = usePref('thumbnails');
@@ -987,6 +1035,7 @@ export function FilesView() {
           <ViewOptions />
         </div>
       </div>
+      {!switching ? <WaitingNotice /> : null}
       {!switching ? <SelectionBar order={order} /> : null}
       {switching ? (
         <div className={`files-body layout-${layout} is-loading`}>
@@ -997,7 +1046,7 @@ export function FilesView() {
       )}
       <div className="files-foot">
         <span>{switching ? '' : `${count} ${count === 1 ? 'item' : 'items'}${entries.files.length ? ` · ${formatBytes(bytes)}` : ''}`}</span>
-        <SyncStatus />
+        <SyncStatus waiting={waiting} />
       </div>
       {dropping ? (
         <div className="drop-overlay">

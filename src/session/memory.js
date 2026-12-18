@@ -1,9 +1,10 @@
 /**
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
- * was backed up, why the last window locked, that a copied password is still on the clipboard, and
- * that you were told how Secure Box uses the clipboard. Nothing secret. The demo keeps its own
- * copy, so trying it never changes what the real app opens.
+ * was backed up, why the last window locked, that a copied password is still on the clipboard,
+ * that you were told how Secure Box uses the clipboard, and deletes waiting for room in a full
+ * storage (sealed with the vault's own key, and naming files only by their random ids). Nothing
+ * secret. The demo keeps its own copy, so trying it never changes what the real app opens.
  */
 import { BROWSER_VAULT } from '../experiments.js';
 import { DEMO } from './store.js';
@@ -18,6 +19,7 @@ const KEYS = {
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
+  waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
   hint: (provider) => `secure-box.loginHint.${provider === 'microsoft' ? 'microsoft' : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
@@ -170,4 +172,26 @@ export function forgetKeyring(kid) {
   const all = readJson(localStorage, KEYS.keyrings, {});
   delete all[kid];
   write(localStorage, KEYS.keyrings, all);
+}
+
+// Deletes waiting for room in a full storage (session/waiting.js), one sealed note per place a
+// vault is in. Only that vault's key opens one: what's here is { place: sealed text }.
+export const waitingKey = KEYS.waiting;
+export const waitingNote = (place) => {
+  const sealed = readJson(localStorage, KEYS.waiting, {})[place];
+  return typeof sealed === 'string' ? sealed : null;
+};
+export const forgetWaitingNotes = () => write(localStorage, KEYS.waiting, null);
+/** Keeps (or with null, forgets) the note for `place`. Resolves false when this browser wouldn't keep it. */
+export function rememberWaitingNote(place, sealed) {
+  const all = readJson(localStorage, KEYS.waiting, {});
+  if (sealed) all[place] = sealed;
+  else delete all[place];
+  try {
+    if (Object.keys(all).length) localStorage.setItem(KEYS.waiting, JSON.stringify(all));
+    else localStorage.removeItem(KEYS.waiting);
+    return true;
+  } catch {
+    return false; // storage blocked, or full
+  }
 }

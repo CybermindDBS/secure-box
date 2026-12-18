@@ -58,7 +58,10 @@ export const state = {
   section: 'vault', // locked: 'vault' | 'tools'; unlocked: 'passwords' | 'files' | 'tools'
   gate: { panel: 'loading' }, // the Vault tab's card while locked
   lockMessage: '', // why this window locked, shown once on the unlock card
-  sync: 'idle', // 'idle' | 'saving' | 'syncing' | 'saved' | 'error'
+  sync: 'idle', // 'idle' | 'saving' | 'syncing' | 'saved'
+  // Why the open vault may not be the newest copy, until a check for changes works: '' |
+  // 'offline' (the browser is) | 'stale' (a check failed). What isn't saved is in `drafts`.
+  syncProblem: '',
   selectedId: null,
   query: '',
   chosen: new Set(), // item ids chosen to delete together (Passwords' checkboxes)

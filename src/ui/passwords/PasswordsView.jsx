@@ -53,12 +53,16 @@ export function SwitchLoader() {
   );
 }
 
-export function SyncStatus() {
+/** Whether the vault is saved, and where. `waiting` (Files): a delete waits for room in the storage. */
+export function SyncStatus({ waiting = false }) {
   const sync = useSession((s) => s.sync);
+  const problem = useSession((s) => s.syncProblem);
+  const unsaved = useSession((s) => [...s.drafts.values()].some((draft) => draft.error));
   useSession((s) => s.provider);
+  const [text, tone] = syncLabel(sync, { unsaved, problem, waiting });
   return (
-    <span className="sync-status" data-state={sync} role="status">
-      {syncLabel(sync)}
+    <span className="sync-status" data-state={tone} role="status">
+      {text}
     </span>
   );
 }
@@ -433,9 +437,16 @@ function NotSaved({ item, draft }) {
     <div className="save-failed" role="alert">
       <Icon name="alert" size={20} />
       <p>
-        <strong>Not saved.</strong> {draft.error} {draft.saved ? 'Your changes are kept here until you try again.' : 'It’s kept here until you try again.'}
+        <strong>Not saved.</strong> {draft.error}
       </p>
       <div className="save-failed-actions">
+        {draft.page ? (
+          // The cloud's storage is full: its own page shows what takes the space.
+          <a className="btn btn-ghost btn-sm" href={draft.page} target="_blank" rel="noopener noreferrer">
+            Manage storage
+            <Icon name="external" size={14} />
+          </a>
+        ) : null}
         <button type="button" className="btn btn-ghost btn-sm" onClick={() => run(discardItem, item.id)}>
           Discard
         </button>

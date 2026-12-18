@@ -127,7 +127,10 @@ export function createCopies({ listAll, findOne, missing }) {
  * The vault is only ever replaced if it's still the version this device last read (If-Match).
  */
 export function createOneDriveBackend(auth) {
-  const od = new OneDrive(() => auth.accessToken);
+  const od = new OneDrive(
+    () => auth.accessToken,
+    () => auth.driveGranted !== false,
+  );
   const ids = { files: null, keyring: null, vault: null, note: false }; // note: the vault moved away from here (vault.js, movedNote)
   const copies = createCopies({
     listAll: async () => (ids.files ? new Map((await od.listFolder(ids.files)).map((f) => [f.name, { id: f.id, size: f.size }])) : new Map()),
@@ -184,15 +187,24 @@ export function createOneDriveBackend(auth) {
       return item.eTag;
     },
 
-    saveKeyring: (text) => od.updateText(ids.keyring, text),
+    // The key ring is the same however often it's written: tried again freely.
+    saveKeyring: (text) => od.updateText(ids.keyring, text, '', { retry: 'safe' }),
     /** Saves the key ring, making its file if this place has none yet (a vault found without one). */
     async putKeyring(text) {
-      if (ids.keyring) return od.updateText(ids.keyring, text);
+      if (ids.keyring) return od.updateText(ids.keyring, text, '', { retry: 'safe' });
       ids.keyring = (await od.createText(KEYRING_FILE_NAME, text)).id;
     },
     freeSpace: () => od.freeSpace(),
+    storage: () => od.storage(),
     vaultRevision: () => orGone(od.revision(ids.vault)),
     writeVault: (text, rev) => orGone(od.updateText(ids.vault, text, rev)),
+
+    /**
+     * Earlier versions of the vault's file ('vault') or the key ring's ('keyring'), newest first,
+     * without the current one: [{ id, at }]. OneDrive keeps a file's versions (damaged.js).
+     */
+    versions: async (which) => (ids[which] ? od.versions(ids[which]) : []),
+    readVersion: (which, id) => od.readVersion(ids[which], id),
 
     async readVault() {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -242,18 +254,19 @@ export function createOneDriveBackend(auth) {
     },
 
     /** Stores a new encrypted copy under `name`: returns send(piece, offset, total) for the piece writer. */
-    async openUpload({ name, signal }) {
+    async openUpload({ name, signal, onWait }) {
       copies.checked(name);
       if (!ids.files) {
         try {
           ids.files = await od.folder(FILES_FOLDER);
         } catch (err) {
-          // Some OneDrives refuse to make a folder outright: uploading into it by name makes it.
-          if (err.code !== 'drive') throw err;
-          return copies.track(name, await od.startUpload({ folderName: FILES_FOLDER, name, signal }));
+          // Some OneDrives refuse to make a folder outright (an error of their own): uploading
+          // into it by name makes it.
+          if (!['drive', 'busy', 'not-found'].includes(err.code)) throw err;
+          return copies.track(name, await od.startUpload({ folderName: FILES_FOLDER, name, signal, onWait }));
         }
       }
-      return copies.track(name, await od.startUpload({ parentId: ids.files, name, signal }));
+      return copies.track(name, await od.startUpload({ parentId: ids.files, name, signal, onWait }));
     },
 
     /** Deletes an encrypted copy to the recycle bin (one that's gone already counts as deleted). */
@@ -357,10 +370,11 @@ export function createCloudBackend(auth) {
       return file.headRevisionId;
     },
 
-    saveKeyring: (text) => drive.updateText(ids.keyring, text),
+    // The key ring is the same however often it's written: tried again freely.
+    saveKeyring: (text) => drive.updateText(ids.keyring, text, { retry: 'safe' }),
     /** Saves the key ring, making its file if this place has none yet (a vault found without one). */
     async putKeyring(text, kid) {
-      if (ids.keyring) return drive.updateText(ids.keyring, text);
+      if (ids.keyring) return drive.updateText(ids.keyring, text, { retry: 'safe' });
       ids.keyring = (
         await drive.createText({
           name: KEYRING_FILE_NAME,
@@ -372,6 +386,7 @@ export function createCloudBackend(auth) {
       ).id;
     },
     freeSpace: () => drive.freeSpace(),
+    storage: () => drive.storage(),
     vaultRevision: head,
 
     /**
@@ -395,6 +410,14 @@ export function createCloudBackend(auth) {
     },
     /** What the vault held at an earlier revision (another device's save that this one replaced). */
     readRevision: (revisionId) => drive.readRevision(ids.vault, revisionId),
+
+    /**
+     * Earlier versions of the vault's file ('vault') or the key ring's ('keyring'), newest first,
+     * without the current one: [{ id, at }]. Google Drive keeps a file's versions for 30 days, or
+     * 100 of them (damaged.js).
+     */
+    versions: async (which) => (ids[which] ? drive.revisions(ids[which]) : []),
+    readVersion: (which, id) => drive.readRevision(ids[which], id),
 
     async readVault() {
       // Revision before and after the read must agree, or another device wrote in between.
@@ -471,10 +494,10 @@ export function createCloudBackend(auth) {
     },
 
     /** Stores a new encrypted copy under `name`: returns send(piece, offset, total) for the piece writer. */
-    async openUpload({ name, size, signal }) {
+    async openUpload({ name, size, signal, onWait }) {
       copies.checked(name);
       ids.files ??= await drive.createFolder(FILES_FOLDER, await rootFolder(), 'files');
-      return copies.track(name, await drive.startUpload({ name, parentId: ids.files, size, appProperties: { [TAG]: 'blob', blob: name }, signal }));
+      return copies.track(name, await drive.startUpload({ name, parentId: ids.files, size, appProperties: { [TAG]: 'blob', blob: name }, signal, onWait }));
     },
 
     /** Moves an encrypted copy to the bin (one that's gone already counts as deleted). */
@@ -482,6 +505,17 @@ export function createCloudBackend(auth) {
       const id = await copies.find(name);
       if (!id) return;
       await drive.trash(id);
+      copies.forget(name);
+    },
+
+    /**
+     * Deletes an encrypted copy for good, past the bin: only one the vault never had (its save
+     * was refused because the storage is full: files.js), where the bin would keep using space.
+     */
+    async discard(name) {
+      const id = await copies.find(name);
+      if (!id) return;
+      await drive.remove(id);
       copies.forget(name);
     },
     readRange: async (name, start, end) => drive.readRange(await copies.locate(name), start, end),

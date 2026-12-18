@@ -8,10 +8,18 @@ import { run } from '../run.js';
 
 const STATUS = { queued: 'Waiting', preparing: 'Preparing…', uploading: 'Encrypting & uploading', saving: 'Saving to your vault…', done: 'Encrypted & saved', error: 'Failed', cancelled: 'Cancelled', paused: 'Paused — sign-in expired' };
 
+/** What an upload is doing, in words. */
+function statusOf(t) {
+  if (t.status === 'uploading' && t.local) return 'Encrypting & saving';
+  if (t.status === 'done' && t.savedAs) return `${STATUS.done} as “${t.savedAs}”`;
+  if (t.status === 'paused' && t.pausedFor === 'offline') return 'Waiting for connection';
+  return STATUS[t.status];
+}
+
 /** One upload: drawn again only when it changes (session/files.js makes a new row only then). */
 const Row = memo(function Row({ t }) {
   const kind = kindOf({ name: t.name, type: t.type });
-  const status = t.status === 'uploading' && t.local ? 'Encrypting & saving' : t.status === 'done' && t.savedAs ? `${STATUS.done} as “${t.savedAs}”` : STATUS[t.status];
+  const status = statusOf(t);
   return (
     <li className={`transfer is-${t.status}`}>
       <span className={`file-art kind-${kind} art-sm`}>
@@ -126,17 +134,21 @@ export function TransfersTray() {
   }, [active, share]);
   if (!transfers.length || !sum) return null;
   const saving = sum.local;
+  // Every paused one waits for the connection: they go on by themselves, so there's nothing to press.
+  const offline = !active && sum.paused > 0 && sum.offline === sum.paused;
   const title = active
     ? `${saving ? 'Saving' : 'Uploading'} ${active} ${active === 1 ? 'file' : 'files'}`
-    : sum.paused
-      ? 'Uploads paused'
-      : sum.failed
-        ? `${sum.failed} ${sum.failed === 1 ? 'file' : 'files'} failed`
-        : sum.stopped
-          ? `${sum.stopped} ${sum.stopped === 1 ? 'upload' : 'uploads'} stopped`
-          : saving
-            ? 'All saved'
-            : 'Uploads complete';
+    : offline
+      ? 'Waiting for connection'
+      : sum.paused
+        ? 'Uploads paused'
+        : sum.failed
+          ? `${sum.failed} ${sum.failed === 1 ? 'file' : 'files'} failed`
+          : sum.stopped
+            ? `${sum.stopped} ${sum.stopped === 1 ? 'upload' : 'uploads'} stopped`
+            : saving
+              ? 'All saved'
+              : 'Uploads complete';
   const collapsed = tray === 'collapsed';
   return (
     <aside ref={box} className={`transfers${collapsed ? ' is-collapsed' : ''}`} aria-live="polite">
@@ -151,7 +163,7 @@ export function TransfersTray() {
         }}
       >
         <strong>{title}</strong>
-        {sum.paused ? (
+        {sum.paused > sum.offline ? (
           <button type="button" className="btn btn-primary btn-sm" onClick={() => run(resumePaused)}>
             Reconnect &amp; resume
           </button>
@@ -167,13 +179,17 @@ export function TransfersTray() {
           <Icon name="x" />
         </button>
       </header>
-      {sum.files >= 2 || active ? (
+      {sum.files >= 2 || active || offline ? (
         <div className="transfers-summary">
           <div className="transfers-summary-text">
-            <span>
-              {sum.finished} of {sum.files} {sum.files === 1 ? 'file' : 'files'}
-              {sum.reading ? ' so far' : ''} · {formatBytes(Math.round(sum.sent))} of {formatBytes(sum.bytes)}
-            </span>
+            {offline ? (
+              <span>You’re offline · {sum.paused === 1 ? 'it carries on by itself' : 'they carry on by themselves'} when you’re back</span>
+            ) : (
+              <span>
+                {sum.finished} of {sum.files} {sum.files === 1 ? 'file' : 'files'}
+                {sum.reading ? ' so far' : ''} · {formatBytes(Math.round(sum.sent))} of {formatBytes(sum.bytes)}
+              </span>
+            )}
             <strong>{Math.floor(share * 100)}%</strong>
           </div>
           <span className="transfer-bar transfer-bar-total">

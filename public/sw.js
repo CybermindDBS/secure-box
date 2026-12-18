@@ -286,19 +286,66 @@ async function encrypted(info, start, end, signal) {
   var fileId = held(info).entry.id;
   if (info.source === 'link') return linkBytes(info, start, end, signal);
   if (info.source === 'page') return pageBytes(info, start, end);
-  var res = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(info.id) + '?alt=media', {
-    headers: { Authorization: 'Bearer ' + info.token, Range: 'bytes=' + start + '-' + end },
-    cache: 'no-store',
-    credentials: 'omit',
-    signal: signal,
-  });
-  if (res.status === 401 || res.status === 403) {
-    drop(fileId, info);
-    throw httpError(401, 'Google Drive access expired. Reconnect in Secure Box.');
+  var started = Date.now();
+  for (var attempt = 0; ; attempt++) {
+    var res = null;
+    var problem;
+    try {
+      res = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(info.id) + '?alt=media', {
+        headers: { Authorization: 'Bearer ' + held(info).token, Range: 'bytes=' + start + '-' + end },
+        cache: 'no-store',
+        credentials: 'omit',
+        signal: signal,
+      });
+    } catch (err) {
+      if (err && err.name === 'AbortError') throw err;
+      problem = self.navigator.onLine === false
+        ? { status: 503, text: 'You’re offline. Connect to the internet, then try again.' }
+        : { status: 503, again: true, text: 'Secure Box couldn’t reach Google Drive. Check your connection and try again.' };
+    }
+    if (res && res.ok) return res.status === 200 ? window_(res.body, start, end - start + 1) : res.body;
+    if (res) problem = await driveProblem(res);
+    if (problem.expired) drop(fileId, info);
+    // A passing failure is tried again for up to half a minute, waiting as long as Drive asks.
+    var wait = problem.after ? Math.min(problem.after * 1000, 10000) : Math.min(8000, 1000 * Math.pow(2, attempt));
+    if (!problem.again || Date.now() - started + wait > 30000) throw httpError(problem.status, problem.text);
+    await new Promise(function (resolve) {
+      setTimeout(resolve, wait);
+    });
   }
-  if (res.status === 404) throw httpError(404, 'This file’s encrypted copy is missing from your Google Drive.');
-  if (!res.ok) throw httpError(502, 'Google Drive returned ' + res.status + '.');
-  return res.status === 200 ? window_(res.body, start, end - start + 1) : res.body;
+}
+
+/**
+ * What a failed answer from Google Drive means, in the words the app uses for it (core/google.js):
+ * { status, text, again (worth trying again), after (seconds Drive asked to wait), expired }.
+ */
+async function driveProblem(res) {
+  var body = '';
+  try {
+    body = await res.text();
+  } catch (err) {
+    /* no words came with it */
+  }
+  var said = '';
+  var reason = '';
+  try {
+    var error = JSON.parse(body).error || {};
+    said = error.message || '';
+    reason = (error.errors && error.errors[0] && error.errors[0].reason) || '';
+  } catch (err) {
+    /* not JSON */
+  }
+  var after = Number(res.headers.get('Retry-After')) || 0;
+  if (res.status === 401) return { status: 401, expired: true, text: 'Google Drive access expired. Reconnect in Secure Box.' };
+  if (res.status === 404) return { status: 404, text: 'This file’s encrypted copy is missing from your Google Drive.' };
+  if (reason === 'dailyLimitExceeded') return { status: 503, text: 'Google Drive has paused Secure Box for now. That’s a limit on Secure Box, not on your account. Try again later.' };
+  if (res.status === 429 || /rateLimitExceeded/i.test(reason)) return { status: 503, again: true, after: after, text: 'Google Drive is limiting how often Secure Box can use it right now. Try again in a minute.' };
+  if (reason === 'cannotDownloadAbusiveFile') return { status: 403, text: 'Google Drive won’t hand over this file: it flagged it as possibly harmful.' };
+  if (res.status === 403 && /^(authError|insufficientPermissions)$/.test(reason)) return { status: 401, expired: true, text: 'Google Drive access expired. Reconnect in Secure Box.' };
+  if (res.status === 408) return { status: 504, again: true, text: 'Google Drive didn’t answer in time. Try again.' };
+  if (res.status >= 500 && res.status !== 501) return { status: 503, again: true, after: after, text: 'Google Drive is having problems on its side. Try again in a few minutes.' };
+  // Something Secure Box doesn't know of: Google's own words, quoted as theirs.
+  return { status: 502, text: 'Google Drive answered with an error: “' + (String(said).trim().replace(/[.!]\s*$/, '') || res.status) + '”. Try again.' };
 }
 
 /**
