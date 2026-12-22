@@ -1,6 +1,7 @@
 import { companyName, microsoftReady, placeName, PROVIDERS } from '../../session/places.js';
 import { DEMO } from '../../session/store.js';
 import { switchTitle, switchVault } from '../../session/vaults.js';
+import { WithAddress } from '../common/Address.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { Menu } from '../common/Menu.jsx';
 import { useVersion } from '../hooks.js';
@@ -67,7 +68,9 @@ export function VaultSwitcher() {
             <Icon name={p === 'local' ? 'device' : 'cloud'} size={18} />
             <span className="source-option-text">
               <strong>{placeName(p)}</strong>
-              <small>{optionText(p, s)}</small>
+              <small>
+                <WithAddress text={optionText(p, s)} />
+              </small>
             </span>
             <Icon name="check" size={16} className="source-check" />
           </button>

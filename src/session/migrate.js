@@ -71,7 +71,7 @@ export function destinations() {
   for (const provider of clouds) {
     if (provider === from) {
       if (DEMO) continue;
-      rows.push({ id: `${provider}:other`, provider, other: true, name: `Another ${companyName(provider)} account`, detail: 'You’ll choose the account in a sign-in window', icon: 'cloud' });
+      rows.push({ id: `${provider}:other`, provider, other: true, name: `Another ${companyName(provider)} account`, detail: 'Pick it when you sign in', icon: 'cloud' });
       continue;
     }
     const auth = freshAuth(provider);
@@ -277,7 +277,7 @@ export async function transfer(plan, { mode, replace = false, signal, onStep = (
   if (state.provider !== 'local') await at('from', ensureDrive());
   if (state.moving) throw fail('A move is already under way.');
   const { dest } = plan;
-  const source = { provider: state.provider, backend: state.backend, label: placeOfOpen(), email: state.identity?.email || '', sub: state.identity?.sub || '' };
+  const source = { provider: state.provider, backend: state.backend, email: state.identity?.email || '', sub: state.identity?.sub || '' };
   state.moving = mode === 'copy' ? 'copy' : 'move';
   publish();
   const awake = keepAwake();
@@ -368,7 +368,6 @@ export async function transfer(plan, { mode, replace = false, signal, onStep = (
     const result = {
       mode,
       label: dest.label,
-      from: source.label,
       contents: contentsOf(checked.vault),
       missing: missing.map((f) => f.name),
       leftover: null,

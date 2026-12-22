@@ -34,6 +34,7 @@ import {
   unlock,
 } from '../../session/vaults.js';
 import { DeviceWhereChoice, KitSaver } from '../dialogs/DialogHost.jsx';
+import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput, StrengthMeter, TextInput } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { useAction, useSession } from '../hooks.js';
@@ -75,7 +76,11 @@ function PlaceChip() {
       </span>
       <span className="place-chip-text">
         <strong>{name}</strong>
-        {detail ? <small>{detail}</small> : null}
+        {detail ? (
+          <small>
+            <WithAddress text={detail} />
+          </small>
+        ) : null}
       </span>
       {!DEMO ? (
         <button type="button" className="link-btn place-chip-change" onClick={() => run(showWelcome)}>
@@ -105,7 +110,9 @@ export function PlaceRow({ icon, name, sub, onClick, last = false, disabled = fa
         <button type="button" className="place-row-open" onClick={onClick} disabled={disabled || busy} aria-label={last && !DEMO ? `${name}, last used` : undefined} aria-describedby={subId}>
           {name}
         </button>
-        <small id={subId}>{sub}</small>
+        <small id={subId}>
+          <WithAddress text={sub} />
+        </small>
         {other ? (
           <button type="button" className="link-btn place-row-other" onClick={other.onClick} aria-label={other.aria}>
             {other.label}

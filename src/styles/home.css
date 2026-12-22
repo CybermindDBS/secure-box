@@ -196,12 +196,11 @@
   font-weight: 600;
 }
 
+/* The account, or how to start: a long one wraps, never cut off. */
 .place-row-text small {
-  overflow: hidden;
   color: var(--text-3);
   font-size: 12.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .place-row-go {
@@ -274,11 +273,9 @@
 }
 
 .place-chip-text small {
-  overflow: hidden;
   color: var(--text-3);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .place-chip-change,

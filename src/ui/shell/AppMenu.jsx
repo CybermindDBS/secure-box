@@ -5,6 +5,7 @@ import { backupDevice, deleteDevice, forgetDeviceFolder, restoreDevice } from '.
 import { openMoveVault } from '../../session/migrate.js';
 import { exportKeyring, newEmergencyKit } from '../../session/passwords.js';
 import { isDevice, vaultLabel } from '../../session/places.js';
+import { WithAddress } from '../common/Address.jsx';
 import { Icon } from '../common/Icon.jsx';
 import { Menu, MenuItem, MenuSeparator } from '../common/Menu.jsx';
 import { useSession } from '../hooks.js';
@@ -28,7 +29,9 @@ export function AppMenu() {
     >
       <div className="menu-head">
         <span className="menu-label">Open vault</span>
-        <span className="menu-email">{vaultLabel()}</span>
+        <span className="menu-email">
+          <WithAddress text={vaultLabel()} />
+        </span>
       </div>
       <MenuItem icon={<Icon name="refresh" />} onSelect={() => run(() => syncNow())}>
         Sync now

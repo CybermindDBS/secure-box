@@ -85,6 +85,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font: 14.5px/1.5 var(--font);
+  overflow-wrap: break-word; /* a long file, folder or account name in a message breaks, rather than running off the side */
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -996,11 +997,9 @@ strong {
 }
 
 .menu-email {
-  overflow: hidden;
   font-size: 13.5px;
   font-weight: 560;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .menu-item {
@@ -1377,6 +1376,10 @@ a.menu-item {
   color: #7ee2a8;
 }
 
+.toast > span {
+  min-width: 0; /* its words may break (see body) */
+}
+
 .toast-error .icon {
   color: #ff8a80;
 }
@@ -1728,11 +1731,15 @@ a.menu-item {
 }
 
 .source-option-text small {
-  overflow: hidden;
   color: var(--text-3);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+/* An email address among other words (common/Address.jsx) */
+.address {
+  display: inline-block;
+  max-width: 100%;
 }
 
 .source-foot {
@@ -3662,9 +3669,8 @@ a.menu-item {
 }
 
 .local-where span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .local-pill {
