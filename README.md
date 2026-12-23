@@ -379,7 +379,7 @@ Skip this to leave Dropbox out. In [Dropbox's Developer Console](https://www.dro
 4. **Permissions:** tick `account_info.read`, `files.metadata.read`, `files.content.read` and `files.content.write`, then save. A permission added later takes effect only once each person signs in again.
 5. Copy the **App key** from the **Settings** tab. Secure Box never uses the App secret.
 
-**Who can sign in.** A new app works only with your own Dropbox account, until you choose **Enable additional users** on the **Settings** tab: then up to 500 people can use it. Once 50 have, you have two weeks to get Dropbox's approval (**Apply for production**, on the same tab), or new people can't join until you have it. You can apply sooner, but Dropbox reviews an app only once 50 people use it, unless you give it a reason to look earlier. An approved app can't be renamed.
+**Who can sign in.** A new app works only with your own Dropbox account, until you choose **Enable additional users** on the **Settings** tab: then up to 500 people can use it. Once 50 have, you have two weeks to get Dropbox's approval (**Apply for production**, on the same tab), or new people can't join until you have it. You can apply sooner, but Dropbox reviews an app only once 50 people use it, unless you give it a reason to look earlier (**Request early review**). Until it's approved, Dropbox first asks each person whether they trust its developer. An approved app can't be renamed.
 
 ### 5. Deploy
 
@@ -424,6 +424,7 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 | OneDrive asks you to sign in again | Normal once a day: Microsoft lets apps in a browser renew their access for 24 hours at most. |
 | Microsoft sign-in: "Cross-origin token redemption is permitted only for the 'Single-Page Application' client-type" | Move the redirect URIs to the **Single-page application** platform (step 3), not *Web*. |
 | Microsoft sign-in: "The redirect URI … does not match" | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost. |
+| Dropbox says "Before you connect this app…" | It asks that for every app it hasn't reviewed yet, which it does once 50 people use it. Check that you opened Secure Box at its own address, then choose **Continue**: the next page lists what Secure Box may see, which is only its own folder. |
 | "Reconnect Dropbox" appears | Normal after 4 hours: one click, and your vault stays unlocked. |
 | Dropbox shows an error about `redirect_uri` | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost (step 4). |
 | Dropbox says the app has reached its user limit | It's still in development: choose **Enable additional users**, or apply for production (step 4). |
