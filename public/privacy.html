@@ -7,7 +7,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="dark light" />
     <title>Privacy · Secure Box</title>
-    <meta name="description" content="How Secure Box handles your data: everything is encrypted in your browser and kept in your own Google Drive, OneDrive or a folder on your device." />
+    <meta name="description" content="How Secure Box handles your data: everything is encrypted in your browser and kept in your own Google Drive, OneDrive or Dropbox, or a folder on your device." />
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="assets/privacy.css" />
   </head>
@@ -31,32 +31,35 @@
       <h2>In short</h2>
       <ul>
         <li>Your passwords, notes and files are encrypted in your browser before they're stored. Only your master password, or your Emergency Kit, can unlock them.</li>
-        <li>They're stored where you choose: your own Google Drive or OneDrive, or a folder on your device. Secure Box has no server of its own that stores them or could read them.</li>
+        <li>They're stored where you choose: your own Google Drive, OneDrive or Dropbox, or a folder on your device. Secure Box has no server of its own that stores them or could read them.</li>
         <li>There are no Secure Box accounts, no analytics, no advertising and no tracking cookies.</li>
       </ul>
 
       <h2>Your vault</h2>
       <ul>
         <li>Everything in your vault (passwords, notes, folders, file names, and each file's own key) is encrypted into one vault file. Each file you store becomes one more encrypted file, under a random name.</li>
-        <li>In Google Drive they're in a “Secure Box” folder. In OneDrive they're in Secure Box's own app folder (“Apps/Secure Box”). On your device they're in a “Secure Box” folder inside a folder you choose.</li>
+        <li>In Google Drive they're in a “Secure Box” folder. In OneDrive and Dropbox they're in Secure Box's own app folder (“Apps/Secure Box”). On your device they're in a “Secure Box” folder inside a folder you choose.</li>
         <li>Your master password never leaves your device: your browser uses it to unlock your vault's keys. Nobody else can see it or recover it; only your Emergency Kit can replace it.</li>
         <li>Encrypt &amp; decrypt works the same way: files and messages are encrypted and decrypted in your browser, and saved where you choose.</li>
         <li>The demo's sample data stays in your browser tab.</li>
       </ul>
 
-      <h2>Google and Microsoft</h2>
-      <p>If you keep your vault in Google Drive or OneDrive, you sign in on Google's or Microsoft's own pages and let Secure Box use:</p>
+      <h2>Google, Microsoft and Dropbox</h2>
+      <p>If you keep your vault in Google Drive, OneDrive or Dropbox, you sign in on Google's, Microsoft's or Dropbox's own pages and let Secure Box use:</p>
       <ul>
         <li><strong>Google:</strong> your email address, and only the Google Drive files Secure Box creates or that you open with it, nothing else in your Drive (the <code>drive.file</code> permission).</li>
         <li><strong>Microsoft:</strong> your name and email address, and only Secure Box's own app folder in your OneDrive (the <code>Files.ReadWrite.AppFolder</code> permission).</li>
+        <li><strong>Dropbox:</strong> your account's basic details, such as your name and email address (Secure Box uses only the email address and the account's id), and only Secure Box's own app folder in your Dropbox (the <code>account_info.read</code>, <code>files.metadata.read</code>, <code>files.content.read</code> and <code>files.content.write</code> permissions).</li>
       </ul>
+      <p>Secure Box uses this access only to keep your encrypted vault there and to show which account it's in. It passes nothing on to anyone.</p>
       <p>
-        Secure Box also reads how much storage your account has left, and how much space the files in your bin take up. They're only totals, with nothing about which files, and
-        Secure Box uses them only for its storage warnings and checks, such as telling you your storage is nearly full or how much emptying the bin would free.
+        Secure Box also reads how much storage your account has left and, in Google Drive and OneDrive, how much space the files in your bin take up. They're only totals, with nothing
+        about which files, and Secure Box uses them only for its storage warnings and checks, such as telling you your storage is nearly full or how much emptying the bin would free.
       </p>
       <p>
-        Your browser talks to Google and Microsoft directly. Secure Box keeps the sign-in only in memory while it's unlocked: locking it, or closing it, forgets it. You can take Secure Box's
-        access away at any time in your <a href="https://myaccount.google.com/connections">Google Account</a> or your <a href="https://account.live.com/consent/Manage">Microsoft account</a>.
+        Your browser talks to Google, Microsoft and Dropbox directly. Secure Box keeps the sign-in only in memory while it's unlocked: locking it, or closing it, forgets it. You can take Secure Box's
+        access away at any time in your <a href="https://myaccount.google.com/connections">Google Account</a>, your <a href="https://account.live.com/consent/Manage">Microsoft account</a> or your
+        <a href="https://www.dropbox.com/account/connected_apps">Dropbox account</a>.
       </p>
       <p>
         Secure Box's use and transfer of information received from Google APIs adheres to the
@@ -65,10 +68,10 @@
 
       <h2>What your browser keeps</h2>
       <p>
-        To open the right vault quickly, your browser keeps, on this device only: where your vault was last (Google Drive, OneDrive or this device), the email addresses you signed in with
+        To open the right vault quickly, your browser keeps, on this device only: where your vault was last (Google Drive, OneDrive, Dropbox or this device), the email addresses you signed in with
         and which of those accounts have a vault, settings such as grid or list view, when your master password last changed, when Secure Box last locked, when a password or other secret
         you copied is due to be cleared from the clipboard (not the secret itself), whether Secure Box has told you how it uses the clipboard, and which folder a vault on this device is in
-        and when it was last backed up. If your Google storage or OneDrive is full when you delete files or folders, your browser also keeps a note of which ones are waiting for space,
+        and when it was last backed up. If your Google storage, OneDrive or Dropbox is full when you delete files or folders, your browser also keeps a note of which ones are waiting for space,
         encrypted with a key from your vault: random ids, never names. None of it is secret: no passwords, keys or sign-in tokens. The tab itself also keeps, at most until you close it:
         the one-time codes a sign-in needs (only while you sign in), when Secure Box last tried to sign you in again by itself, and why it last locked (until the unlock screen has told
         you). Clearing this site's data in your browser removes all of it.
@@ -90,7 +93,7 @@
 
       <h2>Your data is yours</h2>
       <ul>
-        <li>To delete a vault, delete its “Secure Box” folder in Google Drive or OneDrive, or on your device. A vault on this device can also be deleted from Secure Box itself (⋯ → Delete this vault…).</li>
+        <li>To delete a vault, delete its “Secure Box” folder in Google Drive, OneDrive or Dropbox, or on your device. A vault on this device can also be deleted from Secure Box itself (⋯ → Delete this vault…).</li>
         <li>There's nothing for us to delete: we never have your data.</li>
       </ul>
 

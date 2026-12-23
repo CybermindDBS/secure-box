@@ -4,7 +4,7 @@
 
 # Secure Box
 
-**Your passwords, notes and files, encrypted in your browser and kept where you choose:<br>your own Google Drive, your OneDrive, or only on your device.**
+**Your passwords, notes and files, encrypted in your browser and kept where you choose:<br>your own Google Drive, OneDrive or Dropbox, or only on your device.**
 
 [**Open Secure Box**](https://box-6sd93.web.app) · [Try the demo](https://box-6sd93.web.app/?demo) · [How secure it is](#how-secure-it-is) · [Why you can trust it](#why-you-can-trust-it) · [Privacy](https://box-6sd93.web.app/privacy.html) · [Run your own copy](#run-your-own-copy)
 
@@ -17,7 +17,7 @@
 
 <p align="center"><img src="docs/images/passwords.webp" alt="Secure Box showing a list of logins and secure notes, with one login open" width="100%"></p>
 
-Secure Box is a free, open-source password manager and encrypted file vault that runs entirely in your web browser. There's no Secure Box server and no Secure Box account. Everything is encrypted on your device with your master password before it's stored, and it's stored somewhere you already own: your Google Drive, your OneDrive, or your device itself. Whoever hosts Secure Box only serves the app's files. They never see your data, and neither do Google or Microsoft.
+Secure Box is a free, open-source password manager and encrypted file vault that runs entirely in your web browser. There's no Secure Box server and no Secure Box account. Everything is encrypted on your device with your master password before it's stored, and it's stored somewhere you already own: your Google Drive, your OneDrive, your Dropbox, or your device itself. Whoever hosts Secure Box only serves the app's files. They never see your data, and neither do Google, Microsoft or Dropbox.
 
 The [demo](https://box-6sd93.web.app/?demo) opens a vault of sample data that lives only in your browser tab: nothing to sign up for, nothing stored.
 
@@ -38,7 +38,7 @@ The details are under [Security model](#security-model).
 
 - **Every line is open.** The whole app is in this repository, under the GNU AGPL v3. There's no hidden server code, because there is no server.
 - **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
-- **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
+- **Your data stays in your storage.** A vault lives in your own Google Drive, OneDrive or Dropbox, or only on your device. Google, Microsoft and Dropbox see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to the sign-in and storage of the clouds it works with: Google's, Microsoft's and Dropbox's.
 - **Tested on every change.** 189 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
@@ -84,13 +84,13 @@ You don't have to take anyone's word for this:
 - Whoever you send them to opens them in the same tab, with no account and no vault.
 
 **Your vault, wherever you want it**
-- In Google Drive or OneDrive, to have it on all your devices. Or only on this device, in a folder you choose.
+- In Google Drive, OneDrive or Dropbox, to have it on all your devices. Or only on this device, in a folder you choose.
 - One master password for all your vaults. Switch between them without typing it again.
 - **Move or copy** a vault to another place, encrypted the whole way.
 
 **Safety nets**
 - An Emergency Kit resets a forgotten master password.
-- Backups for a vault on your device, and recovery from the Google Drive bin or the OneDrive recycle bin.
+- Backups for a vault on your device, and recovery from the Google Drive bin, the OneDrive recycle bin or Dropbox's deleted files.
 - A clear message and a way back for whatever goes missing: a deleted vault, a deleted file, a vault moved from another device, even a change in how Secure Box connects to your cloud.
 
 **Everywhere**
@@ -104,6 +104,7 @@ flowchart TB
     host["Web host: the app's files, nothing else"] --> app["Secure Box in your browser<br/>encrypts and decrypts everything"]
     app <-->|encrypted| drive[("Your Google Drive")]
     app <-->|encrypted| onedrive[("Your OneDrive")]
+    app <-->|encrypted| dropbox[("Your Dropbox")]
     app <-->|encrypted| local[("This device")]
 ```
 
@@ -160,6 +161,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 - **Google Drive:** only the `drive.file` permission, so Secure Box sees the files it made itself and nothing else in your Drive. Google's access lasts an hour; after that, **Reconnect** is one click and your vault stays unlocked.
 - **OneDrive:** Microsoft's authorization code flow with PKCE, and only `Files.ReadWrite.AppFolder`, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Access renews in the background for up to 24 hours.
+- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked.
 - Once you've signed in on a browser, Secure Box signs in again by itself next time, so only your master password is asked. It remembers only which account you used.
 
 ### Sessions
@@ -174,13 +176,13 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 ### Who can see what
 
-- **Google or Microsoft:** that you store some encrypted files, their approximate sizes, and when they change. Not names, folders, contents or keys.
+- **Google, Microsoft or Dropbox:** that you store some encrypted files, their approximate sizes, and when they change. Not names, folders, contents or keys.
 - **The web host:** requests for the app's files, as any web host logs them. Nothing else.
 
 ### Honest caveats
 
 - **Without your master password *and* your Emergency Kit, your data is gone.** Nobody can recover it, including you. Keep the kit offline, never in your cloud or your email.
-- Use a strong master password, and protect your Google or Microsoft account with two-step verification. An attacker needs both.
+- Use a strong master password, and protect your Google, Microsoft or Dropbox account with two-step verification. An attacker needs both.
 - Like any web app, Secure Box can't protect you from malware on your device or a malicious browser extension.
 - A web page can't overwrite text once it's made, or memory the browser has already freed. Secure Box wipes what it can and lets go of the rest, which the browser reclaims later.
 - A hosted copy runs the code deployed to it. If you'd rather not trust the people hosting it, [run your own copy](#run-your-own-copy) from this repository.
@@ -191,7 +193,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 ## Get started
 
-1. Open [Secure Box](https://box-6sd93.web.app), or your own copy. On the **Vault** tab, choose **Google Drive**, **OneDrive** or **This device**.
+1. Open [Secure Box](https://box-6sd93.web.app), or your own copy. On the **Vault** tab, choose **Google Drive**, **OneDrive**, **Dropbox** or **This device**.
 2. **Create your master password.** Use 12 or more characters; a short sentence only you would think of works well. Don't save it in your browser.
 3. **Save your Emergency Kit** and keep it offline: print it, or copy the recovery key somewhere safe.
 
@@ -200,19 +202,19 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - **Android:** the Chrome menu → **Add to Home screen** or **Install app**.
 - **iPhone and iPad:** in Safari, **Share → Add to Home Screen**.
 
-**Browsers.** Recent Chrome, Edge, Firefox and Safari, on computers and phones. A vault on this device is kept in a folder you choose, which needs Chrome or Edge on a computer, or Chrome on Android; in other browsers, keep your vault in Google Drive or OneDrive.
+**Browsers.** Recent Chrome, Edge, Firefox and Safari, on computers and phones. A vault on this device is kept in a folder you choose, which needs Chrome or Edge on a computer, or Chrome on Android; in other browsers, keep your vault in Google Drive, OneDrive or Dropbox.
 
 <details>
 <summary><b>The full guide:</b> vaults, moving, passwords, files, the viewer, Encrypt & decrypt, keys</summary>
 
 ### Where your vault lives
 
-- **Google Drive** or **OneDrive** (recommended): on all your devices, and safe if you lose one.
+- **Google Drive**, **OneDrive** or **Dropbox** (recommended): on all your devices, and safe if you lose one.
 - **This device**: no account needed, but nothing syncs, so you back it up yourself.
 
 A place with no vault yet asks one question: **Is this your first Secure Box vault?**
 - **Yes, it's my first:** create a master password. It opens this vault and any you add later.
-- **No, I already have one:** say where one of your vaults is (Google Drive, OneDrive, this device, or a key ring backup file), then enter its master password. The new vault shares its master password and Emergency Kit.
+- **No, I already have one:** say where one of your vaults is (Google Drive, OneDrive, Dropbox, this device, or a key ring backup file), then enter its master password. The new vault shares its master password and Emergency Kit.
 
 After that, Secure Box opens the vault you used last. The name next to **Passwords** and **Files** says which one is open; click it to switch. A cloud asks you to sign in once, a new place is set up with your current master password, and you never type the password again to switch.
 - **A vault with its own key ring** (set up separately, so it has its own master key even if its password is the same) asks for its own master password when you switch to it. The vault menu marks it "own master password".
@@ -221,10 +223,10 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 
 ### Moving or copying a vault
 
-**⋯ → Move or copy this vault…** takes the open vault to Google Drive, OneDrive, this device (a folder you choose), or another account of the same cloud.
+**⋯ → Move or copy this vault…** takes the open vault to Google Drive, OneDrive, Dropbox, this device (a folder you choose), or another account of the same cloud.
 - **How.** Secure Box copies the vault as it's stored, encrypted the whole way, then reads it all back from there and checks it.
 - **Move or copy.** *Move* opens your vault from the new place, and only then clears the old one. *Copy* keeps both, and from then on each changes on its own.
-- **After a move,** a cloud keeps a short note of where the vault went, and its files go to its bin. Your other devices that open it there are told **Your vault moved**, and can open it in its new place.
+- **After a move,** a cloud keeps a short note of where the vault went, and its files go to its bin (Dropbox's **Deleted files**). Your other devices that open it there are told **Your vault moved**, and can open it in its new place.
 - **A place that already has a vault** is never lost. An earlier copy of this vault is brought up to date. A vault with your master password can be **combined** (where both have the same thing, the version changed last wins) or **replaced** (it goes to the bin first). A vault with its own master password can be combined once its password opens it. Something that can't be read can only be replaced.
 - **Safe to stop.** Nothing at the old place changes until your vault opens from the new one. **Try again** picks up where it stopped; **Close** removes what was copied so far.
 
@@ -258,7 +260,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 
 - **Where it lives.** In a folder you choose, in Chrome and Edge on a computer and in Chrome on Android: ordinary encrypted files you can see, copy and back up, in a "Secure Box" folder inside it. A synced folder (OneDrive, Dropbox, iCloud Drive) works too.
 - **Backing it up** is copying that folder somewhere else, still encrypted.
-- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's "Secure Box" folder as Google Drive or OneDrive download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
+- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's "Secure Box" folder as Google Drive, OneDrive or Dropbox download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
 - **Files put in by hand** into a folder vault are listed, with **Encrypt them**.
 - **Delete this vault** (**⋯ → Delete this vault…**) deletes it from this device. Anything else in a chosen folder stays.
 
@@ -289,13 +291,14 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 | Lost the Emergency Kit | While unlocked, use **⋯ → New Emergency Kit**. |
 | Deleted the Secure Box folder, or a file of it, in Google Drive | Open your vault: Secure Box finds it in the bin and offers **Restore it**. Google Drive keeps it 30 days. |
 | Deleted it from OneDrive | Restore it from the OneDrive recycle bin, then choose **Try again**. |
+| Deleted it from Dropbox | Restore it from **Deleted files** on dropbox.com, then choose **Try again**. Dropbox keeps it 30 days, or longer on some paid plans. |
 | Deleted the vault's folder on this device | Restore it from the Recycle Bin (the Trash on a Mac), then choose **Try again**. If you moved it instead, choose **Find the folder…**. |
 | Deleted it while it was open, for good | Choose **Save it again**: your passwords, notes and folders come back from what's open. Its files can come back only from a backup. |
 | Deleted some encrypted files by hand | Those files stay in your vault, marked **Encrypted copy missing**. Put the copies back from the bin, Recycle Bin or a backup, then open the file again. Or choose **Remove from vault**. |
 | A bad change to the vault | In Google Drive, right-click `Secure Box Vault.json` → **Manage versions**, and download an earlier version. |
 | A cloud says **Your vault moved** | It was moved from another device or window. Choose **Open your … vault** to open it in its new place. |
 | Secure Box says your vault is with its previous connection | Secure Box now connects to that cloud as a new app. Choose **Bring it over** and approve the sign-in: it copies your vault across, as it is. The old copy stays until you delete it. |
-| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its "Secure Box" folder from drive.google.com (or from **Apps** on onedrive.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
+| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its "Secure Box" folder from drive.google.com (or from **Apps** on onedrive.com or dropbox.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
 | The vault on this device is gone (a new computer or phone) | Copy its folder over and choose it under **This device**, or choose **Restore a backup…** with a backup, then unlock with your master password. |
 | You need your `.sbox` files without your vault | In **Encrypt & decrypt** (no sign-in needed), drop the files in, choose **Use a key ring backup**, and enter your master password or Emergency Kit recovery key. |
 | Lost both the master password and the Emergency Kit | The data can't be recovered. That's the point of the encryption. |
@@ -306,13 +309,13 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 No. They serve the app's files, and that's all. Your data is encrypted in your browser with keys that never leave it, and it's stored in your own cloud or on your device, never on their server: there isn't one.
 
 **What if this website goes away?**
-Your vault stays where it is, in your Google Drive, your OneDrive or on your device, in the format described above. Anyone can host this code and open it, or you can download your vault's folder from your cloud's website and restore it into any copy of Secure Box.
+Your vault stays where it is, in your Google Drive, your OneDrive, your Dropbox or on your device, in the format described above. Anyone can host this code and open it, or you can download your vault's folder from your cloud's website and restore it into any copy of Secure Box.
 
 **What if I forget my master password?**
 Your Emergency Kit resets it. Without both, nobody can recover your data: not you, and not the people who run Secure Box.
 
-**Why does it ask for access to my Google Drive or OneDrive?**
-To store your encrypted vault there. On Google Drive it can see only the files it made itself, and on OneDrive only its own folder.
+**Why does it ask for access to my Google Drive, OneDrive or Dropbox?**
+To store your encrypted vault there. On Google Drive it can see only the files it made itself, and on OneDrive and Dropbox only its own folder.
 
 **Does it cost anything?**
 No. Your vault uses your normal cloud storage, and hosting your own copy fits in Firebase's free plan.

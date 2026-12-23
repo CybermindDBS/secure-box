@@ -4,7 +4,7 @@
 
 # Secure Box for Android
 
-**An encrypted vault for your files and passwords, in your own Google Drive or OneDrive, or only on your phone.<br>No sign-up, no ads, nothing collected.**
+**An encrypted vault for your files and passwords, in your own Google Drive, OneDrive or Dropbox, or only on your phone.<br>No sign-up, no ads, nothing collected.**
 
 [**Get it on Google Play**](https://play.google.com/store/apps/details?id=io.github.cyberminddbs.securebox) · [Open the website](https://box-6sd93.web.app) · [How secure it is](#how-secure-it-is) · [Privacy](https://box-6sd93.web.app/privacy.html)
 
@@ -23,8 +23,9 @@ in your cloud is the same vault in both.
 
 ## What you can do
 
-- **Keep your files,** from photos and videos to documents and whole folders, in your Google Drive
-  or OneDrive, to have them on every device you use, or only on this phone, in a folder you choose.
+- **Keep your files,** from photos and videos to documents and whole folders, in your Google Drive,
+  OneDrive or Dropbox, to have them on every device you use, or only on this phone, in a folder you
+  choose.
 - **Play and view them right in your vault.** Videos and music stream with seeking, decrypted as
   they play, and photos and documents (PDF, Word, Excel, PowerPoint and more) open inside the app.
 - **Keep your passwords too:** logins and secure notes, a password generator, and copy buttons:
@@ -37,10 +38,11 @@ in your cloud is the same vault in both.
 ## Getting started
 
 You need Android 10 or newer, an up-to-date Chrome, and an internet connection: the app loads
-from the website, even for a vault on your phone. A vault in your cloud uses your own Google or
-Microsoft account; there's no Secure Box account to make.
+from the website, even for a vault on your phone. A vault in your cloud uses your own Google,
+Microsoft or Dropbox account; there's no Secure Box account to make.
 
-1. Open the app and, on the **Vault** tab, choose **Google Drive**, **OneDrive** or **This device**.
+1. Open the app and, on the **Vault** tab, choose **Google Drive**, **OneDrive**, **Dropbox** or
+   **This device**.
 2. **Create your master password.** Use 12 or more characters; a short sentence only you would
    think of works well.
 3. **Save your Emergency Kit** and keep it offline: print it, or copy the recovery key somewhere
@@ -66,8 +68,8 @@ There's more under [How secure it is](../README.md#how-secure-it-is) in the main
 ## Your privacy
 
 - **Encrypted on your phone.** Your files and passwords are encrypted with your master password
-  before they're stored, and the password never leaves your phone. Google and Microsoft only ever
-  see encrypted files: no names, no contents.
+  before they're stored, and the password never leaves your phone. Google, Microsoft and Dropbox
+  only ever see encrypted files: no names, no contents.
 - **No permissions.** The app doesn't ask for your storage, contacts, camera or location, not even
   for the internet: Chrome does the loading, and you pick each file you add. (The only permission
   in it is one Android's own libraries add, to keep the app's internal messages inside it.)
@@ -78,15 +80,15 @@ There's more under [How secure it is](../README.md#how-secure-it-is) in the main
 
 ## Good to know
 
-- **Signing in** to Google or Microsoft opens their own sign-in page. When you're done, you're
-  back in the app.
+- **Signing in** to Google, Microsoft or Dropbox opens their own sign-in page. When you're done,
+  you're back in the app.
 - **Links to the website open in your browser,** not in the app, so the website keeps working as
   usual there. Open the app from its icon.
 - **It updates with the website,** so new features and fixes reach you without a Play Store
   update.
 - **Light or dark,** as your phone is set.
-- **Uninstalling** removes only the app. Your vaults stay where they are: in your Drive or
-  OneDrive, or in the folder you chose.
+- **Uninstalling** removes only the app. Your vaults stay where they are: in your Drive, OneDrive
+  or Dropbox, or in the folder you chose.
 - **It isn't a native app.** It doesn't fill passwords into other apps or unlock with your
   fingerprint: copy a password from your vault instead.
 - **It runs in Chrome,** or another browser on your phone that can run it full screen. Without
