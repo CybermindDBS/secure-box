@@ -1,6 +1,6 @@
 /**
  * What went wrong with storage, in words. Each failure Secure Box knows of (Google Drive,
- * OneDrive, a folder on this device, the connection) carries:
+ * OneDrive, Dropbox, a folder on this device, the connection) carries:
  *   code    what kind of failure it is (below)
  *   why     what happened: a sentence without its full stop ("Google Drive is having problems on its side")
  *   advice  what to do: lower case, without a full stop ("try again in a few minutes"), or ''
@@ -17,14 +17,18 @@
  *   disk-full     the drive with a folder vault is full
  *   read-only     OneDrive is read-only for a while (Microsoft maintenance)
  *   app-limit     a limit on Secure Box itself
+ *   upload-limit  the Dropbox account's limit of uploads in a month
  *   folder-limit  Google's limit of items in one folder
  *   harmful       the cloud flagged the file as possibly harmful
  *   refused       the cloud refused access, though Secure Box has its permission
  *   admin         the account's admin doesn't allow Secure Box
- *   registration  Secure Box's own registration at Google or Microsoft doesn't work
+ *   registration  Secure Box's own registration at Google, Microsoft or Dropbox doesn't work
  *   permission    the browser took back Secure Box's permission to use a folder
+ *   editing-off   the browser's "File editing" setting is off, so it refuses every folder
+ *   folder-window the browser's own folder window didn't open, for another reason
  *   unreadable    a file in a folder couldn't be read
  */
+import { CLOUDS } from './clouds.js';
 
 const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 
@@ -52,7 +56,7 @@ export const adviceOf = (err) => err?.advice || '';
 export const shortWhy = (err) => whyOf(err).split(/(?<=[^.]{3})\.\s/)[0];
 
 /**
- * The words for a failure of the cloud `place` ('Google Drive', 'OneDrive') of kind `code`, as
+ * The words for a failure of the cloud `place` ('Google Drive', 'OneDrive', 'Dropbox') of kind `code`, as
  * [why, advice]; null for a kind with words of its own.
  */
 export function cloudWords(code, place) {
@@ -73,11 +77,11 @@ export function cloudWords(code, place) {
 }
 
 /**
- * A sign-in that fails because of Secure Box's own registration at `company` ('Google' or
- * 'Microsoft'), not because of the account: a title, and what happened.
+ * A sign-in that fails because of Secure Box's own registration at `company` ('Google',
+ * 'Microsoft' or 'Dropbox'), not because of the account: a title, and what happened.
  */
 export function registrationWords(company) {
-  const place = company === 'Microsoft' ? 'OneDrive' : 'Google Drive';
+  const place = Object.values(CLOUDS).find((cloud) => cloud.company === company).name;
   return {
     title: `Secure Box can’t sign in to ${company} right now`,
     why: `The problem is with Secure Box’s registration at ${company}, not with your account. Your vault is still in your ${place}: nothing is lost`,

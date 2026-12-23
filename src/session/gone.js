@@ -1,8 +1,8 @@
 /**
  * The open vault was deleted or moved outside Secure Box while it was open: its folder deleted in
  * Explorer or Finder, this site's data cleared, the Secure Box folder put in the Google Drive bin
- * or deleted from OneDrive. Instead of failing every save, or locking without a word, one dialog
- * says what happened and offers the ways back:
+ * or deleted from OneDrive or Dropbox. Instead of failing every save, or locking without a word,
+ * one dialog says what happened and offers the ways back:
  *   Try again       it was put back (from the Recycle Bin, say): carry on with it
  *   Restore it      Google Drive: take it out of the bin
  *   Save it again   write what's open back: passwords, notes and folders, though not its files
@@ -13,19 +13,20 @@
  * cloud kept that opens. The save that noticed it goes ahead once the vault is back (cloud.js,
  * commit).
  */
+import { cloud } from '../core/clouds.js';
 import { serializeKeyring } from '../core/keyring.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { forgetFolder, localSupport, vaultIn } from '../core/localstore.js';
 import { compareVaults, mergeVaults } from '../core/vault.js';
 import { ask, toast } from './bridge.js';
-import { isGone, lock, pullLatest, setSyncStatus, vaultPlace } from './cloud.js';
+import { connected, isGone, lock, pullLatest, setSyncStatus, stillInBin, vaultPlace } from './cloud.js';
 import { newestVaultThatOpens, savedOn } from './damaged.js';
 import { deviceBackend, pickVaultFolder, refreshDeviceStatus } from './device.js';
 import { files } from './files.js';
 import * as memory from './memory.js';
 import { companyName, movedWhere, providerName } from './places.js';
 import { DEMO, publish, state } from './store.js';
-import { switchVault } from './vaults.js';
+import { freshenOpenKeyring, switchVault } from './vaults.js';
 
 const NOT_ITS_FILES = 'your passwords, notes and folders come back, but not its files';
 
@@ -95,10 +96,21 @@ async function describe(err) {
       ],
     };
   }
-  if (state.provider === 'microsoft') {
+  const { name, ownFolder, theBin, itsBin } = cloud(state.provider);
+  if (ownFolder && !(await stillInBin(backend))) {
     return {
-      title: 'Your vault was deleted from OneDrive',
-      text: `Its files were deleted from your OneDrive while Secure Box had it open. If that was a mistake, restore them from the OneDrive recycle bin, then choose Try again: everything comes back, files too. Or save what’s open again: ${NOT_ITS_FILES}.`,
+      title: `Your vault was deleted from ${name}`,
+      text: `It was deleted from your ${name} while Secure Box had it open, and ${itsBin} doesn’t list it any more. That happens when the whole folder (Apps › ${ownFolder}) is deleted. ${name}’s support may still be able to bring it back. Or save what’s open again: ${NOT_ITS_FILES}.`,
+      actions: [
+        { id: 'retry', label: 'Try again' },
+        { id: 'again', label: 'Save it again', primary: true },
+      ],
+    };
+  }
+  if (ownFolder) {
+    return {
+      title: `Your vault was deleted from ${name}`,
+      text: `Its files were deleted from your ${name} while Secure Box had it open. If that was a mistake, restore them from ${theBin}, then choose Try again: everything comes back, files too. Or save what’s open again: ${NOT_ITS_FILES}.`,
       actions: [
         { id: 'again', label: 'Save it again' },
         { id: 'retry', label: 'Try again', primary: true },
@@ -132,7 +144,13 @@ export async function recoverVault(err) {
 }
 
 /** A button of the dialog: resolves once the vault is back, or throws what's still wrong. */
-export async function recoverWith(action) {
+export function recoverWith(action) {
+  // The access can be over by now: the dialog waits for you, and deleting the folder at Dropbox
+  // ends it at once. Reconnect is asked for on top of the dialog.
+  return connected(() => recover(action));
+}
+
+async function recover(action) {
   const backend = state.backend;
   if (action === 'retry') {
     try {
@@ -168,6 +186,9 @@ export async function recoverWith(action) {
     if (!handle) throw new Error('Choose a folder to save your vault in.');
     if (await vaultIn(handle)) throw new Error(`“${handle.name}” holds a vault already. Choose another folder.`);
   }
+  // Its key ring may still be there, changed on another device since (a new master password):
+  // that change stays.
+  if (!placeGone) await freshenOpenKeyring();
   const keyringText = serializeKeyring(state.keyringDoc);
   const vaultText = await state.cipher.seal(state.vault);
   if (placeGone) {
@@ -179,7 +200,15 @@ export async function recoverWith(action) {
     memory.rememberDeviceChoice({ kid, where });
     refreshDeviceStatus();
   } else {
-    state.rev = await backend.recreate({ keyringText, vaultText, kid });
+    try {
+      state.rev = await backend.recreate({ keyringText, vaultText, kid });
+    } catch (err) {
+      if (err?.code !== 'exists') throw err;
+      // Another device saved it again a moment ago: that one is carried on with.
+      await backend.findAgain();
+      await pullLatest();
+      return back('Your vault is back.');
+    }
   }
   return back(state.vault.files.length ? 'Your vault is saved again. Files deleted with it won’t open: restore them from a backup, or delete them here.' : 'Your vault is saved again.');
 }
@@ -188,6 +217,7 @@ function back(message) {
   state.lastSync = Date.now();
   setSyncStatus('saved');
   files.vaultChanged();
+  files.checkCopies(); // files that went with it are marked, and ones that came back aren't any more
   publish();
   toast(message);
 }

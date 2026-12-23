@@ -1,7 +1,7 @@
 /**
- * ⋯ → Move or copy this vault: takes the open vault to another place (Google Drive, OneDrive, or
- * this device, in a folder you choose, or in this browser where that experiment is on), or to
- * another account of the same cloud.
+ * ⋯ → Move or copy this vault: takes the open vault to another place (Google Drive, OneDrive,
+ * Dropbox, or this device, in a folder you choose, or in this browser where that experiment is on),
+ * or to another account of the same cloud.
  *
  *   1. Choose a place. Secure Box signs in there (or asks where on this device), and looks at what
  *      it holds (transfer.js, lookAt).
@@ -19,6 +19,7 @@
  *      Copy: both stay, and each changes on its own from then on.
  * Nothing at the old place changes before step 5, so stopping or failing earlier loses nothing.
  */
+import { trashCopies } from '../core/backend.js';
 import { formatBytes } from '../core/filetypes.js';
 import { isNewer, serializeKeyring, trustedRevision, verifyRevision } from '../core/keyring.js';
 import { allowFolder, findLocalVaults, forgetFolder, localSupport } from '../core/localstore.js';
@@ -27,11 +28,11 @@ import { refreshMicrosoft } from '../core/microsoft.js';
 import { checkPlace, copyFiles, encryptedSize, lookAt } from '../core/transfer.js';
 import { compareVaults, emptyVault, mergeVaults, movedNoteText, parseEnvelope } from '../core/vault.js';
 import { ask, crossFade } from './bridge.js';
-import { counted, ensureDrive, pullLatest, reconnectNow, saveChain } from './cloud.js';
+import { accessEndedEarly, counted, ensureDrive, pullLatest, reconnectNow, saveChain } from './cloud.js';
 import { chooseDeviceWhere, deviceBackend, deviceVaultGone, forgetDeletedDevice } from './device.js';
 import { files } from './files.js';
 import * as memory from './memory.js';
-import { backendFor, cipherFor, companyName, deviceUnavailable, folderPath, microsoftReady, placeName, providerName } from './places.js';
+import { backendFor, cipherFor, clientIdOf, companyName, deviceUnavailable, folderPath, placeName, providerName, readyClouds } from './places.js';
 import { DEMO, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { leaveEditing } from './viewer.js';
@@ -49,7 +50,7 @@ const at = (side, promise) =>
 // ---------------------------------------------------------------------------
 // Where the open vault is, and where it can go
 // ---------------------------------------------------------------------------
-/** The open vault's place: "Google Drive", "OneDrive", "this browser", "“Vaults” › Secure Box". */
+/** The open vault's place: "Google Drive", "Dropbox", "this browser", "“Vaults” › Secure Box". */
 export function placeOfOpen() {
   if (state.provider !== 'local') return DEMO ? 'the demo vault' : placeName(state.provider);
   return state.backend.where === 'folder' ? folderPath(state.backend.name) : 'this browser';
@@ -67,11 +68,10 @@ const freshAuth = (provider) => {
 export function destinations() {
   const from = state.provider;
   const rows = [];
-  const clouds = DEMO ? ['google'] : ['google', ...(microsoftReady() ? ['microsoft'] : [])];
-  for (const provider of clouds) {
+  for (const provider of readyClouds()) {
     if (provider === from) {
       if (DEMO) continue;
-      rows.push({ id: `${provider}:other`, provider, other: true, name: `Another ${companyName(provider)} account`, detail: 'You’ll choose the account in a sign-in window', icon: 'cloud' });
+      rows.push({ id: `${provider}:other`, provider, other: true, name: `Another ${companyName(provider)} account`, detail: 'Pick it when you sign in', icon: 'cloud' });
       continue;
     }
     const auth = freshAuth(provider);
@@ -138,8 +138,11 @@ function labelOf(dest) {
  * Signs in at (or finds, on this device) the place of `row` (from destinations()), and looks at
  * what it holds. Needs a click (a sign-in pop-up, a folder picker). Resolves with the plan the
  * dialog shows: { row, dest, look, there, compare, need, free }, or null if cancelled.
+ * `another`: asks which account, for another one there than it would sign in to by itself (as
+ * another account of the open vault's cloud always does).
  */
-export async function lookThere(row, { signal } = {}) {
+export async function lookThere(row, { signal, another = false } = {}) {
+  const chooseAccount = another || Boolean(row.other);
   const kid = state.master.kid;
   const dest = { provider: row.provider, auth: null, backend: null, where: null };
   if (row.provider === 'local') {
@@ -149,8 +152,8 @@ export async function lookThere(row, { signal } = {}) {
   } else if (DEMO) {
     dest.backend = state.demoBackend;
   } else {
-    let auth = row.other ? null : freshAuth(row.provider);
-    if (!auth) auth = await signInPopup(row.provider, { signal, chooseAccount: Boolean(row.other) });
+    let auth = chooseAccount ? null : freshAuth(row.provider);
+    if (!auth) auth = await signInPopup(row.provider, { signal, chooseAccount });
     if (!auth.driveGranted) throw fail(`Secure Box needs access to ${providerName(row.provider)}. Try again and allow it.`);
     auth.provider = row.provider;
     if (row.provider === state.provider && auth.identity.sub === state.identity?.sub)
@@ -277,7 +280,7 @@ export async function transfer(plan, { mode, replace = false, signal, onStep = (
   if (state.provider !== 'local') await at('from', ensureDrive());
   if (state.moving) throw fail('A move is already under way.');
   const { dest } = plan;
-  const source = { provider: state.provider, backend: state.backend, label: placeOfOpen(), email: state.identity?.email || '', sub: state.identity?.sub || '' };
+  const source = { provider: state.provider, backend: state.backend, email: state.identity?.email || '', sub: state.identity?.sub || '' };
   state.moving = mode === 'copy' ? 'copy' : 'move';
   publish();
   const awake = keepAwake();
@@ -368,7 +371,6 @@ export async function transfer(plan, { mode, replace = false, signal, onStep = (
     const result = {
       mode,
       label: dest.label,
-      from: source.label,
       contents: contentsOf(checked.vault),
       missing: missing.map((f) => f.name),
       leftover: null,
@@ -459,7 +461,7 @@ const copiesMade = (dest) => made.get(dest) || made.set(dest, new Set()).get(des
 export async function dropCopies(plan) {
   const names = [...copiesMade(plan.dest)];
   made.delete(plan.dest);
-  for (const name of names) await plan.dest.backend.trash(name).catch((err) => console.warn('A copy stayed:', err));
+  for (const { err } of await trashCopies(plan.dest.backend, names)) console.warn('A copy stayed:', err);
   await plan.dest.backend.dropIfEmpty?.().catch(() => {}); // on this device, the folders made for it too
 }
 
@@ -469,13 +471,16 @@ export const clearAgain = (leftover) => leftover.retry();
 // ---------------------------------------------------------------------------
 // Reconnecting mid-way, and keeping the screen on
 // ---------------------------------------------------------------------------
-/** A transfer stopped because a sign-in ran out (`err.side`): signs in again there. Needs a click. */
+/**
+ * A transfer stopped because the access to a cloud is over (`err.side`): signs in again there. Needs
+ * a click. When the cloud ended it before its time, the Reconnect dialog first says what that means.
+ */
 export async function reconnect(plan, side) {
-  if (side === 'from') return reconnectNow();
+  if (side === 'from') return accessEndedEarly() ? ensureDrive() : reconnectNow();
   const auth = plan.dest.auth;
   if (!auth) return;
   if (auth.refreshToken) {
-    const fresh = await refreshMicrosoft(state.config.microsoftClientId, auth).catch(() => null);
+    const fresh = await refreshMicrosoft(clientIdOf('microsoft'), auth).catch(() => null);
     if (fresh) return Object.assign(auth, fresh);
   }
   const fresh = await signInPopup(plan.dest.provider, { loginHint: auth.identity.email, expectedSub: auth.identity.sub });

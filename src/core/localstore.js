@@ -4,8 +4,10 @@
  *
  * Where it lives
  *   folder   a folder you choose (Chrome and Edge on computers, Chrome on Android): ordinary
- *            encrypted files you can see, copy or keep in a synced folder. The browser asks once
- *            per visit to allow it.
+ *            encrypted files you can see, copy and back up. The browser asks once per visit to
+ *            allow it. For one device only, and the app says so: when two devices save before
+ *            another app has synced the folder, that app keeps just one of the two vault files,
+ *            or puts the other aside, where the app never reads it.
  *   browser  an experiment, off in production (experiments.js): the browser's private storage
  *            for Secure Box (the "origin private file system"). Works in every modern browser,
  *            phones included, but isn't visible as files, goes away if someone clears this site's
@@ -160,9 +162,32 @@ export async function findLocalVaults({ demo = false } = {}) {
   return found;
 }
 
-/** Asks for access to a remembered folder again; needs a click. */
+/**
+ * The browser's "File editing" setting is off (for this site, for every site, or by an
+ * organization): it then refuses every folder at once, with no window and no question. The words
+ * say "turn it on", as its choices are called differently on Android. `what`: what Secure Box
+ * can't do; `then`: what to do once it's on.
+ */
+const editingOff = (what, then) =>
+  worded(new LocalError('editing-off', ''), `Your browser has “File editing” turned off for this site, so Secure Box can’t ${what}`, `turn it on in the browser’s site settings, then ${then}`);
+
+/** Why the browser's folder window didn't open (`err`, from showDirectoryPicker), in words. */
+export function folderWindowFailed(err) {
+  // For the setting, Chrome has only its general words; its other refusals say why ("File picker already active.").
+  if (err.name === 'NotAllowedError' && /not allowed by the user agent or the platform/i.test(err.message)) return editingOff('use a folder', 'choose a folder');
+  const said = String(err.message || err.name).replace(/^Failed to execute '\w+' on '\w+': /, '').trim().replace(/[.!]\s*$/, '');
+  return worded(new LocalError('folder-window', ''), `Your browser couldn’t open its folder window: “${said}”`, 'choose a folder again');
+}
+
+/**
+ * Asks for access to a remembered folder again; needs a click. Resolves false when you say no, and
+ * throws when the browser refuses without asking ("File editing" is off). It then goes on refusing
+ * that folder, even with the setting on again, until every Secure Box tab was closed.
+ */
 export async function allowFolder(handle) {
-  return (await handle.requestPermission({ mode: 'readwrite' })) === 'granted';
+  const answer = await handle.requestPermission({ mode: 'readwrite' });
+  if (answer === 'denied') throw editingOff(`open “${handle.name}”`, 'close Secure Box and open it again');
+  return answer === 'granted';
 }
 
 export async function forgetFolder(kid, { demo = false } = {}) {
@@ -768,9 +793,9 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
  * Reads what a vault can be restored from: one or more ZIP files (`files`: a File, or a list).
  *   - A Secure Box backup (⋯ → Back up this vault): backup.json, then the key ring, the vault and
  *     its encrypted copies, exactly as stored.
- *   - A vault's folder as Google Drive or OneDrive download it from their own websites (its
- *     “Secure Box” folder, which Google Drive may split over several ZIP files). A vault is the
- *     same in every place, so that's a whole vault too: the way back when Secure Box can't see
+ *   - A vault's folder as Google Drive, OneDrive or Dropbox download it from their own websites
+ *     (whatever it's called there; Google Drive may split it over several ZIP files). A vault is
+ *     the same in every place, so that's a whole vault too: the way back when Secure Box can't see
  *     it there any more, for one because it now connects to that cloud as a different app.
  * Resolves with { from: 'backup' | 'download', manifest: { kid, … }, keyring, vault, blob(name),
  * names() }: blob(name) is the ZIP entry of that encrypted copy (with the file it's in), or null.
@@ -821,10 +846,10 @@ export async function readBackup(files) {
       }
       throw notBackup();
     }
-    if (new Set(rings.map((e) => e.path)).size > 1) throw new LocalError('several', `There’s more than one vault in ${inThose}. Download one vault’s “${VAULT_DIR}” folder at a time.`);
+    if (new Set(rings.map((e) => e.path)).size > 1) throw new LocalError('several', `There’s more than one vault in ${inThose}. Download one vault’s folder at a time.`);
     root = rings[0].path.slice(0, -KEYRING.length);
     if (!entries.some((e) => e.path === `${root}${INDEX}`)) {
-      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. Download the whole “${VAULT_DIR}” folder again.`);
+      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. Download the vault’s whole folder again.`);
     }
   }
   const vault = await readText(entries.find((e) => e.path === `${root}${INDEX}`));

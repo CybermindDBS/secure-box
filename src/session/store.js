@@ -27,7 +27,7 @@ export function createStore(initial) {
 export const state = {
   // Where: the vault that's open, or the one being opened from the Vault tab.
   config: null,
-  provider: null, // 'google' | 'microsoft' | 'local'
+  provider: null, // 'google' | 'microsoft' | 'dropbox' | 'local'
   backend: null,
   auth: null,
   identity: null,
@@ -69,7 +69,8 @@ export const state = {
   revealed: new Set(), // "itemId:field" shown in the clear
   pending: new Map(), // itemId -> what's happening to it ('saving', 'deleting')
   drafts: new Map(), // itemId -> an item saved here that the vault doesn't have yet: being saved, or not saved (passwords.js)
-  device: { busy: '', doing: '', strays: [], protection: '' }, // this device's vault: the bar under the tabs; doing: 'backup' | 'restore' | 'delete'
+  // This device's vault: the bar under the tabs. doing: 'backup' | 'restore' | 'delete'; oneDeviceOk: its one-device note was closed.
+  device: { busy: '', doing: '', strays: [], protection: '', oneDeviceOk: false },
   arriving: 0, // when a vault last appeared (it rises in)
   returnTo: null, // 'tools': unlocking was asked for by the tools, so go back there
 };

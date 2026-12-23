@@ -2,11 +2,11 @@
  * Secure Box service worker: a private, in-browser "server" for encrypted files.
  *
  * Requests to <app>/__unibox/file/<id> are answered by fetching the encrypted bytes (straight
- * from Google Drive or OneDrive with HTTP Range requests, or a piece at a time from the Secure
- * Box page for a vault on this device) and decrypting chunk by chunk as they stream in, so
+ * from Google Drive, OneDrive or Dropbox with HTTP Range requests, or a piece at a time from the
+ * Secure Box page for a vault on this device) and decrypting chunk by chunk as they stream in, so
  * videos can seek and nothing is downloaded in full. Responses are marked no-store and
  * nothing is ever written to Cache Storage, IndexedDB or disk by this worker.
- * File keys and the Drive token are asked from the open Secure Box tab when needed and kept in
+ * File keys and the cloud's token are asked from the open Secure Box tab when needed and kept in
  * memory for a minute (or for as long as a file they're for is still being read). When Secure Box
  * locks they're dropped at once, and whatever is still being decrypted for it (playback, a
  * download, a thumbnail) stops.
@@ -44,12 +44,23 @@ self.addEventListener('message', function (event) {
 });
 
 /**
+ * The open Secure Box windows. A frame inside one is a window to the browser as well (a PDF, or a
+ * download that failed: this worker's own answers), but it never replies.
+ */
+async function boxWindows() {
+  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  return clients.filter(function (c) {
+    return c.frameType !== 'nested';
+  });
+}
+
+/**
  * Tells a window about to lock how many downloads are running, and how many other windows of its
  * session are open: it asks them what they have under way, and is done once all have answered.
  */
 async function answerBusy(asker, port) {
   var session = sessionOf(asker && asker.url);
-  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  var clients = await boxWindows();
   var windows = clients.filter(function (c) {
     return (!asker || c.id !== asker.id) && sessionOf(c.url) === session;
   }).length;
@@ -147,7 +158,7 @@ function downloadsRunning(session) {
  * needs a window for its keys (and, from a vault on this device, for its bytes).
  */
 function announceDownloads() {
-  self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (clients) {
+  boxWindows().then(function (clients) {
     clients.forEach(function (client) {
       var session = sessionOf(client.url);
       var running = 0;
@@ -222,7 +233,7 @@ async function ask(message, clientId, options) {
  */
 async function askWindows(message, clientId, options) {
   var wait = (options && options.wait) || 4000;
-  var clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  var clients = await boxWindows();
   // The asking page first, then focused and visible windows: a frozen background tab answers
   // slowly, and downloads (frame navigations) carry no client id of their own.
   var rank = function (c) {
@@ -336,12 +347,12 @@ async function driveProblem(res) {
     /* not JSON */
   }
   var after = Number(res.headers.get('Retry-After')) || 0;
-  if (res.status === 401) return { status: 401, expired: true, text: 'Google Drive access expired. Reconnect in Secure Box.' };
+  if (res.status === 401) return { status: 401, expired: true, text: 'Google Drive access has ended. Reconnect in Secure Box.' };
   if (res.status === 404) return { status: 404, text: 'This file’s encrypted copy is missing from your Google Drive.' };
   if (reason === 'dailyLimitExceeded') return { status: 503, text: 'Google Drive has paused Secure Box for now. That’s a limit on Secure Box, not on your account. Try again later.' };
   if (res.status === 429 || /rateLimitExceeded/i.test(reason)) return { status: 503, again: true, after: after, text: 'Google Drive is limiting how often Secure Box can use it right now. Try again in a minute.' };
   if (reason === 'cannotDownloadAbusiveFile') return { status: 403, text: 'Google Drive won’t hand over this file: it flagged it as possibly harmful.' };
-  if (res.status === 403 && /^(authError|insufficientPermissions)$/.test(reason)) return { status: 401, expired: true, text: 'Google Drive access expired. Reconnect in Secure Box.' };
+  if (res.status === 403 && /^(authError|insufficientPermissions)$/.test(reason)) return { status: 401, expired: true, text: 'Google Drive access has ended. Reconnect in Secure Box.' };
   if (res.status === 408) return { status: 504, again: true, text: 'Google Drive didn’t answer in time. Try again.' };
   if (res.status >= 500 && res.status !== 501) return { status: 503, again: true, after: after, text: 'Google Drive is having problems on its side. Try again in a few minutes.' };
   // Something Secure Box doesn't know of: Google's own words, quoted as theirs.
@@ -349,10 +360,25 @@ async function driveProblem(res) {
 }
 
 /**
- * Encrypted bytes [start, end] fetched straight from OneDrive in one request, as with Google
- * Drive. info.links lists the addresses to try, best first: { url, token? }. One this browser
- * can't reach, or OneDrive refuses (an address or token that ran out), is dropped for the next;
- * when none is left the page is asked for new ones once, and after that hands the bytes over itself.
+ * Whether a cloud's refusal `res` says the file isn't there: OneDrive answers 404, Dropbox 409 with
+ * the reason in its answer.
+ */
+async function saysMissing(res) {
+  var said = '';
+  if (res.status === 409) {
+    said = await res.text().catch(function () {
+      return '';
+    });
+  } else if (res.body) res.body.cancel().catch(function () {});
+  return res.status === 404 || /"error_summary":\s*"path\/not_found\b/.test(said);
+}
+
+/**
+ * Encrypted bytes [start, end] fetched straight from OneDrive or Dropbox in one request, as with
+ * Google Drive. info.links lists the addresses to try, best first: { url, token?, place? (OneDrive,
+ * unless it says) }. One this browser can't reach, or the cloud refuses (an address or token that
+ * ran out), is dropped for the next; when none is left the page is asked for new ones once, and
+ * after that hands the bytes over itself.
  */
 async function linkBytes(info, start, end, signal) {
   var refreshed = false;
@@ -382,8 +408,7 @@ async function linkBytes(info, start, end, signal) {
       continue;
     }
     if (res.ok) return res.status === 200 ? window_(res.body, start, end - start + 1) : res.body;
-    if (res.body) res.body.cancel().catch(function () {});
-    if (res.status === 404) throw httpError(404, 'This file’s encrypted copy is missing from your OneDrive.');
+    if (await saysMissing(res)) throw httpError(404, 'This file’s encrypted copy is missing from your ' + (link.place || 'OneDrive') + '.');
     info.links.shift();
   }
 }
@@ -451,8 +476,9 @@ function window_(stream, skip, length) {
   });
 }
 
-async function header(info) {
-  if (info.prefix) return;
+/** Reads the file's header, if it isn't known yet; with `anew`, in any case: can the file still be read? */
+async function header(info, anew) {
+  if (info.prefix && !anew) return;
   var reader = new S.Reader(await encrypted(info, 0, S.HEADER - 1));
   var bytes = await reader.read(S.HEADER);
   reader.cancel();
@@ -672,6 +698,19 @@ async function serveZip(event, url) {
     Z.checkPath(entry.path, entry.dir);
   });
   var layout = Z.plan(job.entries);
+  // The first file's header is read before replying: a ZIP that can't be made gets an error reply
+  // that says why, instead of a reply that breaks off (as with a single file, primed() above).
+  var first = job.entries.filter(function (entry) {
+    return !entry.dir && entry.size > 0;
+  })[0];
+  if (first) {
+    try {
+      await header(await describe(first.fileId, answer.clientId), true);
+    } catch (err) {
+      if (err.status !== 404) throw err;
+      throw httpError(404, 'Couldn’t make the ZIP: the encrypted copy of “' + first.path.split('/').pop() + '” is missing.');
+    }
+  }
   // The window that started the download knows every file in it.
   var parts = zipParts(layout, answer.clientId);
   var body = new ReadableStream(

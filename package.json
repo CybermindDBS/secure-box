@@ -2,7 +2,7 @@
   "name": "secure-box",
   "version": "2.0.0",
   "private": true,
-  "description": "Secure Box: an end-to-end encrypted vault for passwords, secrets and files, with tools to encrypt and decrypt files and messages. A static site on Firebase Hosting; everything is stored encrypted in each person's own Google Drive or OneDrive, or only on their device.",
+  "description": "Secure Box: an end-to-end encrypted vault for passwords, secrets and files, with tools to encrypt and decrypt files and messages. A static site on Firebase Hosting; everything is stored encrypted in each person's own Google Drive, OneDrive or Dropbox, or only on their device.",
   "license": "AGPL-3.0-only",
   "author": "CybermindDBS",
   "homepage": "https://github.com/CybermindDBS/secure-box#readme",

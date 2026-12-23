@@ -7,8 +7,10 @@
  * the master password (PBKDF2) unwraps the master key -> the vault is decrypted in this browser.
  */
 import { wipe } from '../core/crypto.js';
+import { cloud } from '../core/clouds.js';
 import { DEMO_PASSWORD, createDemoBackend } from '../core/demo.js';
-import { GoogleError, beginGoogleSignIn, reconnectWithPopup, takeGoogleRedirect } from '../core/google.js';
+import { DropboxError, beginDropboxSignIn, dropboxUnanswered, reconnectDropboxWithPopup, takeDropboxRedirect } from '../core/dropbox.js';
+import { GoogleError, beginGoogleSignIn, isSignInReturn, reconnectWithPopup, takeGoogleRedirect } from '../core/google.js';
 import {
   KeyringError,
   createKeyring,
@@ -30,8 +32,8 @@ import { MicrosoftError, beginMicrosoftSignIn, reconnectMicrosoftWithPopup, take
 import { forgetStreams, startStreaming } from '../core/stream.js';
 import { VaultError, emptyVault, movedNote, parseEnvelope } from '../core/vault.js';
 import { ask, confirmDialog, crossFade, loadPart, reducedMotion, toast } from './bridge.js';
-import { openPage } from './explain.js';
-import { driveFresh, ensureDrive, isDamage, lock, noteActivity, setSyncStatus, startAutoLock } from './cloud.js';
+import { VAULT_IN_BIN, missingVaultText, openPage, reconnectWords } from './explain.js';
+import { driveFresh, ensureDrive, isDamage, listOf, lock, noteActivity, setSyncStatus, startAutoLock, stillInBin } from './cloud.js';
 import { bringOver } from './bringover.js';
 import { allowDeviceAgain, checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, restoreDamagedDevice, showMissingDevice } from './device.js';
 import { files } from './files.js';
@@ -39,7 +41,7 @@ import { copyAndTell, downloadFile } from './io.js';
 import * as memory from './memory.js';
 import { replaceNav } from './nav.js';
 import { leaveUnsavedItems } from './passwords.js';
-import { PROVIDERS, backendFor, cipherFor, clientIdOf, cloudApp, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, microsoftReady, movedTo, placeOfVault, previousClientId, providerName, yourVault } from './places.js';
+import { PROVIDERS, backendFor, binOf, cipherFor, clientIdOf, cloudApp, cloudReady, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, movedTo, placeOfVault, previousClientId, providerName, readyClouds, startOverWords, yourVault } from './places.js';
 import { pref } from './prefs.js';
 import { noteStorage } from './storage.js';
 import { waitingVaultChanged } from './waiting.js';
@@ -74,9 +76,9 @@ export const streamingReady = () => streamingStarted;
 // ===========================================================================
 let deferredSignIn = null; // a background sign-in that waits until the Vault tab is opened
 
-// A sign-in leaves this page for Google's or Microsoft's. Going Back from there brings this page
-// back exactly as it was (the browser's back/forward cache), "Redirecting to Google…" and all,
-// with nothing left to wait for. So the card you left from is noted, and Back returns to it.
+// A sign-in leaves this page for Google's, Microsoft's or Dropbox's. Going Back from there brings
+// this page back exactly as it was (the browser's back/forward cache), "Redirecting to Google…" and
+// all, with nothing left to wait for. So the card you left from is noted, and Back returns to it.
 let beforeSignIn = null;
 
 function noteLeaving(provider) {
@@ -139,15 +141,17 @@ export async function boot() {
   listenToOtherWindows();
   let auth;
   try {
-    if (new URLSearchParams(location.hash.slice(1)).has('state')) {
+    if (isSignInReturn()) {
       state.section = 'vault'; // back from signing in, which started on the Vault tab
       showWorking('Signing in…');
     }
-    auth = (await takeMicrosoftRedirect(state.config.microsoftClientId)) || takeGoogleRedirect(state.config.googleClientId);
+    // Google's comes last: it takes any failure for its own.
+    auth = (await takeDropboxRedirect(clientIdOf('dropbox'))) || (await takeMicrosoftRedirect(clientIdOf('microsoft'))) || takeGoogleRedirect(clientIdOf('google'));
   } catch (err) {
-    // A background sign-in that needs the person (signed out, another account…) just shows the places.
+    // A background sign-in that needs the person (signed out, say) just shows the places. One that
+    // came back for another account than the last says so: at Dropbox you may have just signed in to it.
     if (err?.code === 'registration') showRegistrationProblem(err);
-    else showWelcome(err.silent ? { message: state.lockMessage } : { message: err.message, tone: 'error' });
+    else showWelcome(err.silent ? { message: err.code === 'other-account' ? err.message : state.lockMessage } : { message: err.message, tone: 'error' });
     return;
   }
   // Another unlocked Secure Box window in this browser can hand over its session: no sign-in,
@@ -170,16 +174,17 @@ export async function boot() {
     return;
   }
   state.section = 'vault';
+  notTheUsual = unusualAccount(auth);
   useAuth(auth);
   if (!auth.driveGranted) {
-    const microsoft = auth.provider === 'microsoft';
+    const { name, company, ownFolder } = cloud(auth.provider);
     showError({
-      title: `${providerName()} access is needed`,
-      message: microsoft
-        ? 'Secure Box keeps your encrypted vault and files in its own folder in your OneDrive. Continue with Microsoft again and allow access to that folder.'
-        : 'Secure Box stores your encrypted vault and files in your own Google Drive. Continue with Google again and leave the Drive permission ticked.',
+      title: `${name} access is needed`,
+      message: ownFolder
+        ? `Secure Box keeps your encrypted vault and files in its own folder in your ${name}. Continue with ${company} again and allow access to that folder.`
+        : `Secure Box stores your encrypted vault and files in your own ${name}. Continue with ${company} again and leave the Drive permission ticked.`,
       action: 'signin-consent',
-      actionLabel: `Continue with ${microsoft ? 'Microsoft' : 'Google'}`,
+      actionLabel: `Continue with ${company}`,
     });
     return;
   }
@@ -284,22 +289,51 @@ export function openPlace(provider) {
   return signIn('', provider);
 }
 
-export function signIn(prompt = '', provider = currentProvider()) {
+const SIGN_IN = { google: beginGoogleSignIn, microsoft: beginMicrosoftSignIn, dropbox: beginDropboxSignIn };
+/** Leaves this page for the sign-in page of the cloud `provider`, asking for the account used last here. */
+const goToSignIn = async (provider, options) => SIGN_IN[provider]({ clientId: clientIdOf(provider), loginHint: memory.readHint(provider), ...options });
+
+/**
+ * Dropbox can't be told which account to use: unless it's asked to let you choose, it signs in
+ * whoever is signed in to it in this browser. When that isn't the account this browser used last
+ * there: { email, last }, else null. (To be asked before the new account is remembered.)
+ */
+function unusualAccount(auth) {
+  const last = memory.readHint(auth.provider);
+  if (auth.provider !== 'dropbox' || auth.chosen || !last || last.toLowerCase() === auth.identity.email.toLowerCase()) return null;
+  if (memory.cloudAccountId(auth.provider, last) === auth.identity.sub) return null; // the same one, under a new name
+  return { email: auth.identity.email, last };
+}
+let notTheUsual = null; // the last sign-in here was one of those
+const unusualHere = () => (state.provider === 'dropbox' && notTheUsual?.email === state.identity?.email ? notTheUsual : null);
+
+/** What to know before going on in such an account, where Cancel is a way out ('' for any other). */
+const unusualWords = (unusual) =>
+  unusual ? `You’re signed in to Dropbox as ${unusual.email}, but this browser last used ${unusual.last} there. For that account’s vault, choose Cancel, then open Dropbox again.` : '';
+
+/** Clouds whose next sign-in pop-up asks which account: the last one had no vault, or wasn't the one meant. */
+const askWhich = new Set();
+
+/**
+ * Before signing in to Dropbox again after it ended Secure Box's access before its time: says that
+ * a deleted folder has to be restored first, as the sign-in hides it. Resolves true to go on.
+ */
+const restoredFirst = (provider) => ask('signInAgain', { ...reconnectWords(provider, true, { open: false }), signIn: true }).then(Boolean);
+const mayHaveToRestore = (provider) => provider === 'dropbox' && memory.dropboxEnded();
+
+export async function signIn(prompt = '', provider = currentProvider()) {
   if (DEMO) return openAccount();
   if (provider === 'local') return openDeviceVault();
+  if (mayHaveToRestore(provider) && !(await restoredFirst(provider))) return undefined;
   noteLeaving(provider);
   if (prompt === 'select_account') memory.clearHint(provider);
   memory.rememberProvider(provider);
   state.provider = provider;
   showWorking(`Redirecting to ${companyName(provider)}…`);
-  if (provider === 'microsoft') {
-    return beginMicrosoftSignIn({ clientId: state.config.microsoftClientId, loginHint: memory.readHint('microsoft'), prompt }).catch((err) => {
-      beforeSignIn = null; // it never left
-      showWelcome({ message: err.message, tone: 'error' });
-    });
-  }
-  beginGoogleSignIn({ clientId: state.config.googleClientId, loginHint: memory.readHint('google'), prompt });
-  return undefined;
+  return goToSignIn(provider, { prompt }).catch((err) => {
+    beforeSignIn = null; // it never left
+    showWelcome({ message: err.message, tone: 'error' });
+  });
 }
 
 export function retry() {
@@ -308,13 +342,12 @@ export function retry() {
   return signIn('', currentProvider());
 }
 
-/** The main button of a problem card. */
+/** The main button of a problem card ('signin:dropbox': sign in to that cloud). */
 export function problemAction(action) {
+  if (action.startsWith('signin:')) return signIn('', action.slice('signin:'.length));
   const run = {
     retry: () => retry(),
     reload: () => location.reload(),
-    signin: () => signIn('', 'google'),
-    'signin-microsoft': () => signIn('', 'microsoft'),
     'signin-consent': () => signIn('consent', currentProvider()),
     'device-relocate': () => relocateDevice(),
     'device-allow-again': () => allowDeviceAgain(),
@@ -335,6 +368,7 @@ export function useAuth(auth) {
   state.identity = auth.identity;
   memory.saveHint(auth.identity.email, auth.provider);
   memory.rememberProvider(auth.provider);
+  if (auth.provider === 'dropbox' && auth.expiresAt) memory.dropboxSignedIn(); // (0: another window's, which is over)
   publish();
 }
 
@@ -343,13 +377,20 @@ export function useAuth(auth) {
  * click. `chooseAccount`: the account chooser, for an account other than the one used before;
  * `loginHint`: the account to sign in again (by default the one used last here). `clientId`:
  * through another of Secure Box's connections to that cloud (its previous one, bringover.js);
- * `previous` ({ identity }): the Microsoft account it must be.
+ * `previous` ({ identity }): the Microsoft account it must be; `expectedSub`: the Google or
+ * Dropbox account it must be. `onAnswer`: you're done in the pop-up (cloud.js, reconnectNow).
  */
-export async function signInPopup(provider, { signal, chooseAccount = false, loginHint = memory.readHint(provider), expectedSub, clientId = clientIdOf(provider), previous } = {}) {
+export async function signInPopup(provider, { signal, chooseAccount = askWhich.has(provider), loginHint = memory.readHint(provider), expectedSub, clientId = clientIdOf(provider), previous, onAnswer } = {}) {
+  if (mayHaveToRestore(provider) && !(await restoredFirst(provider))) throw new DropboxError('cancelled', 'Cancelled.');
   const prompt = chooseAccount ? 'select_account' : '';
-  const hint = chooseAccount ? '' : loginHint;
-  if (provider === 'microsoft') return reconnectMicrosoftWithPopup({ clientId, loginHint: hint, prompt, signal, previous });
-  return { ...(await reconnectWithPopup({ clientId, loginHint: hint, expectedSub, prompt, signal })), provider: 'google' };
+  const asked = { clientId, loginHint: chooseAccount ? '' : loginHint, prompt, signal, onAnswer };
+  const auth =
+    provider === 'microsoft'
+      ? await reconnectMicrosoftWithPopup({ ...asked, previous })
+      : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...asked, expectedSub });
+  askWhich.delete(provider);
+  if (provider === 'dropbox') memory.dropboxSignedIn();
+  return { ...auth, provider };
 }
 
 // ===========================================================================
@@ -362,7 +403,7 @@ export async function openAccount() {
     state.keyringDoc = state.loaded.keyring ? await readKeyring() : null;
     if (state.keyringDoc === DAMAGED) {
       state.keyringDoc = null;
-      return (await loadPart(() => import('./damaged.js'))).restoreKeyring();
+      return await (await loadPart(() => import('./damaged.js'))).restoreKeyring();
     }
     const note = state.loaded.vault && movedNote(state.loaded.vault.text);
     // The vault moved away from here (from another device, say): where it went, and the way there.
@@ -383,7 +424,7 @@ export async function openAccount() {
       showStart();
     }
     // Nothing here while Secure Box moves over from its previous connection to this cloud (a new
-    // Google project or Microsoft app sees nothing the old one made): the vault can be there.
+    // Google project, Microsoft or Dropbox app sees nothing the old one made): the vault can be there.
     else if (!state.keyringDoc && previousClientId(state.provider)) showPanel('vault-missing', { kind: 'previous', had: memory.hadCloudVault(state.provider, state.identity?.email) });
     // Nothing here, and this browser last opened a vault here as another app: it's still there,
     // out of this app's sight, and the cloud's own download is the way back.
@@ -391,7 +432,7 @@ export async function openAccount() {
       showPanel('vault-missing', { kind: 'app' });
     }
     // Nothing here, but this account had a vault: it was deleted outside Secure Box.
-    else if (!state.keyringDoc && memory.hadCloudVault(state.provider, state.identity?.email)) showPanel('vault-missing', { kind: 'cloud' });
+    else if (!state.keyringDoc && memory.hadCloudVault(state.provider, state.identity?.email)) showPanel('vault-missing', { kind: 'cloud', inBin: await stillInBin(state.backend) });
     else if (!state.keyringDoc) showStart();
     else showUnlock();
   } catch (err) {
@@ -437,7 +478,7 @@ export function startOverInCloud() {
 
 export function showUnlock(error = '') {
   recoveryText = ''; // a recovery key read from a kit, if Forgot master password was left unused
-  showPanel('unlock', { error, status: state.lockMessage, demoPassword: DEMO ? DEMO_PASSWORD : '' });
+  showPanel('unlock', { error, status: state.lockMessage, unusual: unusualHere(), demoPassword: DEMO ? DEMO_PASSWORD : '' });
   state.lockMessage = '';
 }
 
@@ -554,8 +595,9 @@ export function showStart() {
   const known = knownVaultsElsewhere(here);
   showPanel('start', {
     title: here === 'local' ? 'No vault on this device yet' : `No vault in your ${providerName(here)} yet`,
-    hint: known.length ? `You’ve used Secure Box with ${known.join(' and ')} in this browser. To keep that master password, choose “No, I already have one”.` : '',
+    hint: known.length ? `You’ve used Secure Box with ${listOf(known)} in this browser. To keep that master password, choose “No, I already have one”.` : '',
     suggested: known.length > 0,
+    unusual: unusualHere(),
   });
 }
 
@@ -571,7 +613,7 @@ let adoptAbort = null; // cancels a sign-in pop-up that's still open
 export async function showAdopt() {
   state.adoptDoc = null;
   const here = currentProvider();
-  const sources = PROVIDERS.filter((p) => p !== here && p !== 'local' && (p !== 'microsoft' || microsoftReady()) && !DEMO);
+  const sources = DEMO ? [] : readyClouds().filter((p) => p !== here);
   showPanel('adopt', {
     step: 'source',
     intro: `Your new ${placeOfVault(here)} starts empty, and opens with the same master password and Emergency Kit as your other vaults.`,
@@ -595,11 +637,11 @@ function adoptProblem(err, place) {
   if (err?.code === 'popup-blocked') return err.message;
   if (err?.code === 'other-version') return `${err.message} Go back and choose “Yes, it’s my first” to start afresh.`;
   if (err?.code === 'bad-keyring') return `The key ring in ${place} is damaged. Bring it another way, for example from a key ring backup.`;
-  if (err instanceof GoogleError || err instanceof MicrosoftError) return `${place} said: ${err.message}`;
+  if (cloudOf(err)) return `${place} said: ${err.message}`;
   return err?.message || String(err);
 }
 
-/** Fetches the key ring of the vault in `from` ('google', 'microsoft' or 'local'). */
+/** Fetches the key ring of the vault in `from` (a cloud, or 'local'). */
 export async function adoptFrom(from) {
   const place = from === 'local' ? 'this device' : providerName(from);
   setGateError('');
@@ -618,14 +660,17 @@ export async function adoptFrom(from) {
       found = pick.where === 'folder' ? `The key ring of your vault in ${folderPath(pick.name)}` : 'The key ring of your vault in this browser';
     } else {
       adoptWaiting(`Sign in with ${companyName(from)} in the pop-up window…`, true);
-      const auth = await signInPopup(from, { signal: adoptAbort.signal });
+      const auth = await signInPopup(from, { signal: adoptAbort.signal, onAnswer: () => adoptWaiting('Signing in…', true) });
       if (!auth.driveGranted) throw new Error(`Secure Box needs access to ${place}. Try again, and allow it when ${companyName(from)} asks.`);
       auth.provider = from;
       state.auths = { ...state.auths, [from]: auth }; // switching to that vault later needs no new sign-in
       memory.saveHint(auth.identity.email, from);
       adoptWaiting(`Fetching the key ring from ${place}…`);
       text = (await backendFor(auth).load()).keyring;
-      if (!text) throw new Error(`There’s no Secure Box vault in ${place} for ${auth.identity.email}. If yours is in another ${companyName(from)} account, try again and choose that one.`);
+      if (!text) {
+        askWhich.add(from);
+        throw new Error(`There’s no Secure Box vault in ${place} for ${auth.identity.email}. If yours is in another ${companyName(from)} account, try again and sign in with that one.`);
+      }
       found = `The key ring of your ${place} vault (${auth.identity.email})`;
     }
     state.adoptDoc = parseKeyring(text);
@@ -758,7 +803,13 @@ export async function recover({ key, password, confirm }) {
 /** Where a problem with Secure Box itself is reported. */
 const REPORT_PROBLEM = 'https://github.com/CybermindDBS/secure-box/issues/new';
 
-/** A sign-in that failed because of Secure Box's own registration at Google or Microsoft: what happened, and Report the problem. */
+/** The cloud a failure came from ('google', 'microsoft', 'dropbox'), or '' for anything else. */
+const cloudOf = (err) => (err instanceof GoogleError ? 'google' : err instanceof MicrosoftError ? 'microsoft' : err instanceof DropboxError ? 'dropbox' : '');
+
+/**
+ * A sign-in that failed because of Secure Box's own registration at Google, Microsoft or Dropbox:
+ * what happened, and Report the problem.
+ */
 export function showRegistrationProblem(err) {
   showError({ title: err.title, message: err.body, action: 'report', actionLabel: 'Report the problem' });
 }
@@ -769,12 +820,12 @@ export function showRegistrationProblem(err) {
  */
 export function handleError(err, { title = 'Can’t open your vault right now' } = {}) {
   console.error(err);
-  if (err instanceof MicrosoftError || err instanceof GoogleError) {
-    const microsoft = err instanceof MicrosoftError;
-    const company = microsoft ? 'Microsoft' : 'Google';
-    if (err.code === 'expired') return showError({ title: 'Please sign in again', message: err.message, action: microsoft ? 'signin-microsoft' : 'signin', actionLabel: `Continue with ${company}` });
+  const from = cloudOf(err);
+  if (from) {
+    const { name, company } = cloud(from);
+    if (err.code === 'expired') return showError({ title: 'Please sign in again', message: err.message, action: `signin:${from}`, actionLabel: `Continue with ${company}` });
     // Its folder wasn't allowed when signing in: signing in again asks for it.
-    if (err.code === 'drive-scope') return showError({ title: `${microsoft ? 'OneDrive' : 'Google Drive'} access is needed`, message: err.message, action: 'signin-consent', actionLabel: `Continue with ${company}` });
+    if (err.code === 'drive-scope') return showError({ title: `${name} access is needed`, message: err.message, action: 'signin-consent', actionLabel: `Continue with ${company}` });
     if (err.code === 'registration') return showRegistrationProblem(err);
     if (err.code === 'drive-disabled') return showError({ title: 'Turn on the Google Drive API', message: err.message });
     // Whatever else: why, what to do (core/failure.js), and that nothing happened to the vault.
@@ -784,11 +835,7 @@ export function handleError(err, { title = 'Can’t open your vault right now' }
   if (err instanceof LocalError && err.code === 'permission' && isDevice()) return showError({ title, message: err.message, action: 'device-allow-again', actionLabel: 'Allow it again' });
   if (err instanceof LocalError && err.why) return showError({ title, message: `${err.message}${err.unchanged ? ' Your vault on the disk wasn’t changed.' : ''}` });
   if ((err instanceof KeyringError || err instanceof VaultError) && err.code === 'other-version') {
-    const startOver = isDevice()
-      ? 'You can delete it below and start over.'
-      : state.provider === 'microsoft'
-        ? 'To start over, delete what’s in “Apps/Secure Box” in your OneDrive, then reload this page.'
-        : 'To start over, move the “Secure Box” folder in your Google Drive to the bin, then reload this page.';
+    const startOver = isDevice() ? 'You can delete it below and start over.' : startOverWords(state.provider, 'reload this page');
     return showError({ title: 'This vault is from another version', message: `${err.message} ${startOver}`, deletable: isDevice() });
   }
   if ((err instanceof KeyringError || err instanceof VaultError) && err.code === 'newer-version') {
@@ -823,7 +870,7 @@ export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }
   state.masters = new Map([[master.kid, { master, keyringDoc: state.keyringDoc }]]);
   state.kids = { ...state.kids, [state.provider]: master.kid };
   if (isDevice()) memory.rememberDeviceChoice({ kid: master.kid, where: state.backend.where });
-  else memory.rememberCloudVault(state.provider, state.identity?.email, master.kid, cloudApp(state.provider));
+  else memory.rememberCloudVault(state.provider, state.identity, master.kid, cloudApp(state.provider));
   memory.rememberProvider(state.provider);
   // The tab: back to the tools if they asked for the unlock (or you were there), else the
   // vault's tab you used last.
@@ -865,6 +912,7 @@ function switchStepText(provider, step) {
   return (
     {
       signin: `Sign in with ${companyName(provider)} in the pop-up window`,
+      signedin: 'Signing in…',
       find: 'Looking for your vault on this device…',
       load: provider === 'local' ? 'Reading your encrypted vault…' : `Fetching your encrypted vault from ${providerName(provider)}…`,
       decrypt: 'Decrypting it with your master key…',
@@ -906,6 +954,64 @@ async function returnToOpenVault() {
 }
 
 /**
+ * Switching to a place with no vault in it: whether to make a new, empty one there, once it's said
+ * what became of the one that was there (as the cards at sign-in say it). `doc`: its key ring is
+ * there without it; `note`: it moved away; `unusual`: signed in as someone else than usual.
+ */
+async function askForNewVault(provider, { backend, email, doc, note, unusual }) {
+  const { name, company } = cloud(provider);
+  const place = DEMO ? 'the demo vault' : providerName(provider);
+  const isNew = `${DEMO ? 'demo' : place} vault starts empty and opens with your current master password and Emergency Kit.`;
+  const about = unusualWords(unusual);
+  const question = (title, message, choice) =>
+    ask('choose', { title, message: message.filter(Boolean).join(' '), cancelLabel: unusual ? 'Cancel' : 'Not now', stack: true, choices: [{ id: 'new', label: 'Set up a new vault', ...choice }] }).then(Boolean);
+
+  if (doc) {
+    const from = provider === 'local' ? 'this device' : `your ${place}`;
+    return question(
+      'Vault file not found',
+      [`Your key ring is fine, but Secure Box Vault.json is missing from ${from}. Restore it from ${binOf(provider)} and open it again — or start over with an empty vault.`, about],
+      { label: 'Start a new, empty vault' },
+    );
+  }
+  const known = !note && !DEMO && provider !== 'local' && memory.hadCloudVault(provider, email);
+  // Secure Box connects to this cloud as another app than the one that made the vault (openAccount).
+  if (!note && (previousClientId(provider) || (known && ![cloudApp(provider), ''].includes(memory.cloudVaultApp(provider, email))))) {
+    return question(known ? `Secure Box can’t see your vault in ${name}` : 'Had a vault here before?', [
+      `Secure Box now connects to ${name} as a new app, which doesn’t see what the old one made. ${known ? 'Your vault is still there' : `If you had a vault in this ${company} account, it’s still there`}: to bring it over, lock this vault, then open ${name}.`,
+      about,
+    ]);
+  }
+  if (known) {
+    const listed = await stillInBin(backend);
+    const canComeBack = listed && Boolean(cloud(provider).ownFolder);
+    return question(`Your vault isn’t in your ${name} any more`, [missingVaultText(provider, listed, 'open it again'), about, `A new ${isNew}`], { primary: !canComeBack });
+  }
+  return confirmDialog({
+    title: note ? `Your vault isn’t in ${place} any more` : `Set up ${providerName(provider)}?`,
+    message: [
+      note ? `It was ${movedTo(note, provider)}.` : '',
+      about,
+      provider === 'local'
+        ? 'Your vault on this device starts empty and opens with your current master password and Emergency Kit. Nothing in it is uploaded.'
+        : `${note ? 'A new' : 'Your new'} ${isNew}`,
+    ].filter(Boolean).join(' '),
+    confirmLabel: note ? 'Set up a new vault' : 'Set it up',
+    cancelLabel: note && !unusual ? 'Not now' : undefined,
+  });
+}
+
+/**
+ * Another vault didn't open. When it's the browser that won't open a folder, there's more to read;
+ * with "File editing" off, it stays until pressed, as the way on is in the browser's settings.
+ */
+function tellNotOpened(err) {
+  if (err?.code === 'editing-off') return toast('Couldn’t open this device', 'error', { detail: err.message, button: 'Got it' });
+  if (err?.code === 'folder-window') return toast('Couldn’t open this device', 'error', { detail: err.message });
+  return toast(err?.message || 'Couldn’t open that vault.', 'error');
+}
+
+/**
  * Opens another vault without locking: the master key stays in memory, so a vault with the same
  * key opens without a password, and a place without a vault gets one, with the same password.
  */
@@ -935,6 +1041,15 @@ export async function switchVault(provider) {
     // (once you say so), or the open vault stays.
     if (!(await leaveUnsavedItems())) return;
     let auth = null;
+    let unusual = null; // Dropbox signed in another account than the one used here last
+    const kidThere = state.kids[provider];
+    // Not that account, then: the next sign-in asks which one.
+    const leaveUnusual = () => {
+      if (!unusual) return;
+      memory.saveHint(unusual.last, provider);
+      state.kids = { ...state.kids, [provider]: kidThere };
+      askWhich.add(provider);
+    };
     if (provider === 'local') {
       setSwitchStep('find');
       backend = await deviceBackendForSession();
@@ -945,7 +1060,8 @@ export async function switchVault(provider) {
       auth = state.auths[provider];
       if (!auth || auth.expiresAt - Date.now() < 2 * 60_000) {
         setSwitchStep('signin');
-        auth = await signInPopup(provider);
+        auth = await signInPopup(provider, { onAnswer: () => setSwitchStep('signedin') });
+        unusual = unusualAccount(auth);
       }
       if (!auth.driveGranted) throw new Error(`Secure Box needs access to ${providerName(provider)}. Try again and allow it.`);
       auth.provider = provider;
@@ -953,19 +1069,25 @@ export async function switchVault(provider) {
       backend = backendFor(auth);
     }
     setSwitchStep('load');
-    const loaded = await backend.load();
-    let doc = loaded.keyring ? parseKeyring(loaded.keyring) : null;
+    let loaded = await backend.load();
+    if (loaded.inBin) {
+      if (!(await ask('choose', { title: VAULT_IN_BIN.title, message: VAULT_IN_BIN.text, choices: [{ id: 'restore', label: 'Restore it', primary: true }] }))) return;
+      await backend.restoreFromBin();
+      loaded = await backend.load();
+    }
     // The vault that was here moved away: a new one can take its place (backend.create clears the note).
     const note = loaded.vault && movedNote(loaded.vault.text);
-    if (note) loaded.vault = null;
+    if (note) loaded = { keyring: null, vault: null };
+    let doc = loaded.keyring ? parseKeyring(loaded.keyring) : null;
     if (!doc && loaded.vault) {
       // Every vault keeps its key ring beside it, so this one's was deleted.
       throw new Error(
         provider === 'local'
           ? 'The vault on this device is missing its key ring file (Secure Box Key Ring.json).'
-          : `Your ${providerName(provider)} vault is missing its key ring file. Restore “Secure Box Key Ring.json” from the bin there, then try again.`,
+          : `Your ${providerName(provider)} vault is missing its key ring file. Restore “Secure Box Key Ring.json” from ${cloud(provider).theBin}, then try again.`,
       );
     }
+    if (!loaded.vault && !(await askForNewVault(provider, { backend, email: auth?.identity.email, doc, note, unusual }))) return leaveUnusual();
     // The key rings this session has open: the open vault's, and any other unlocked since.
     state.masters.set(state.master.kid, { master: state.master, keyringDoc: state.keyringDoc });
     let entry = state.masters.get(state.master.kid);
@@ -976,7 +1098,8 @@ export async function switchVault(provider) {
         entry = state.masters.get(doc.kid);
         if (!entry) {
           setSwitchStep('own');
-          const master = await askOwnPassword(doc, provider);
+          const master = await askOwnPassword(doc, provider, unusualWords(unusual));
+          if (!master) leaveUnusual();
           if (!master || !state.unlocked) return;
           await verifyRevision(doc, master);
           entry = { master, keyringDoc: doc };
@@ -988,19 +1111,7 @@ export async function switchVault(provider) {
     let vault;
     let rev;
     if (!doc) {
-      // Nothing there yet: set up a vault with the same master password.
-      const ok = await confirmDialog({
-        title: note ? `Your vault isn’t in ${DEMO ? 'the demo vault' : providerName(provider)} any more` : `Set up ${providerName(provider)}?`,
-        message: [
-          note ? `It was ${movedTo(note, provider)}.` : '',
-          provider === 'local'
-            ? 'Your vault on this device starts empty and opens with your current master password and Emergency Kit. Nothing in it is uploaded.'
-            : `${note ? 'A new' : 'Your new'} ${DEMO ? 'demo' : providerName(provider)} vault starts empty and opens with your current master password and Emergency Kit.`,
-        ].filter(Boolean).join(' '),
-        confirmLabel: note ? 'Set up a new vault' : 'Set it up',
-        cancelLabel: note ? 'Not now' : undefined,
-      });
-      if (!ok) return;
+      // Nothing there: a vault with the same master password.
       setSwitchStep('create');
       await freshenOpenKeyring();
       vault = emptyVault();
@@ -1033,12 +1144,19 @@ export async function switchVault(provider) {
     console.error(err);
     if (provider === 'local' && err?.code === 'gone') goneHere = Object.assign(err, { kid: err.kid || backend?.kid || '', where: err.where || backend?.where || 'browser' });
     else if (err?.code === 'popup-closed') toast(`The ${companyName(provider)} sign-in window was closed. ${yourVault(state.provider).replace(/^y/, 'Y')} stays open.`);
-    else if (err?.code !== 'cancelled') toast(err.message || 'Couldn’t open that vault.', 'error');
+    else if (err?.code === 'expired') toast(`${providerName(provider)} access has ended`, 'error', { detail: 'Open that vault again to sign in.' });
+    else if (err?.code !== 'cancelled') tellNotOpened(err);
   } finally {
     if (!opened) await returnToOpenVault();
   }
-  // Asked once the open vault is back in view: the ways on, then this device's vault opens.
-  if (goneHere && (await deviceVaultGone(goneHere).catch((err) => toast(err.message, 'error')))) await switchVault('local');
+  if (!goneHere) return;
+  // Asked once the open vault is back in view: the ways on, then this device's vault opens. When the
+  // way chosen fails (a folder without a vault, say), they're asked again, unless no folder can be used.
+  const again = await deviceVaultGone(goneHere).catch((err) => {
+    tellNotOpened(err);
+    return err?.code !== 'editing-off';
+  });
+  if (again) await switchVault('local');
 }
 
 /** Makes another vault the open one, without a reload. `master` is its master key. */
@@ -1059,7 +1177,7 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
   state.revealed = new Set();
   memory.rememberProvider(provider);
   if (provider === 'local') memory.rememberDeviceChoice({ kid: master.kid, where: backend.where });
-  else memory.rememberCloudVault(provider, state.identity?.email, master.kid, cloudApp(provider));
+  else memory.rememberCloudVault(provider, state.identity, master.kid, cloudApp(provider));
   forgetStreams();
   files.reset();
   files.clearTransfers();
@@ -1073,9 +1191,10 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
 }
 
 /** A vault with its own key ring: its master password (or recovery key), asked in place. Null if cancelled. */
-function askOwnPassword(doc, provider) {
+function askOwnPassword(doc, provider, note = '') {
   return ask('ownKey', {
     doc,
+    note,
     text: `Your ${placeOfVault(provider)} has its own key ring, so the master password you unlocked with doesn’t open it, even if it’s the same words. Enter the master password you use for it.`,
   });
 }
@@ -1259,7 +1378,7 @@ export async function joinOtherWindow(ownAuth = null) {
 function silentSignInAllowed() {
   const provider = memory.lastProvider();
   if (DEMO || !provider || provider === 'local' || !memory.readHint(provider)) return false;
-  if (provider === 'microsoft' && !microsoftReady()) return false;
+  if (!cloudReady(provider) || (provider === 'dropbox' && (dropboxUnanswered() || memory.dropboxNeedsYou()))) return false;
   return Date.now() - memory.lastSilentSignIn() > 20_000;
 }
 
@@ -1268,15 +1387,12 @@ function silentSignIn(reason) {
   if (reason) memory.setLockReason(reason); // still explain the lock after the round trip
   const provider = memory.lastProvider() || 'google';
   noteLeaving(provider);
+  if (provider === 'dropbox') memory.noteAskedDropbox();
   state.provider = provider;
   showWorking(`Signing in with ${companyName(provider)}…`);
-  if (provider === 'microsoft') {
-    beginMicrosoftSignIn({ clientId: state.config.microsoftClientId, loginHint: memory.readHint('microsoft'), silent: true }).catch(() => {
-      beforeSignIn = null; // it never left
-      showWelcome();
-    });
-    return;
-  }
-  beginGoogleSignIn({ clientId: state.config.googleClientId, loginHint: memory.readHint('google'), silent: true });
+  goToSignIn(provider, { silent: true }).catch(() => {
+    beforeSignIn = null; // it never left
+    showWelcome();
+  });
 }
 

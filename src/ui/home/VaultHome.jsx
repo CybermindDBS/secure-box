@@ -1,12 +1,15 @@
 import { useId, useState } from 'react';
+import { cloud } from '../../core/clouds.js';
 import { localSupport } from '../../core/localstore.js';
 import { BROWSER_VAULT } from '../../experiments.js';
-import { FOLDER_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
+import { FOLDER_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, placesForSeveral, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
 import { formatDate, pickFile } from '../../session/io.js';
 import { deviceChoice } from '../../session/memory.js';
 import { setSection } from '../../session/nav.js';
 import { bringOver } from '../../session/bringover.js';
-import { companyName, currentProvider, placeDetail, placeRows, providerName } from '../../session/places.js';
+import { VAULT_IN_BIN, missingVaultText } from '../../session/explain.js';
+import { listOf } from '../../session/cloud.js';
+import { binOf, companyName, currentProvider, placeDetail, placeRows, providerName, readyClouds } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
 import {
   adoptChange,
@@ -34,6 +37,7 @@ import {
   unlock,
 } from '../../session/vaults.js';
 import { DeviceWhereChoice, KitSaver } from '../dialogs/DialogHost.jsx';
+import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput, StrengthMeter, TextInput } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { useAction, useSession } from '../hooks.js';
@@ -75,13 +79,30 @@ function PlaceChip() {
       </span>
       <span className="place-chip-text">
         <strong>{name}</strong>
-        {detail ? <small>{detail}</small> : null}
+        {detail ? (
+          <small>
+            <WithAddress text={detail} />
+          </small>
+        ) : null}
       </span>
       {!DEMO ? (
         <button type="button" className="link-btn place-chip-change" onClick={() => run(showWelcome)}>
           Change
         </button>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * Dropbox signed in another account than the one used here last (vaults.js, unusualAccount): says
+ * so, with a way to the other.
+ */
+function UnusualAccount({ unusual }) {
+  return (
+    <div className="home-message">
+      <WithAddress text={`You’re signed in to Dropbox as ${unusual.email}, but this browser last used ${unusual.last} there. For that account’s vault, sign in with it instead.`} />
+      <Link onClick={() => signIn('select_account', 'dropbox')}>Use a different Dropbox account</Link>
     </div>
   );
 }
@@ -105,7 +126,9 @@ export function PlaceRow({ icon, name, sub, onClick, last = false, disabled = fa
         <button type="button" className="place-row-open" onClick={onClick} disabled={disabled || busy} aria-label={last && !DEMO ? `${name}, last used` : undefined} aria-describedby={subId}>
           {name}
         </button>
-        <small id={subId}>{sub}</small>
+        <small id={subId}>
+          <WithAddress text={sub} />
+        </small>
         {other ? (
           <button type="button" className="link-btn place-row-other" onClick={other.onClick} aria-label={other.aria}>
             {other.label}
@@ -182,6 +205,7 @@ function Unlock({ gate }) {
           {gate.status}
         </p>
       ) : null}
+      {gate.unusual ? <UnusualAccount unusual={gate.unusual} /> : null}
       <PasswordInput
         id="unlock-password"
         label="Master password"
@@ -219,6 +243,7 @@ function Start({ gate }) {
   return (
     <>
       <h2 className="home-title">{gate.title}</h2>
+      {gate.unusual ? <UnusualAccount unusual={gate.unusual} /> : null}
       <p className="panel-text">Is this your first Secure Box vault?</p>
       <div className="choice-list">
         <button type="button" className="choice" onClick={() => run(showCreate)}>
@@ -256,7 +281,7 @@ function Create({ gate }) {
       <PasswordInput id="create-password" label="Master password" value={password} onChange={setPassword} autoFocus disabled={busy} />
       <StrengthMeter password={password} />
       <PasswordInput id="create-confirm" label="Repeat it" value={confirm} onChange={setConfirm} onEnter={go} disabled={busy} reveal={false} />
-      <p className="panel-hint">Use 12+ characters: a short sentence only you would think of works well. Make it different from your Google or Microsoft password, and don’t save it in your browser or online account.</p>
+      <p className="panel-hint">Use 12+ characters: a short sentence only you would think of works well. Make it different from your {listOf(readyClouds().map(companyName), 'or')} password, and don’t save it in your browser or online account.</p>
       <FormError error={gate.error} />
       <button type="button" className={`btn btn-primary btn-block${busy ? ' is-busy' : ''}`} disabled={busy} onClick={() => go()}>
         <span className="btn-spinner" aria-hidden="true" />
@@ -430,7 +455,12 @@ function DeviceNew({ gate }) {
       {BROWSER_VAULT && gate.browserOk && gate.folderOk ? (
         <DeviceWhereChoice where={where} onChange={setWhere} />
       ) : gate.folderOk ? (
-        <p className="panel-hint">It’s kept in a folder you choose, as ordinary encrypted files you can see, copy and back up. {FOLDER_HINT}</p>
+        <>
+          <p className="panel-text">
+            <strong>Use it on one device only.</strong> To use your vault on several, choose {placesForSeveral()} instead. If another app syncs its files, changes saved on two devices can go missing.
+          </p>
+          <p className="panel-hint">It’s kept in a folder you choose, as ordinary encrypted files you can see, copy and back up. {FOLDER_HINT}</p>
+        </>
       ) : BROWSER_VAULT ? (
         <p className="panel-hint">It’s kept in this browser’s private storage. Clearing this site’s data in the browser deletes it.</p>
       ) : null}
@@ -489,6 +519,7 @@ function Problem({ gate }) {
         <h2 className="home-title">{gate.title}</h2>
       </div>
       <p className="panel-text">{gate.message}</p>
+      <FormError error={gate.error} />
       <Go action={() => problemAction(gate.action)}>{gate.actionLabel}</Go>
       <div className="home-links">
         {gate.forgettable ? <Link onClick={forgetGoneDevice}>Forget it</Link> : null}
@@ -514,7 +545,7 @@ function MissingKeyring() {
         <h2 className="home-title">Key ring not found</h2>
       </div>
       <p className="panel-text">
-        Your vault is in {providerName(provider)}, but its key ring file (<span className="mono">Secure Box Key Ring.json</span>) is missing. Restore it from the trash (recycle bin) in {providerName(provider)}, then try again.
+        Your vault is in {providerName(provider)}, but its key ring file (<span className="mono">Secure Box Key Ring.json</span>) is missing. Restore it from {binOf(provider)}, then try again.
       </p>
       <Go action={retry}>Try again</Go>
       <div className="home-links">
@@ -536,7 +567,7 @@ function MissingVault() {
         <h2 className="home-title">Vault file not found</h2>
       </div>
       <p className="panel-text">
-        Your key ring is fine, but <span className="mono">Secure Box Vault.json</span> is missing from {provider === 'local' ? 'this device' : `your ${providerName(provider)}`}. Restore it from the trash (recycle bin) there and try again — or start over with an empty vault.
+        Your key ring is fine, but <span className="mono">Secure Box Vault.json</span> is missing from {provider === 'local' ? 'this device' : `your ${providerName(provider)}`}. Restore it from {binOf(provider)} and try again — or start over with an empty vault.
       </p>
       <div className="btn-stack">
         <Go action={retry}>Try again</Go>
@@ -607,8 +638,8 @@ function VaultMissing({ gate }) {
   if (gate.kind === 'bin') {
     return (
       <>
-        {head('Your vault is in the bin')}
-        <p className="panel-text">The Secure Box folder in your Google Drive was moved to the bin. Take it out to open your vault: everything in it comes back as it was.</p>
+        {head(VAULT_IN_BIN.title)}
+        <p className="panel-text">{VAULT_IN_BIN.text}</p>
         <Go action={restoreFromBin}>Restore it</Go>
         <div className="home-links">
           {otherAccount}
@@ -618,9 +649,8 @@ function VaultMissing({ gate }) {
     );
   }
   // Secure Box now connects to this cloud as a new app, which can't see what the old one made.
-  const name = providerName(provider);
-  const onedrive = provider === 'microsoft';
-  const sees = `${name} shows an app only ${onedrive ? 'its own folder' : 'the files it made itself'}`;
+  const { name, ownFolder } = cloud(provider);
+  const sees = `${name} shows an app only ${ownFolder ? 'its own folder' : 'the files it made itself'}`;
   if (gate.kind === 'previous') {
     return (
       <>
@@ -655,15 +685,15 @@ function VaultMissing({ gate }) {
         ) : null}
         <p className="panel-text">
           Your vault is still in your {name}
-          {onedrive ? ', in Apps › Secure Box' : ', in its “Secure Box” folder'}. But Secure Box now connects to {name} as a different app, and {sees}. To bring your vault back:
+          {ownFolder ? `, in Apps › ${ownFolder}` : ', in its “Secure Box” folder'}. But Secure Box now connects to {name} as a different app, and {sees}. To bring your vault back:
         </p>
         <ol className="local-steps">
           <li>
-            {onedrive
-              ? 'On onedrive.com, open Apps, select the “Secure Box” folder with your vault, and choose Download.'
+            {ownFolder
+              ? `On ${provider === 'dropbox' ? 'dropbox.com' : 'onedrive.com'}, open Apps, select the “${ownFolder}” folder with your vault, and choose Download.`
               : 'On drive.google.com, right-click the “Secure Box” folder and choose Download. Google may split it into several ZIP files.'}
           </li>
-          <li>Choose Restore from the download below, and pick {onedrive ? 'the ZIP file' : 'all the ZIP files'}.</li>
+          <li>Choose Restore from the download below, and pick {ownFolder ? 'the ZIP file' : 'all the ZIP files'}.</li>
           <li>Unlock your vault, then use ⋯ → Move or copy this vault… to put it back in your {name}.</li>
         </ol>
         <div className="btn-stack">
@@ -687,15 +717,14 @@ function VaultMissing({ gate }) {
   if (gate.kind === 'cloud') {
     return (
       <>
-        {head(`Your vault isn’t in your ${providerName(provider)} any more`)}
+        {head(`Your vault isn’t in your ${name} any more`)}
         <p className="panel-text">
-          {onedrive
-            ? 'Secure Box can’t find its folder (Apps › Secure Box) in your OneDrive. If it was deleted by mistake, restore it from the OneDrive recycle bin, then try again. If it’s gone for good, start a new vault here.'
-            : 'Secure Box can’t find its folder in your Google Drive, not even in the bin, so it was deleted for good. If your vault is in another Google account, use that one. Otherwise, start a new vault here.'}
+          {missingVaultText(provider, gate.inBin, 'try again')}{' '}
+          {ownFolder && gate.inBin ? 'If it’s gone for good, start a new vault here.' : `If your vault is in another ${companyName(provider)} account, use that one. Otherwise, start a new vault here.`}
         </p>
         <div className="btn-stack">
-          {onedrive ? <Go action={retry}>Try again</Go> : null}
-          <Go action={startOverInCloud} kind={onedrive ? 'ghost' : 'primary'}>
+          {ownFolder ? <Go action={retry}>Try again</Go> : null}
+          <Go action={startOverInCloud} kind={ownFolder ? 'ghost' : 'primary'}>
             Start a new vault
           </Go>
         </div>
@@ -727,6 +756,7 @@ function VaultMissing({ gate }) {
     <>
       {head('Your vault on this device is missing')}
       <p className="panel-text">{gate.message} If it was deleted by mistake, restore it from the Recycle Bin (the Trash on a Mac), then try again. If you moved or renamed it, find it.</p>
+      <FormError error={gate.error} />
       <div className="btn-stack">
         <Go action={retry}>Try again</Go>
         <Go action={relocateDevice} kind="ghost">

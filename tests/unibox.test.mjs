@@ -48,6 +48,7 @@ import {
   safeHref,
   uniqueName,
 } from '../src/core/vault.js';
+import { CLOUDS } from '../src/core/clouds.js';
 import { find, parseXml, textOf } from '../src/core/xml.js';
 import { readZipDirectory, readZipEntry, readZipText, zipStore } from '../src/core/zip.js';
 import { boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../src/core/localbox.js';
@@ -1130,7 +1131,8 @@ test('a vault is the same in every place: one format and key, and files named, n
 });
 
 /** A ZIP whose entries are deflated, as Google Drive and OneDrive pack the downloads of a folder. */
-function zipDeflated(files) {
+/** `streamed`: each file's size and checksum follow it, as in ZIP files made while they're sent. */
+function zipDeflated(files, { streamed = false } = {}) {
   const parts = [];
   const central = [];
   let offset = 0;
@@ -1139,29 +1141,31 @@ function zipDeflated(files) {
     const packed = deflateRawSync(bytes);
     const path = Buffer.from(name);
     const crc = zlibCrc32(bytes);
+    const flags = streamed ? 0x0808 : 0x0800;
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(flags, 6);
     local.writeUInt16LE(8, 8);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(packed.length, 18);
-    local.writeUInt32LE(bytes.length, 22);
     local.writeUInt16LE(path.length, 26);
-    parts.push(local, path, packed);
+    const facts = Buffer.alloc(12);
+    facts.writeUInt32LE(crc, 0);
+    facts.writeUInt32LE(packed.length, 4);
+    facts.writeUInt32LE(bytes.length, 8);
+    if (!streamed) facts.copy(local, 14);
+    const after = streamed ? Buffer.concat([Buffer.from([0x50, 0x4b, 0x07, 0x08]), facts]) : Buffer.alloc(0);
+    parts.push(local, path, packed, after);
     const record = Buffer.alloc(46);
     record.writeUInt32LE(0x02014b50, 0);
     record.writeUInt16LE(20, 4);
     record.writeUInt16LE(20, 6);
-    record.writeUInt16LE(0x0800, 8);
+    record.writeUInt16LE(flags, 8);
     record.writeUInt16LE(8, 10);
-    record.writeUInt32LE(crc, 16);
-    record.writeUInt32LE(packed.length, 20);
-    record.writeUInt32LE(bytes.length, 24);
+    facts.copy(record, 16);
     record.writeUInt16LE(path.length, 28);
     record.writeUInt32LE(offset, 42);
     central.push(record, path);
-    offset += 30 + path.length + packed.length;
+    offset += 30 + path.length + packed.length + after.length;
   }
   const directory = Buffer.concat(central);
   const end = Buffer.alloc(22);
@@ -1206,10 +1210,33 @@ test('a vault’s folder downloaded from a cloud’s website restores like a bac
   // Only a part without the key ring: says what to do.
   await assert.rejects(readBackup([second]), { code: 'no-keyring', message: /choose all of them/ });
   // The key ring without the vault.
-  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault' });
+  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault', message: /Download the vault’s whole folder again\.$/ });
 
   // OneDrive, or a folder's contents chosen one by one: everything at the top of the ZIP.
   assert.deepEqual((await readBackup(file(zipStore(at('')), 'OneDrive.zip'))).names().length, 3);
+
+  // Dropbox: the same, after an entry for the folder itself, which it names “/”.
+  const fromDropbox = await readBackup(file(zipDeflated([{ name: '/', data: '' }, ...at(''), { name: 'Encrypted files/', data: '' }], { streamed: true }), 'Secure Box Vault.zip'));
+  assert.equal(fromDropbox.vault, vaultText);
+  assert.deepEqual(fromDropbox.names().sort(), copies.map((c) => c.name).sort());
+  const again = inFolder(new MemDir('From Dropbox'));
+  await again.create({ keyringText: fromDropbox.keyring, vaultText: fromDropbox.vault, kid: masterA.kid });
+  for (const name of fromDropbox.names()) assert.equal(await again.restoreBlob(fromDropbox, name), true);
+  for (const c of copies) assert.ok(Buffer.from(await again.readBytes(c.name, 0, c.data.length - 1)).equals(Buffer.from(c.data)), 'the same bytes');
+
+  // Its folder has another name there, and nothing goes by that: in a ZIP with the folder in it,
+  // and unpacked on this device, where that folder is chosen itself.
+  const { ownFolder } = CLOUDS.dropbox;
+  assert.notEqual(ownFolder, CLOUDS.microsoft.ownFolder);
+  assert.equal((await readBackup(file(zipStore(at(`Apps/${ownFolder}/`)), 'Apps.zip'))).vault, vaultText);
+  await assert.rejects(readBackup(file(zipStore([...at(`${ownFolder}/`), ...at('Secure Box/')]), 'Apps.zip')), { code: 'several', message: /Download one vault’s folder at a time\.$/ });
+  const unpacked = new MemDir(ownFolder);
+  const inside = await unpacked.getDirectoryHandle('Encrypted files', { create: true });
+  for (const { name, data } of at('')) await writeText(name.includes('/') ? inside : unpacked, name.split('/').at(-1), data);
+  assert.equal(await vaultIn(unpacked), masterA.kid);
+  const opened = inFolder(unpacked);
+  assert.equal((await opened.load()).vault.text, vaultText);
+  assert.deepEqual([...(await opened.listBlobs()).keys()].sort(), copies.map((c) => c.name).sort());
 
   // A vault an earlier version made, a key ring of another vault, and anything else: each says so.
   const older = JSON.stringify({ ...JSON.parse(vaultText), version: 2 });

@@ -6,7 +6,8 @@
  * usual way frees nothing on its own either: the cloud's bin still counts. So, once asked, Secure
  * Box moves the files' encrypted copies to the bin, keeps a note on this device of which files
  * wait, and once there's room (the bin emptied), saves the vault without them. A copy brought
- * back from the bin meanwhile keeps its file.
+ * back from the bin meanwhile keeps its file. Dropbox doesn't count deleted files: there the copies
+ * go without a question, and the delete waits only if that still isn't enough.
  *
  * The note names things only by the vault's random ids:
  *   { v: 1, at, files: [[id, state]], folders: [id] }
@@ -16,6 +17,7 @@
  *   WAS_MISSING  its copy was missing already ("Encrypted copy missing"): nothing to move
  * In memory: { at, files: Map id -> state, folders: Set of ids }.
  */
+import { CLOUDS } from './clouds.js';
 import { layout } from './fileformat.js';
 import { formatBytes } from './filetypes.js';
 
@@ -157,14 +159,26 @@ export function roomToSave(storage, refused, now = Date.now()) {
 // ---------------------------------------------------------------------------
 // Words
 // ---------------------------------------------------------------------------
+/**
+ * What the words here call each cloud's bin, beside its names in clouds.js: `bin` ("files in the
+ * …"), `into` ("moved to …"), `from` ("back from …"), `move` (the button) and `emptyIt`. Dropbox's
+ * is never emptied to make room, as it doesn't count.
+ */
 const PLACES = {
-  google: { storage: 'Google storage', bin: 'Drive bin', short: 'bin', company: 'Google', move: 'Move to bin', emptyIt: 'Empty the bin' },
-  microsoft: { storage: 'OneDrive', bin: 'OneDrive recycle bin', short: 'recycle bin', company: 'Microsoft', move: 'Move to recycle bin', emptyIt: 'Empty the recycle bin from OneDrive’s storage page' },
+  google: { ...CLOUDS.google, bin: 'Drive bin', into: 'your Drive bin', from: 'the bin', move: 'Move to bin', emptyIt: 'Empty the bin' },
+  microsoft: { ...CLOUDS.microsoft, bin: 'OneDrive recycle bin', into: 'your OneDrive recycle bin', from: 'the recycle bin', move: 'Move to recycle bin', emptyIt: 'Empty the recycle bin from OneDrive’s storage page' },
+  dropbox: { ...CLOUDS.dropbox, into: '“Deleted files” in your Dropbox', from: '“Deleted files”' },
 };
 export const placeWords = (provider) => PLACES[provider] || PLACES.google;
 
+/** Whether deleting frees space in `provider`'s storage, said where it's full. */
+export const binNote = (provider) => {
+  const { binCounts, bin } = placeWords(provider);
+  return binCounts ? `Files in your ${bin} still count.` : 'Deleted files don’t count, so deleting some here makes room.';
+};
+
 /** Where each cloud's bin is emptied: Google's own bin; OneDrive's storage page has "Empty recycle bin". */
-export const BIN_PAGES = { google: 'https://drive.google.com/drive/trash', microsoft: 'https://onedrive.live.com/?v=managestorage' };
+export const BIN_PAGES = { google: 'https://drive.google.com/drive/trash', microsoft: CLOUDS.microsoft.storagePage };
 
 /** A size in words that never breaks across lines ("1.2 GB"). */
 export const sizeWords = (bytes) => formatBytes(bytes).replace(' ', '\u00a0');
@@ -184,7 +198,8 @@ const whatOf = ({ names }, these = false) => (names.length === 1 ? quoted(names[
  *   subject   { names, oneFile: a single file was chosen, moving: copies that go to the bin }
  *   freed     bytes emptying the bin frees (the bin's own size, once the copies are in it)
  *   over      bytes the storage is over its limit (0: not over, or not known)
- * With nothing to move (every copy missing already), it's about taking them off the vault.
+ * With nothing to move (every copy missing already), it's about taking them off the vault. In
+ * Dropbox that's the only case that asks: moving copies to "Deleted files" makes room by itself.
  */
 export function askWords(provider, subject, { freed = 0, over = 0, binKnown = true } = {}) {
   const p = placeWords(provider);
@@ -195,7 +210,9 @@ export function askWords(provider, subject, { freed = 0, over = 0, binKnown = tr
     return {
       title: `Your ${p.storage} is full`,
       message: `So Secure Box can’t take ${what} off your vault yet.`,
-      steps: [`You free up space. ${copy} may be in your ${p.bin}, which still counts until it’s emptied.`, `Secure Box then finishes taking ${it} off your vault by itself. ${p.company} can take a while to count the freed space.`],
+      steps: p.binCounts
+        ? [`You free up space. ${copy} may be in ${p.into}, which still counts until it’s emptied.`, `Secure Box then finishes taking ${it} off your vault by itself. ${p.company} can take a while to count the freed space.`]
+        : [`You free up space. ${binNote(provider)}`, `Secure Box then finishes taking ${it} off your vault by itself.`],
       confirmLabel: 'Remove when there’s room',
     };
   }
@@ -206,10 +223,10 @@ export function askWords(provider, subject, { freed = 0, over = 0, binKnown = tr
     title: `Your ${p.storage} is full`,
     message: `So Secure Box can’t save your vault without ${what}. Deleting ${it} the usual way frees nothing on its own: files in the ${p.bin} still count.`,
     steps: [
-      `Secure Box moves ${moving} to your ${p.bin} now.`,
+      `Secure Box moves ${moving} to ${p.into} now.`,
       more
-        ? `You empty the ${p.short}, which frees ${sizeWords(freed)}. That isn’t enough on its own: your ${p.storage} is ${sizeWords(over)} over its limit, so free up ${sizeWords(more)} more too.`
-        : `You empty the ${p.short}, which frees ${binKnown ? '' : 'at least '}${sizeWords(freed)}.`,
+        ? `You empty ${p.from}, which frees ${sizeWords(freed)}. That isn’t enough on its own: your ${p.storage} is ${sizeWords(over)} over its limit, so free up ${sizeWords(more)} more too.`
+        : `You empty ${p.from}, which frees ${binKnown ? '' : 'at least '}${sizeWords(freed)}.`,
       `Secure Box then finishes deleting ${it} by itself. ${p.company} can take a while to count the freed space.`,
     ],
     confirmLabel: p.move,
@@ -221,20 +238,26 @@ export function askWords(provider, subject, { freed = 0, over = 0, binKnown = tr
  *   subject   { names: what's waiting, as topLevel names it; oneFile: that's a single file;
  *               files: how many of its files went to the bin }
  *   bytes     what those files' copies take in the bin
- *   storage   the latest storage check ({ over, bin }), or null
- * With nothing in the bin (only files whose copy was missing), it's about making room.
+ *   storage   the latest storage check ({ free, over, bin }), or null
+ *   refused   the last save was refused for want of room
+ * With nothing in the bin (only files whose copy was missing), it's about making room. No button
+ * when there's nothing to do but wait.
  */
-export function noticeWords(provider, subject, { bytes = 0, storage = null } = {}) {
+export function noticeWords(provider, subject, { bytes = 0, storage = null, refused = false } = {}) {
   const p = placeWords(provider);
   const what = whatOf(subject);
-  const storagePage = provider === 'microsoft' ? BIN_PAGES.microsoft : 'https://drive.google.com/drive/quota';
+  const manage = { button: 'Manage storage', href: p.storagePage };
   if (!subject.files) {
     const copy = subject.oneFile ? 'Its encrypted copy' : 'Their encrypted copies';
     return {
       title: `Waiting to finish removing ${what} from your vault.`,
-      text: `Your ${p.storage} is full, so Secure Box can’t save your vault yet. Free up space, and Secure Box finishes by itself once ${p.company} counts it. ${copy} may be in your ${p.bin}, which still counts until it’s emptied.`,
-      button: 'Manage storage',
-      href: storagePage,
+      text: [
+        `Your ${p.storage} is full, so Secure Box can’t save your vault yet.`,
+        p.binCounts
+          ? `Free up space, and Secure Box finishes by itself once ${p.company} counts it. ${copy} may be in ${p.into}, which still counts until it’s emptied.`
+          : `Free up space, and Secure Box finishes by itself. ${binNote(provider)}`,
+      ].join(' '),
+      ...manage,
     };
   }
   const one = subject.names.length === 1;
@@ -244,42 +267,58 @@ export function noticeWords(provider, subject, { bytes = 0, storage = null } = {
   // What emptying the bin frees: all it holds (these files' copies, and anything else in it),
   // else at least these. The storage is over its limit by more than that: emptying it isn't enough.
   const over = storage?.over || 0;
+  if (!p.binCounts) {
+    // Moving them made room, but not enough; or there's room, and the save failed another way.
+    const full = refused || storage?.free === 0;
+    return {
+      title: `Waiting to finish deleting ${what}.`,
+      text: [
+        `Secure Box moved ${moved} to ${p.into}${full ? `, which frees ${subject.files === 1 ? 'its' : 'their'} space` : ''}.`,
+        !full
+          ? `Your vault couldn’t be saved without ${them} yet, so Secure Box tries again by itself.`
+          : over
+            ? `But your ${p.storage} is still ${sizeWords(over)} over its limit, so your vault can’t be saved yet. Free up at least that much, and Secure Box finishes by itself.`
+            : `But your ${p.storage} is still full, so your vault can’t be saved yet. Free up space, and Secure Box finishes by itself.`,
+        `To keep ${keep} instead, restore ${them} from ${p.from}.`,
+      ].join(' '),
+      ...(full ? manage : { button: '', href: '' }),
+    };
+  }
   const inBin = storage?.bin == null ? null : Math.max(storage.bin, bytes);
   const short = inBin !== null && over > inBin;
   const frees = inBin !== null ? sizeWords(inBin) : `at least ${sizeWords(bytes)}`;
   return {
     title: `Waiting to finish deleting ${what}.`,
     text: [
-      `Secure Box moved ${moved} to your ${p.bin}, which still counts toward your full storage.`,
+      `Secure Box moved ${moved} to ${p.into}, which still counts toward your full storage.`,
       short
         ? `${p.emptyIt} and free up ${sizeWords(over - inBin)} more as well: your ${p.storage} is ${sizeWords(over)} over its limit. Secure Box finishes by itself once ${p.company} counts the freed space.`
         : `${p.emptyIt} to free ${frees}, and Secure Box finishes by itself once ${p.company} counts the freed space.`,
-      `To keep ${keep} instead, restore ${them} from the ${p.short}.`,
+      `To keep ${keep} instead, restore ${them} from ${p.from}.`,
     ].join(' '),
-    button: short || provider === 'microsoft' ? 'Manage storage' : 'Open the bin',
-    href: short ? storagePage : BIN_PAGES[provider] || BIN_PAGES.google,
+    ...(short || provider === 'microsoft' ? manage : { button: 'Open the bin', href: BIN_PAGES.google }),
   };
 }
 
 /** A waiting file or folder's label on its card. */
 export function pillWords(provider, kind) {
   const p = placeWords(provider);
-  return { bin: `In the ${p.short}`, missing: 'Waiting to remove' }[kind] || 'Waiting to delete';
+  return { bin: `In ${p.from}`, missing: 'Waiting to remove' }[kind] || 'Waiting to delete';
 }
 
 /** What a click on a waiting file or folder says: { title, detail }. */
 export function waitingItemWords(provider, kind, name) {
   const p = placeWords(provider);
-  if (kind === 'bin') return { title: `${quoted(name)} is in your ${p.bin}`, detail: `It’s deleted once you empty the ${p.short}. To keep it instead, restore it from there.` };
+  if (kind === 'bin') return { title: `${quoted(name)} is in ${p.into}`, detail: `${p.binCounts ? `It’s deleted once you empty ${p.from}.` : 'It’s deleted from your vault once there’s room to save it.'} To keep it instead, restore it from there.` };
   if (kind === 'missing') return { title: `${quoted(name)} is waiting to be removed`, detail: `Secure Box takes it off your vault once there’s room in your ${p.storage}.` };
-  if (kind === 'move') return { title: `${quoted(name)} is waiting to be deleted`, detail: `Secure Box moves it to your ${p.bin} when it can, and finishes deleting it once there’s room.` };
+  if (kind === 'move') return { title: `${quoted(name)} is waiting to be deleted`, detail: `Secure Box moves it to ${p.into} when it can, and finishes deleting it once there’s room.` };
   return { title: `${quoted(name)} is waiting to be deleted`, detail: `Secure Box finishes deleting it once there’s room in your ${p.storage}.` };
 }
 
 /** Said when a check finds files back from the bin: they stay. */
 export function backWords(provider, names) {
   const p = placeWords(provider);
-  return names.length === 1 ? `${quoted(names[0])} is back from the ${p.short}, so it stays in your vault` : `${names.length} files are back from the ${p.short}, so they stay in your vault`;
+  return names.length === 1 ? `${quoted(names[0])} is back from ${p.from}, so it stays in your vault` : `${names.length} files are back from ${p.from}, so they stay in your vault`;
 }
 
 /** Said once the vault is saved without what waited (`removing`: only files whose copy was missing). */

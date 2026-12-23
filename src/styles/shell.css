@@ -424,6 +424,24 @@
   }
 }
 
+/* The narrowest phones: less air in the top bar, so the place's name fits in full beside the buttons. */
+@media (max-width: 345px) {
+  .topbar {
+    gap: 6px;
+    padding-right: 8px;
+    padding-left: 8px;
+  }
+
+  .top-actions {
+    gap: 0;
+  }
+
+  .place-pill {
+    gap: 5px;
+    padding: 0 8px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tab-thumb {
     transition: none;

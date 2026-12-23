@@ -40,7 +40,7 @@
         "headers": [
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self'; connect-src 'self' https://www.googleapis.com https://login.microsoftonline.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types secure-box-scripts"
+            "value": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self'; connect-src 'self' https://www.googleapis.com https://login.microsoftonline.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com https://api.dropboxapi.com https://content.dropboxapi.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types secure-box-scripts"
           },
           {
             "key": "X-Frame-Options",
@@ -70,7 +70,7 @@
         "headers": [
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'none'; script-src 'self'; connect-src https://www.googleapis.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com"
+            "value": "default-src 'none'; script-src 'self'; connect-src https://www.googleapis.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com https://content.dropboxapi.com"
           }
         ]
       },

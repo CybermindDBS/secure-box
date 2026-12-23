@@ -1,5 +1,5 @@
 /**
- * Moving or copying a vault from one place to another: Google Drive, OneDrive, or this device.
+ * Moving or copying a vault from one place to another: Google Drive, OneDrive, Dropbox, or this device.
  * A vault is the same in every place (vault.js): its key ring, its vault, and one encrypted copy
  * per file, named in the vault. So a transfer copies the encrypted copies exactly as they are, by
  * name (nothing is decrypted or encrypted again), then writes the vault and key ring, then reads
@@ -52,8 +52,9 @@ const isMissing = (err) => err?.code === 'not-found' || err?.status === 404;
 /**
  * Copies one encrypted copy from `from` to `to`, by name. Resolves true once it's there whole,
  * false if it isn't at `from` (or isn't whole there). `onBytes(n)`: bytes of it sent so far.
+ * `onSent()`: all of it was sent, and the next one can go (backend.js, openUpload for Dropbox).
  */
-async function copyOne({ from, to }, file, size, signal, onBytes) {
+async function copyOne({ from, to }, file, size, signal, { onBytes, onSent }) {
   let stream;
   try {
     stream = await from.readRange(file.blob, 0, size - 1);
@@ -65,7 +66,7 @@ async function copyOne({ from, to }, file, size, signal, onBytes) {
   let send;
   let read = 0;
   try {
-    send = await to.openUpload({ name: file.blob, size, signal });
+    send = await to.openUpload({ name: file.blob, size, signal, onSent });
     const writer = createPieceWriter({ total: size, send, pieceSize: send.pieceSize, onProgress: (p) => onBytes(p * size) });
     for (let next = await reader.read(); !next.done; next = await reader.read()) {
       signal.throwIfAborted();
@@ -126,30 +127,41 @@ export async function copyFiles({ from, to, files, signal, onProgress, onCopied,
   signal?.addEventListener('abort', forward, { once: true });
   let failure = null;
   let next = 0;
-  const copier = async () => {
-    while (next < todo.length && !stopped.aborted) {
-      const { file, size } = todo[next++];
-      going.set(file, 0);
-      report();
-      try {
-        const whole = await copyOne({ from, to }, file, size, stopped, (n) => {
-          going.set(file, n);
-          report();
-        });
-        if (whole) {
-          copied++;
-          onCopied?.(file.blob);
-        } else missing.push(file);
-      } catch (err) {
-        failure ||= err;
-        stop.abort(err);
-        return;
-      } finally {
-        going.delete(file);
-        done += size;
-      }
-      report();
+  const copy = async ({ file, size }, onSent) => {
+    going.set(file, 0);
+    report();
+    try {
+      const onBytes = (n) => {
+        going.set(file, n);
+        report();
+      };
+      if (await copyOne({ from, to }, file, size, stopped, { onBytes, onSent })) {
+        copied++;
+        onCopied?.(file.blob);
+      } else missing.push(file);
+    } catch (err) {
+      failure ||= err;
+      stop.abort(err);
+      return;
+    } finally {
+      going.delete(file);
+      done += size;
     }
+    report();
+  };
+  // Sends one after another. One that's sent may still have to be put in its place there.
+  const copier = async () => {
+    const underWay = new Set();
+    while (next < todo.length && !stopped.aborted) {
+      const item = todo[next++];
+      await new Promise((sent) => {
+        const one = copy(item, sent)
+          .then(() => underWay.delete(one))
+          .finally(sent);
+        underWay.add(one);
+      });
+    }
+    await Promise.all(underWay);
   };
   try {
     await Promise.all(Array.from({ length: Math.max(1, Math.min(parallel, todo.length)) }, copier));

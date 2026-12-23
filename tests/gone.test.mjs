@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCloudBackend, createOneDriveBackend } from '../src/core/backend.js';
+import { createKeyring, serializeKeyring } from '../src/core/keyring.js';
 
 const auth = { accessToken: 'token', expiresAt: Date.now() + 3_600_000, identity: { email: 'you@example.com', sub: 'you' } };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -96,4 +97,107 @@ test('OneDrive: a vault deleted outside Secure Box is "gone"', async () => {
       await assert.rejects(backend.writeVault('{}', 'etag'), { code: 'gone' });
     },
   );
+});
+
+/**
+ * A OneDrive holding Secure Box's folder: `items` by id ({ name, text } or { name, folder }).
+ * Like the real one, a new file whose name is taken is refused.
+ */
+function oneDrive(items) {
+  let made = 0;
+  const tag = (item) => `"${item.name},${item.version || 1}"`;
+  return (url, init) => {
+    const method = init.method || 'GET';
+    const { pathname } = new URL(url);
+    if (method === 'GET' && pathname.endsWith('/special/approot/children')) {
+      return json({ value: Object.entries(items).map(([id, item]) => ({ id, name: item.name, eTag: tag(item), size: item.text?.length || 0, ...(item.folder ? { folder: {} } : { file: {} }) })) });
+    }
+    const named = pathname.match(/\/special\/approot:\/([^/:]+):\/content$/);
+    if (named && method === 'PUT') {
+      const name = decodeURIComponent(named[1]);
+      if (Object.values(items).some((i) => i.name === name)) return json({ error: { code: 'nameAlreadyExists', message: 'An item with the same name already exists.' } }, 409);
+      const id = `new${++made}`;
+      items[id] = { name, text: init.body };
+      return json({ id, eTag: tag(items[id]) }, 201);
+    }
+    const [, id, content] = pathname.match(/\/items\/([^/]+)(\/content)?$/) || [];
+    if (!items[id]) return json({ error: { code: 'itemNotFound', message: 'The resource could not be found.' } }, 404);
+    if (method === 'PUT' && content) Object.assign(items[id], { text: init.body, version: (items[id].version || 1) + 1 });
+    else if (content) return new Response(items[id].text);
+    return json({ id, eTag: tag(items[id]) });
+  };
+}
+
+const KEYRING = 'Secure Box Key Ring.json';
+const VAULT = 'Secure Box Vault.json';
+/** Two key rings of one vault (before and after a new master password), and one of another vault. */
+const rings = (async () => {
+  const mine = await createKeyring('a password of mine');
+  const changed = await createKeyring('a new password of mine', mine.master);
+  const other = await createKeyring('somebody else’s password');
+  return { kid: mine.doc.kid, mine: serializeKeyring(mine.doc), changed: serializeKeyring(changed.doc), other: serializeKeyring(other.doc) };
+})();
+
+test('OneDrive: "Save it again" when only the vault’s file was deleted uses its key ring still there', async () => {
+  const { kid, mine, changed, other } = await rings;
+  const items = { k1: { name: KEYRING, text: mine }, v1: { name: VAULT, text: '{"v":1}' }, f1: { name: 'Encrypted files', folder: true } };
+  await withFetch(oneDrive(items), async () => {
+    const backend = createOneDriveBackend(auth);
+    await backend.load();
+    delete items.v1;
+    await assert.rejects(backend.vaultRevision(), { code: 'gone' });
+    const rev = await backend.recreate({ keyringText: changed, vaultText: '{"v":2}', kid });
+    assert.deepEqual(Object.entries(items).map(([id, i]) => [id, i.name, i.text]), [['k1', KEYRING, changed], ['f1', 'Encrypted files', undefined], ['new1', VAULT, '{"v":2}']]);
+    assert.equal(await backend.vaultRevision(), rev);
+    // Deleted with everything else: both are made again.
+    for (const id of Object.keys(items)) delete items[id];
+    await backend.recreate({ keyringText: mine, vaultText: '{"v":3}', kid });
+    assert.deepEqual(Object.values(items).map((i) => [i.name, i.text]), [[KEYRING, mine], [VAULT, '{"v":3}']]);
+    // Saved again by another device meanwhile: that one stays.
+    await assert.rejects(backend.recreate({ keyringText: mine, vaultText: '{"v":4}', kid }), { code: 'exists' });
+    assert.equal(Object.values(items).find((i) => i.name === VAULT).text, '{"v":3}');
+    // Another vault's key ring there: never written over.
+    for (const id of Object.keys(items)) delete items[id];
+    items.k9 = { name: KEYRING, text: other };
+    await assert.rejects(backend.recreate({ keyringText: mine, vaultText: '{"v":5}', kid }), { code: 'exists' });
+    assert.deepEqual(Object.values(items), [{ name: KEYRING, text: other }]);
+  });
+});
+
+test('Google Drive: "Save it again" uses its own key ring and folder still there, never another vault’s', async () => {
+  const parts = [
+    { id: 'r9', kind: 'root', kid: '', parents: [] },
+    { id: 'k9', kind: 'keyring', kid: 'other', parents: ['r9'] },
+    { id: 'v9', kind: 'vault', kid: 'other', parents: ['r9'] },
+    { id: 'r1', kind: 'root', kid: '', parents: [] },
+    { id: 'k1', kind: 'keyring', kid: 'mine', parents: ['r1'] },
+  ];
+  let requests = [];
+  const answer = (url, init) => {
+    const method = init.method || 'GET';
+    if (url.includes('/files?q=') || url.includes('/files?')) {
+      if (method === 'GET') return json({ files: parts.map((p) => ({ id: p.id, parents: p.parents, appProperties: { secureBox: p.kind, kid: p.kid }, headRevisionId: 'r' })) });
+      const meta = url.includes('/upload/') ? JSON.parse(init.body.split('\r\n\r\n')[1].split('\r\n--')[0]) : JSON.parse(init.body);
+      requests.push(`make ${meta.appProperties.secureBox} in ${meta.parents?.[0] || 'My Drive'}`);
+      const id = `new${requests.length}`;
+      parts.push({ id, kind: meta.appProperties.secureBox, kid: meta.appProperties.kid || '', parents: meta.parents || [] });
+      return json({ id, headRevisionId: 'r' });
+    }
+    if (method === 'PATCH') {
+      requests.push(`write ${url.match(/files\/([^?]+)/)[1]}`);
+      return json({ id: 'ok', headRevisionId: 'r2' });
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  };
+  await withFetch(answer, async () => {
+    const backend = createCloudBackend(auth);
+    await backend.recreate({ keyringText: '{}', vaultText: '{}', kid: 'mine' });
+    assert.deepEqual(requests, ['write k1', 'make vault in r1'], 'only the vault’s file had gone');
+    await assert.rejects(backend.recreate({ keyringText: '{}', vaultText: '{}', kid: 'mine' }), { code: 'exists' }, 'saved again by another device');
+    // Everything of it gone: a folder of its own, not the other vault's.
+    requests = [];
+    parts.splice(3);
+    await backend.recreate({ keyringText: '{}', vaultText: '{}', kid: 'mine' });
+    assert.deepEqual(requests, ['make root in My Drive', 'make keyring in new1', 'make vault in new1']);
+  });
 });

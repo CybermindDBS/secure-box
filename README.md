@@ -4,7 +4,7 @@
 
 # Secure Box
 
-**Your passwords, notes and files, encrypted in your browser and kept where you choose:<br>your own Google Drive, your OneDrive, or only on your device.**
+**Your passwords, notes and files, encrypted in your browser and kept where you choose:<br>your own Google Drive, OneDrive or Dropbox, or only on your device.**
 
 [**Open Secure Box**](https://box-6sd93.web.app) · [Try the demo](https://box-6sd93.web.app/?demo) · [How secure it is](#how-secure-it-is) · [Why you can trust it](#why-you-can-trust-it) · [Privacy](https://box-6sd93.web.app/privacy.html) · [Run your own copy](#run-your-own-copy)
 
@@ -17,7 +17,7 @@
 
 <p align="center"><img src="docs/images/passwords.webp" alt="Secure Box showing a list of logins and secure notes, with one login open" width="100%"></p>
 
-Secure Box is a free, open-source password manager and encrypted file vault that runs entirely in your web browser. There's no Secure Box server and no Secure Box account. Everything is encrypted on your device with your master password before it's stored, and it's stored somewhere you already own: your Google Drive, your OneDrive, or your device itself. Whoever hosts Secure Box only serves the app's files. They never see your data, and neither do Google or Microsoft.
+Secure Box is a free, open-source password manager and encrypted file vault that runs entirely in your web browser. There's no Secure Box server and no Secure Box account. Everything is encrypted on your device with your master password before it's stored, and it's stored somewhere you already own: your Google Drive, your OneDrive, your Dropbox, or your device itself. Whoever hosts Secure Box only serves the app's files. They never see your data, and neither do Google, Microsoft or Dropbox.
 
 The [demo](https://box-6sd93.web.app/?demo) opens a vault of sample data that lives only in your browser tab: nothing to sign up for, nothing stored.
 
@@ -38,16 +38,16 @@ The details are under [Security model](#security-model).
 
 - **Every line is open.** The whole app is in this repository, under the GNU AGPL v3. There's no hidden server code, because there is no server.
 - **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
-- **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
-- **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to Google's and Microsoft's sign-in and storage.
-- **Tested on every change.** 119 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Your data stays in your storage.** A vault lives in your own Google Drive, OneDrive or Dropbox, or only on your device. Google, Microsoft and Dropbox see encrypted files: no names, no contents, no keys.
+- **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to the sign-in and storage of the clouds it works with: Google's, Microsoft's and Dropbox's.
+- **Tested on every change.** 220 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
 
 You don't have to take anyone's word for this:
 
-1. **Watch the network.** Open Secure Box, press <kbd>F12</kbd> and open the **Network** tab. Apart from the app's own files, it only talks to Google's or Microsoft's sign-in and storage, and only for the cloud you chose.
+1. **Watch the network.** Open Secure Box, press <kbd>F12</kbd> and open the **Network** tab. Apart from the app's own files, it only talks to the sign-in and storage of the cloud you chose.
 2. **Read the policy.** The same list is in the page's `Content-Security-Policy` header, and your browser enforces it: the page can't load code from, or send requests to, any other address.
 3. **Read the code.** The cryptography is in a few small files: [`crypto.js`](src/core/crypto.js), [`keyring.js`](src/core/keyring.js), [`vault.js`](src/core/vault.js) and [`fileformat.js`](src/core/fileformat.js).
 4. **Run your own copy.** Deploy this repository to your own free Firebase site, with your own Google project. Then you depend on nobody's server but your own ([how](#run-your-own-copy)).
@@ -84,13 +84,13 @@ You don't have to take anyone's word for this:
 - Whoever you send them to opens them in the same tab, with no account and no vault.
 
 **Your vault, wherever you want it**
-- In Google Drive or OneDrive, to have it on all your devices. Or only on this device, in a folder you choose.
+- In Google Drive, OneDrive or Dropbox, to have it on all your devices. Or only on this device, in a folder you choose.
 - One master password for all your vaults. Switch between them without typing it again.
 - **Move or copy** a vault to another place, encrypted the whole way.
 
 **Safety nets**
 - An Emergency Kit resets a forgotten master password.
-- Backups for a vault on your device, and recovery from the Google Drive bin or the OneDrive recycle bin.
+- Backups for a vault on your device, and recovery from the Google Drive bin, the OneDrive recycle bin or Dropbox's deleted files.
 - A clear message and a way back for whatever goes missing: a deleted vault, a deleted file, a vault moved from another device, even a change in how Secure Box connects to your cloud.
 
 **Everywhere**
@@ -104,6 +104,7 @@ flowchart TB
     host["Web host: the app's files, nothing else"] --> app["Secure Box in your browser<br/>encrypts and decrypts everything"]
     app <-->|encrypted| drive[("Your Google Drive")]
     app <-->|encrypted| onedrive[("Your OneDrive")]
+    app <-->|encrypted| dropbox[("Your Dropbox")]
     app <-->|encrypted| local[("This device")]
 ```
 
@@ -141,7 +142,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 **Saving from several devices.** A save is made on top of the newest vault, and a change carries only what it changes (a name, a folder, the fields you edited), so another device's edits to the rest stay. Google Drive can't refuse a write that comes second, so after each save Secure Box checks Drive's revision history; if another device saved at the same moment, it saves again on top of that.
 
-**Where a vault finds its files.** The vault names each encrypted file itself and never records a Google Drive or OneDrive file id. Google Drive finds a file by a private tag Secure Box puts on it; OneDrive and this device find it by its name in the `Encrypted files` folder. A vault on this device is encrypted exactly like a cloud vault, and its vault file is sealed with a key of its own purpose (HKDF), so it can never pass for a cloud vault, or the other way round.
+**Where a vault finds its files.** The vault names each encrypted file itself and never records a cloud's own file id. Google Drive finds a file by a private tag Secure Box puts on it; OneDrive, Dropbox and this device find it by its name in the `Encrypted files` folder. A vault on this device is encrypted exactly like a cloud vault, and its vault file is sealed with a key of its own purpose (HKDF), so it can never pass for a cloud vault, or the other way round.
 
 **Streaming without disk.** A service worker, a small background script your browser runs for Secure Box, decrypts each file chunk by chunk as it streams in, using byte ranges so seeking works. Decrypted data is marked `no-store`, and nothing is written to the browser's storage. Only an explicit **Download** saves a file.
 
@@ -160,6 +161,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 - **Google Drive:** only the `drive.file` permission, so Secure Box sees the files it made itself and nothing else in your Drive. Google's access lasts an hour; after that, **Reconnect** is one click and your vault stays unlocked.
 - **OneDrive:** Microsoft's authorization code flow with PKCE, and only `Files.ReadWrite.AppFolder`, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Access renews in the background for up to 24 hours.
+- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box Vault`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked. If Dropbox ends the access sooner, as it does when that folder is deleted, Secure Box says so before it signs in again: a deleted folder has to be restored first.
 - Once you've signed in on a browser, Secure Box signs in again by itself next time, so only your master password is asked. It remembers only which account you used.
 
 ### Sessions
@@ -174,24 +176,24 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 ### Who can see what
 
-- **Google or Microsoft:** that you store some encrypted files, their approximate sizes, and when they change. Not names, folders, contents or keys.
+- **Google, Microsoft or Dropbox:** that you store some encrypted files, their approximate sizes, and when they change. Not names, folders, contents or keys.
 - **The web host:** requests for the app's files, as any web host logs them. Nothing else.
 
 ### Honest caveats
 
 - **Without your master password *and* your Emergency Kit, your data is gone.** Nobody can recover it, including you. Keep the kit offline, never in your cloud or your email.
-- Use a strong master password, and protect your Google or Microsoft account with two-step verification. An attacker needs both.
+- Use a strong master password, and protect your Google, Microsoft or Dropbox account with two-step verification. An attacker needs both.
 - Like any web app, Secure Box can't protect you from malware on your device or a malicious browser extension.
 - A web page can't overwrite text once it's made, or memory the browser has already freed. Secure Box wipes what it can and lets go of the rest, which the browser reclaims later.
 - A hosted copy runs the code deployed to it. If you'd rather not trust the people hosting it, [run your own copy](#run-your-own-copy) from this repository.
 - Google sign-in uses Google's OpenID Connect *implicit* flow, which needs no Google script in the page. Google still documents it, and its own browser library uses it too. If Google ever retires it, only [`google.js`](src/core/google.js) needs to change.
-- What Secure Box can see in your cloud is tied to its Google Cloud project and Microsoft app registration. If either ever changes, Secure Box brings your vault over from the old one, or takes it back from your cloud's own download ([Recovery](#recovery)).
+- What Secure Box can see in your cloud is tied to the app it connects as: its Google Cloud project, Microsoft app registration or Dropbox app. If one ever changes, Secure Box brings your vault over from the old one, or takes it back from your cloud's own download ([Recovery](#recovery)).
 - OneDrive files are read first through Microsoft Graph's `contentStream`, which is still in beta, then through download links or the `/content` redirect. Those download addresses are allowed by name in the policy, so a new Microsoft download domain needs an update there.
 - No independent security audit yet. To report a problem, see [SECURITY.md](SECURITY.md).
 
 ## Get started
 
-1. Open [Secure Box](https://box-6sd93.web.app), or your own copy. On the **Vault** tab, choose **Google Drive**, **OneDrive** or **This device**.
+1. Open [Secure Box](https://box-6sd93.web.app), or your own copy. On the **Vault** tab, choose **Google Drive**, **OneDrive**, **Dropbox** or **This device**.
 2. **Create your master password.** Use 12 or more characters; a short sentence only you would think of works well. Don't save it in your browser.
 3. **Save your Emergency Kit** and keep it offline: print it, or copy the recovery key somewhere safe.
 
@@ -200,19 +202,19 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - **Android:** the Chrome menu → **Add to Home screen** or **Install app**.
 - **iPhone and iPad:** in Safari, **Share → Add to Home Screen**.
 
-**Browsers.** Recent Chrome, Edge, Firefox and Safari, on computers and phones. A vault on this device is kept in a folder you choose, which needs Chrome or Edge on a computer, or Chrome on Android; in other browsers, keep your vault in Google Drive or OneDrive.
+**Browsers.** Recent Chrome, Edge, Firefox and Safari, on computers and phones. A vault on this device is kept in a folder you choose, which needs Chrome or Edge on a computer, or Chrome on Android; in other browsers, keep your vault in Google Drive, OneDrive or Dropbox.
 
 <details>
 <summary><b>The full guide:</b> vaults, moving, passwords, files, the viewer, Encrypt & decrypt, keys</summary>
 
 ### Where your vault lives
 
-- **Google Drive** or **OneDrive** (recommended): on all your devices, and safe if you lose one.
+- **Google Drive**, **OneDrive** or **Dropbox** (recommended): on all your devices, and safe if you lose one.
 - **This device**: no account needed, but nothing syncs, so you back it up yourself.
 
 A place with no vault yet asks one question: **Is this your first Secure Box vault?**
 - **Yes, it's my first:** create a master password. It opens this vault and any you add later.
-- **No, I already have one:** say where one of your vaults is (Google Drive, OneDrive, this device, or a key ring backup file), then enter its master password. The new vault shares its master password and Emergency Kit.
+- **No, I already have one:** say where one of your vaults is (Google Drive, OneDrive, Dropbox, this device, or a key ring backup file), then enter its master password. The new vault shares its master password and Emergency Kit.
 
 After that, Secure Box opens the vault you used last. The name next to **Passwords** and **Files** says which one is open; click it to switch. A cloud asks you to sign in once, a new place is set up with your current master password, and you never type the password again to switch.
 - **A vault with its own key ring** (set up separately, so it has its own master key even if its password is the same) asks for its own master password when you switch to it. The vault menu marks it "own master password".
@@ -221,10 +223,10 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 
 ### Moving or copying a vault
 
-**⋯ → Move or copy this vault…** takes the open vault to Google Drive, OneDrive, this device (a folder you choose), or another account of the same cloud.
+**⋯ → Move or copy this vault…** takes the open vault to Google Drive, OneDrive, Dropbox, this device (a folder you choose), or another account of the same cloud.
 - **How.** Secure Box copies the vault as it's stored, encrypted the whole way, then reads it all back from there and checks it.
 - **Move or copy.** *Move* opens your vault from the new place, and only then clears the old one. *Copy* keeps both, and from then on each changes on its own.
-- **After a move,** a cloud keeps a short note of where the vault went, and its files go to its bin. Your other devices that open it there are told **Your vault moved**, and can open it in its new place.
+- **After a move,** a cloud keeps a short note of where the vault went, and its files go to its bin (Dropbox's **Deleted files**). Your other devices that open it there are told **Your vault moved**, and can open it in its new place.
 - **A place that already has a vault** is never lost. An earlier copy of this vault is brought up to date. A vault with your master password can be **combined** (where both have the same thing, the version changed last wins) or **replaced** (it goes to the bin first). A vault with its own master password can be combined once its password opens it. Something that can't be read can only be replaced.
 - **Safe to stop.** Nothing at the old place changes until your vault opens from the new one. **Try again** picks up where it stopped; **Close** removes what was copied so far.
 
@@ -243,7 +245,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 - **Organise** with folders, breadcrumbs and search across every folder. **View** holds grid or list, sorting and thumbnails.
 - **Select** with checkboxes, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>-click or <kbd>Shift</kbd>-click (on a phone, long-press one, then tap more), or by dragging a box around them. Then Download, Move or Delete them together. Drag items onto a folder or a breadcrumb to move them.
 - **Download** a file as itself, or several items as one `.zip` that keeps their folders. The ZIP is built and decrypted while it downloads, and your browser shows its real size and progress.
-- **A file whose encrypted copy was deleted** outside Secure Box is marked **Encrypted copy missing**, and opening it says how to put it back, or offers **Remove from vault**.
+- **A file whose encrypted copy was deleted** outside Secure Box is marked **Encrypted copy missing**, and opening it says how to put it back, or offers **Remove from vault**. When you download it together with others, Secure Box asks whether to go on without it.
 
 ### The viewer
 
@@ -256,9 +258,10 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 
 ### A vault on this device
 
-- **Where it lives.** In a folder you choose, in Chrome and Edge on a computer and in Chrome on Android: ordinary encrypted files you can see, copy and back up, in a "Secure Box" folder inside it. A synced folder (OneDrive, Dropbox, iCloud Drive) works too.
+- **Where it lives.** In a folder you choose, in Chrome and Edge on a computer and in Chrome on Android: ordinary encrypted files you can see, copy and back up, in a "Secure Box" folder inside it.
+- **Use it on one device only.** If another app syncs that folder, changes saved on two devices can go missing: some apps leave only one of the two vault files there, others keep the second one under another name, which Secure Box doesn't read. To use your vault on several devices, keep it in Google Drive, OneDrive or Dropbox: **⋯ → Move or copy this vault…** takes it there.
 - **Backing it up** is copying that folder somewhere else, still encrypted.
-- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's "Secure Box" folder as Google Drive or OneDrive download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
+- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's folder as Google Drive, OneDrive or Dropbox download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
 - **Files put in by hand** into a folder vault are listed, with **Encrypt them**.
 - **Delete this vault** (**⋯ → Delete this vault…**) deletes it from this device. Anything else in a chosen folder stays.
 
@@ -289,13 +292,16 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 | Lost the Emergency Kit | While unlocked, use **⋯ → New Emergency Kit**. |
 | Deleted the Secure Box folder, or a file of it, in Google Drive | Open your vault: Secure Box finds it in the bin and offers **Restore it**. Google Drive keeps it 30 days. |
 | Deleted it from OneDrive | Restore it from the OneDrive recycle bin, then choose **Try again**. |
+| Deleted it from Dropbox | Restore it from **Deleted files** on dropbox.com, then choose **Try again**. Dropbox keeps it 30 days, or longer on some paid plans. |
+| Deleted the whole `Secure Box Vault` folder in Dropbox | Restore it from **Deleted files** on dropbox.com **before** Secure Box signs in to Dropbox again, then choose **Reconnect**. It can look empty there, but restoring it brings everything back. The sign-in makes a new, empty folder in its place, and Dropbox then no longer lists the old one: after that, only Dropbox's support may still be able to bring it back. |
 | Deleted the vault's folder on this device | Restore it from the Recycle Bin (the Trash on a Mac), then choose **Try again**. If you moved it instead, choose **Find the folder…**. |
 | Deleted it while it was open, for good | Choose **Save it again**: your passwords, notes and folders come back from what's open. Its files can come back only from a backup. |
 | Deleted some encrypted files by hand | Those files stay in your vault, marked **Encrypted copy missing**. Put the copies back from the bin, Recycle Bin or a backup, then open the file again. Or choose **Remove from vault**. |
 | A bad change to the vault | In Google Drive, right-click `Secure Box Vault.json` → **Manage versions**, and download an earlier version. |
 | A cloud says **Your vault moved** | It was moved from another device or window. Choose **Open your … vault** to open it in its new place. |
 | Secure Box says your vault is with its previous connection | Secure Box now connects to that cloud as a new app. Choose **Bring it over** and approve the sign-in: it copies your vault across, as it is. The old copy stays until you delete it. |
-| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its "Secure Box" folder from drive.google.com (or from **Apps** on onedrive.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
+| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its folder ("Secure Box" on drive.google.com, **Apps → Secure Box** on onedrive.com, **Apps → Secure Box Vault** on dropbox.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
+| Secure Box says your browser has "File editing" turned off | It can't use a folder then. In Chrome on a computer, click the icon to the left of the address → **Site settings**, and set **File editing** to **Ask**. Then choose the folder again; for a vault that's already in a folder, close every Secure Box tab first. On a work computer, your organization may have turned it off: keep your vault in Google Drive, OneDrive or Dropbox instead. |
 | The vault on this device is gone (a new computer or phone) | Copy its folder over and choose it under **This device**, or choose **Restore a backup…** with a backup, then unlock with your master password. |
 | You need your `.sbox` files without your vault | In **Encrypt & decrypt** (no sign-in needed), drop the files in, choose **Use a key ring backup**, and enter your master password or Emergency Kit recovery key. |
 | Lost both the master password and the Emergency Kit | The data can't be recovered. That's the point of the encryption. |
@@ -306,13 +312,13 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 No. They serve the app's files, and that's all. Your data is encrypted in your browser with keys that never leave it, and it's stored in your own cloud or on your device, never on their server: there isn't one.
 
 **What if this website goes away?**
-Your vault stays where it is, in your Google Drive, your OneDrive or on your device, in the format described above. Anyone can host this code and open it, or you can download your vault's folder from your cloud's website and restore it into any copy of Secure Box.
+Your vault stays where it is, in your Google Drive, your OneDrive, your Dropbox or on your device, in the format described above. Anyone can host this code and open it, or you can download your vault's folder from your cloud's website and restore it into any copy of Secure Box.
 
 **What if I forget my master password?**
 Your Emergency Kit resets it. Without both, nobody can recover your data: not you, and not the people who run Secure Box.
 
-**Why does it ask for access to my Google Drive or OneDrive?**
-To store your encrypted vault there. On Google Drive it can see only the files it made itself, and on OneDrive only its own folder.
+**Why does it ask for access to my Google Drive, OneDrive or Dropbox?**
+To store your encrypted vault there. On Google Drive it can see only the files it made itself, and on OneDrive and Dropbox only its own folder.
 
 **Does it cost anything?**
 No. Your vault uses your normal cloud storage, and hosting your own copy fits in Firebase's free plan.
@@ -324,13 +330,13 @@ Secure Box is a handful of static files, hosted on **Firebase Hosting**: it's fr
 | Service | Monthly cost |
 |---|---|
 | Firebase Hosting, free Spark plan (about 7 MB of files, most of it PDF.js, which loads only when a PDF needs it) | $0, with 10 GB of storage and 360 MB of downloads a day, and no billing account |
-| Google Drive or OneDrive | Free; uses your normal quota (15 GB on a free Google account, 5 GB on a free Microsoft account) |
-| Google Cloud OAuth client and Drive API, Microsoft app registration | Free |
+| Google Drive, OneDrive or Dropbox | Free; uses your normal quota (15 GB on a free Google account, 5 GB on a free Microsoft account, 2 GB on a free Dropbox account) |
+| Google Cloud OAuth client and Drive API, Microsoft app registration, Dropbox app | Free |
 
-**You need** a Google account (and, to offer OneDrive, a Microsoft account), Windows PowerShell 5.1 or PowerShell 7, and [Node.js](https://nodejs.org/) 22 or later.
+**You need** a Google account (and a Microsoft account to offer OneDrive, a Dropbox account to offer Dropbox), Windows PowerShell 5.1 or PowerShell 7, and [Node.js](https://nodejs.org/) 22 or later.
 
 <details>
-<summary><b>Step by step:</b> Firebase, the Google OAuth client, OneDrive, deploying</summary>
+<summary><b>Step by step:</b> Firebase, the Google OAuth client, OneDrive, Dropbox, deploying</summary>
 
 ### 1. Create a Firebase project
 
@@ -359,14 +365,26 @@ In the [Google Cloud console](https://console.cloud.google.com/):
 
 ### 3. Add OneDrive (optional)
 
-Skip this to offer Google Drive and **This device** only. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **App registrations → New registration**:
+Skip this to leave OneDrive out. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **App registrations → New registration**:
 
 1. **Name:** for example "Secure Box". **Supported account types:** accounts in any organizational directory *and* personal Microsoft accounts.
 2. **Redirect URI:** choose the **Single-page application** platform and enter `https://<site>.web.app/index.html`. Then, under **Authentication**, add `https://<site>.firebaseapp.com/index.html` and `http://localhost:8080/index.html` to the same platform. It must be *Single-page application*, not *Web*: Secure Box finishes signing in from the browser.
 3. **API permissions → Add a permission → Microsoft Graph → Delegated permissions:** `Files.ReadWrite.AppFolder`. Sign-in also asks for `openid`, `profile`, `email` and `offline_access`, which need no setup.
 4. Copy the **Application (client) ID**.
 
-### 4. Deploy
+### 4. Add Dropbox (optional)
+
+Skip this to leave Dropbox out. In [Dropbox's Developer Console](https://www.dropbox.com/developers/apps), choose **Create app**:
+
+1. **Scoped access**, then **App folder**: Secure Box then has a folder of its own in each person's Dropbox, and can't see anything else.
+2. **Name:** any name no other Dropbox app has. The app's folder gets the same name (**App folder name** on the **Settings** tab, which has to be free too). Put that name in `src/core/clouds.js`, as Dropbox's `ownFolder`, so Secure Box tells people the right folder to look in. Once someone has signed in, leave it as it is: their folder keeps the name it had.
+3. **Settings → OAuth 2 → Redirect URIs:** `https://<site>.web.app/index.html`, `https://<site>.firebaseapp.com/index.html` and `http://localhost:8080/index.html`. Leave **Allow public clients** on: Secure Box finishes signing in from the browser (PKCE).
+4. **Permissions:** tick `account_info.read`, `files.metadata.read`, `files.content.read` and `files.content.write`, then save. A permission added later takes effect only once each person signs in again.
+5. Copy the **App key** from the **Settings** tab. Secure Box never uses the App secret.
+
+**Who can sign in.** A new app works only with your own Dropbox account, until you choose **Enable additional users** on the **Settings** tab: then up to 500 people can use it. Once 50 have, you have two weeks to get Dropbox's approval (**Apply for production**, on the same tab), or new people can't join until you have it. You can apply sooner, but Dropbox reviews an app only once 50 people use it, unless you give it a reason to look earlier (**Request early review**). Until it's approved, Dropbox first asks each person whether they trust its developer. An approved app can't be renamed.
+
+### 5. Deploy
 
 Install the Firebase CLI and sign in once:
 
@@ -378,7 +396,7 @@ npm install -g firebase-tools
 firebase login
 ```
 
-Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive:
+Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive and `-DropboxAppKey <app-key>` to offer Dropbox:
 
 ```bash
 .\deploy-firebase.ps1 -Project <project-id> -GoogleClientId <client-id>
@@ -386,12 +404,12 @@ Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive:
 
 The script writes `public/assets/config.json`, builds the app from the locked dependencies (`npm ci`, then `npm run build` with its security check), and runs `firebase deploy`, which publishes `dist/` with the security headers from `firebase.json`. It remembers its settings in `deploy.settings.json`, so later deploys are just `.\deploy-firebase.ps1`. If Windows refuses to run scripts, use `powershell -ExecutionPolicy Bypass -File .\deploy-firebase.ps1`, which applies to that one run only.
 
-### 5. Keep the same Google project and Microsoft app
+### 6. Keep the same Google project, Microsoft app and Dropbox app
 
-What Secure Box can see in a cloud depends on the app it connects as. Google Drive shows it only the files its own Google Cloud project made, and OneDrive only its app registration's folder. If either changes, every vault already made looks gone to Secure Box, though nothing is deleted. So:
-- Keep the Google Cloud project and the Microsoft app registration once people have vaults, and give each a second owner. A new OAuth client in the same Google project is fine: Google deletes OAuth clients that go unused for six months, and a new one there sees everything the old one did.
-- If one is deleted by mistake, restore it within 30 days: a Google project or OAuth client from the Cloud console, a Microsoft app registration from **App registrations → Deleted applications**. Vaults then reappear by themselves (Google says a restored client can take a few days to work again).
-- The deploy script refuses a client ID from another Google project, or another Microsoft app registration. To switch on purpose, keep the old one working and run it with `-NewCloudApps`. The old one becomes Secure Box's previous connection: when the new one finds no vault, Secure Box offers **Bring it over**, signs in through the old one too, and copies the vault across exactly as stored. Once everyone's vault is across, run it with `-ForgetPreviousCloudApps`.
+What Secure Box can see in a cloud depends on the app it connects as. Google Drive shows it only the files its own Google Cloud project made, and OneDrive and Dropbox only the folder they gave that app. If one of them changes, every vault already made there looks gone to Secure Box, though nothing is deleted. So:
+- Keep the Google Cloud project, the Microsoft app registration and the Dropbox app once people have vaults, and give the first two a second owner. A new OAuth client in the same Google project is fine: Google deletes OAuth clients that go unused for six months, and a new one there sees everything the old one did.
+- If one is deleted by mistake, restore it within 30 days: a Google project or OAuth client from the Cloud console, a Microsoft app registration from **App registrations → Deleted applications**. Vaults then reappear by themselves (Google says a restored client can take a few days to work again). A deleted Dropbox app has no undo of its own: ask [Dropbox's developer support](https://www.dropbox.com/developers/contact) to bring it back.
+- The deploy script refuses a client ID from another Google project, another Microsoft app registration or another Dropbox app. To switch on purpose, keep the old one working and run it with `-NewCloudApps`. The old one becomes Secure Box's previous connection: when the new one finds no vault, Secure Box offers **Bring it over**, signs in through the old one too, and copies the vault across exactly as stored. Once everyone's vault is across, run it with `-ForgetPreviousCloudApps`.
 - If the old one is gone for good, people can still bring their vault back from their cloud's own download ([Recovery](#recovery)).
 
 </details>
@@ -409,6 +427,10 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 | OneDrive asks you to sign in again | Normal once a day: Microsoft lets apps in a browser renew their access for 24 hours at most. |
 | Microsoft sign-in: "Cross-origin token redemption is permitted only for the 'Single-Page Application' client-type" | Move the redirect URIs to the **Single-page application** platform (step 3), not *Web*. |
 | Microsoft sign-in: "The redirect URI … does not match" | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost. |
+| Dropbox says "Before you connect this app…" | It asks that for every app it hasn't reviewed yet, which it does once 50 people use it. Check that you opened Secure Box at its own address, then choose **Continue**: the next page lists what Secure Box may see, which is only its own folder. On your site's `https` address Dropbox shows both pages only the first time; on `localhost`, at every sign-in. |
+| "Reconnect Dropbox" appears | Normal after 4 hours: one click, and your vault stays unlocked. |
+| Dropbox shows an error about `redirect_uri` | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost (step 4). |
+| Dropbox says the app has reached its user limit | It's still in development: choose **Enable additional users**, or apply for production (step 4). |
 | A video won't play | The browser doesn't support that codec. Download it, or convert it to MP4 (H.264) or WebM. |
 | `firebase.ps1 cannot be loaded` | PowerShell is blocking npm's script wrapper. Run `firebase.cmd login` instead; the deploy script already uses `firebase.cmd`. |
 | Firebase deploy fails: not signed in, or project not found | Run `firebase login`. Check the project ID under Firebase console → Project settings, and open Hosting → Get started once. |
@@ -419,8 +441,8 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 <summary><b>Removing Secure Box</b></summary>
 
 1. Take the app offline: run `firebase hosting:disable --project <project-id>`, or delete the Firebase project.
-2. Each person can delete the `Secure Box` folder from their Google Drive, or `Apps/Secure Box` from their OneDrive, and the vault on their device from the ⋯ menu. Export anything you need first.
-3. Remove the app's access at myaccount.google.com → Security → Third-party connections, and for OneDrive at account.live.com/consent/Manage. Delete the Microsoft app registration too, if you made one.
+2. Each person can delete the `Secure Box` folder from their Google Drive, `Apps/Secure Box` from their OneDrive or `Apps/Secure Box Vault` from their Dropbox, and the vault on their device from the ⋯ menu. Export anything you need first.
+3. Remove the app's access at myaccount.google.com → Security → Third-party connections, for OneDrive at account.live.com/consent/Manage, and for Dropbox at dropbox.com/account/connected_apps. Delete the Microsoft app registration and the Dropbox app too, if you made them.
 
 </details>
 
@@ -439,7 +461,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 119 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive and OneDrive), saves that cross on Google Drive, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs 220 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, a browser that refuses folders, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 
@@ -478,8 +500,11 @@ src/
     zip-core.js         streaming ZIP writer (CRC-32, ZIP64) used by the service worker
     stream.js           starts the service worker and builds its file URLs
     trusted.js          the page's one Trusted Types policy (the service worker and workers)
-    backend.js          cloud storage: Google Drive and OneDrive (key ring, vault, encrypted files)
-    google.js, microsoft.js   sign-in, pop-ups, REST calls
+    clouds.js           the clouds a vault can live in, and what each one's storage and bin are called
+    backend.js          cloud storage: Google Drive, OneDrive and Dropbox (key ring, vault, encrypted files)
+    google.js, microsoft.js, dropbox.js, popup.js   sign-in, pop-ups, REST calls
+    failure.js          what went wrong with storage or the connection, in words
+    waiting.js          deletes that wait for room in a full storage
     transfer.js         moving a vault: what a place holds, copying encrypted files, reading back
     retry.js            uploads survive a passing failure: retry, then resume where it got to
     localbox.js         .sbox format: account and password key copies, folder boxes, ZIP reading
@@ -497,12 +522,14 @@ src/
     migrate.js          Move or copy this vault: looking at a place, copying, combining
     bringover.js        a vault brought over from Secure Box's previous connection to a cloud
     gone.js             a vault deleted or moved outside Secure Box while open: the ways back
+    damaged.js          a damaged vault or key ring: earlier versions, backups
+    storage.js, waiting.js   a full storage: warnings, and deletes that finish once there's room
     textedit.js         saving a .txt file edited in the viewer, and what if it changed meanwhile
     files.js            folders, choosing, uploads (parallel, batched), downloads, deletes
     thumbs.js           thumbnails in the Files tab: loaded for what's in view, a few at a time
     tools.js            Encrypt & decrypt: .sbox files and messages, with or without a vault
     passwords.js        items, export and import, master password, Emergency Kit, key ring backup
-    windows.js, nav.js, prefs.js, memory.js, places.js, bridge.js, store.js, io.js, viewer.js
+    windows.js, nav.js, prefs.js, memory.js, places.js, bridge.js, store.js, io.js, viewer.js, explain.js, faults.js
   ui/                   React components: shell, home (the Vault tab), passwords, files, viewer,
                         tools, dialogs (Move or copy among them), common
   workers/              a small worker pool: document parsing, thumbnails, folder and backup packing

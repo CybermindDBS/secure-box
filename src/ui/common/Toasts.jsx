@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { dismissToast, modals, toasts } from '../../session/bridge.js';
+import { dismissToast, modals, toasts, waitsBehind } from '../../session/bridge.js';
 import { useStore } from '../hooks.js';
 import { Icon } from './Icon.jsx';
 
@@ -42,16 +42,25 @@ function Toast({ toast }) {
   );
 }
 
-export function Toasts() {
-  const list = useStore(toasts);
-  const top = useStore(modals).at(-1);
-  const region = (
+function Region({ list }) {
+  return (
     <div className="toasts" aria-live="polite">
       {list.map((toast) => (
         <Toast key={toast.id} toast={toast} />
       ))}
     </div>
   );
-  // An open modal dialog covers the page and takes every click: toasts go in the one on top.
-  return top ? createPortal(region, top) : region;
+}
+
+export function Toasts() {
+  const list = useStore(toasts);
+  const top = useStore(modals).at(-1);
+  // An open modal dialog covers the page and takes every click: toasts go in the one on top, but
+  // for notes from before it opened, which wait behind it.
+  return (
+    <>
+      <Region list={top ? list.filter((toast) => waitsBehind(toast, top)) : list} />
+      {top ? createPortal(<Region list={list.filter((toast) => !waitsBehind(toast, top))} />, top) : null}
+    </>
+  );
 }

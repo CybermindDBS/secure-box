@@ -10,6 +10,35 @@
   padding-top: 22px;
 }
 
+/* Folders, files and accounts are named here: a long name breaks rather than running off the side. */
+.move-dialog :is(h2, p, small, strong, .btn) {
+  overflow-wrap: anywhere;
+}
+
+/* The last button may name the place: it takes a second line, and the ones beside it keep theirs. */
+.move-dialog .dialog-foot {
+  flex-wrap: nowrap;
+}
+
+.move-dialog .dialog-foot .btn {
+  flex: none;
+}
+
+.move-dialog .dialog-foot .btn:last-child {
+  flex: 0 1 auto;
+  height: auto;
+  min-height: 38px;
+  padding-block: 8px;
+  line-height: 1.3;
+  white-space: normal;
+}
+
+@media (pointer: coarse) {
+  .move-dialog .dialog-foot .btn:last-child {
+    min-height: 40px;
+  }
+}
+
 .move-dialog h2 {
   margin-bottom: 10px;
   font-size: 17px;
@@ -26,6 +55,19 @@
 .move-body > .panel-text,
 .move-body > .panel-hint {
   margin: 0;
+}
+
+/* A place that can't be chosen here says why, so only the rest of its row is dimmed. */
+.move-dest-list .place-row:disabled {
+  opacity: 1;
+}
+
+.move-dest-list .place-row:disabled :is(.place-row-icon, strong, .place-row-go) {
+  opacity: 0.55;
+}
+
+.move-dest-list .place-row:disabled small {
+  color: var(--text-2);
 }
 
 /* From → To */
@@ -88,12 +130,19 @@
   font-weight: 600;
 }
 
+/* The account in full: it's what tells two accounts of the same cloud apart. */
 .move-place-text span {
-  overflow: hidden;
   color: var(--text-2);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+/* Another account there: small, under the one it's instead of, with room for a finger around it. */
+.move-place .move-place-other {
+  justify-self: start;
+  margin: 1px -8px -10px;
+  padding: 4px 8px 10px;
+  font-size: 12px;
 }
 
 @media (max-width: 460px) {
@@ -103,6 +152,10 @@
 
   .move-route-arrow {
     height: 12px;
+  }
+
+  /* Only the arrow turns. Its row, turned, would lie across the dialog and take its clicks. */
+  .move-route-arrow .icon {
     transform: rotate(90deg);
   }
 }
@@ -313,13 +366,10 @@
   margin-bottom: 0;
 }
 
-.dialog-foot.is-wrap {
-  flex-wrap: wrap;
-}
-
 /* What happens, in order (a ChooseDialog's steps) */
 .dialog-steps {
   display: grid;
+  grid-template-columns: minmax(0, 1fr); /* no wider than the dialog, whatever a step names */
   gap: 6px;
   margin: 10px 0 0;
   padding-left: 22px;

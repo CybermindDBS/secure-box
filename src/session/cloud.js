@@ -3,6 +3,7 @@
  * locking), the idle and session locks, and locking every Secure Box window together.
  */
 import { wipe } from '../core/crypto.js';
+import { reconnectDropboxWithPopup } from '../core/dropbox.js';
 import { forgetStreams, lockStreams, streamsBusy } from '../core/stream.js';
 import { GoogleError, reconnectWithPopup } from '../core/google.js';
 import { reconnectMicrosoftWithPopup, refreshMicrosoft } from '../core/microsoft.js';
@@ -13,14 +14,14 @@ import { stopWorkers } from '../workers/pool.js';
 import { answerAll, ask, confirmDialog, dismissDialogs, loadPart, toast, toasts } from './bridge.js';
 import { files } from './files.js';
 import { revokeDownloads, wipeClipboard } from './io.js';
-import { lockedAt, rememberLock, setLockReason } from './memory.js';
-import { companyName, isDevice, providerName } from './places.js';
+import { dropboxSignedIn, lockedAt, rememberLock, setLockReason } from './memory.js';
+import { clientIdOf, companyName, isDevice, providerName } from './places.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
 import { channel } from './windows.js';
 import { workCount, workWhat } from './work.js';
-import { failedSentence, tellFailed } from './explain.js';
+import { failedSentence, reconnectWords, tellFailed } from './explain.js';
 
 // ===========================================================================
 // Saving & syncing
@@ -71,7 +72,7 @@ export function commit(change) {
             if (err.code === 'overwrote') replaced = err;
             continue;
           }
-          // Reads were tried again already (google.js, microsoft.js): only a save is tried again
+          // Reads were tried again already (the clouds' own clients): only a save is tried again
           // here. Offline, it waits for the connection instead (passwords.js, 'secure-box:online').
           if (!writing || !transient(err) || isOffline(err)) throw err;
           const ms = backoff(waits++, err.retryAfter);
@@ -142,7 +143,7 @@ export async function syncNow({ quiet = false } = {}) {
   setSyncStatus('syncing');
   try {
     await saveChain;
-    const changed = await pullLatest();
+    const changed = await (quiet ? pullLatest() : connected(pullLatest));
     // The open item stays open unless it's gone (one still being saved here, or not saved, isn't).
     if (changed && !state.vault.items.some((it) => it.id === state.selectedId) && !state.drafts.has(state.selectedId)) state.selectedId = null;
     state.syncProblem = '';
@@ -174,6 +175,12 @@ export const isGone = (err) => err?.code === 'gone' || err?.code === 'trashed' |
 /** The open vault can't be saved to until it's back: gone (isGone), or its file damaged. */
 const needsRecovery = (err) => isGone(err) || err?.code === 'damaged';
 
+/**
+ * Whether the cloud's bin still lists a vault that was deleted, so it can be restored there. Only
+ * Dropbox tells (backend.js, restorable); it's taken to be there otherwise.
+ */
+export const stillInBin = async (backend) => (backend.restorable ? backend.restorable().catch(() => true) : true);
+
 let allowing = null;
 
 /**
@@ -193,8 +200,19 @@ export function allowFolderAgain(err, { saving = true } = {}) {
     });
     if (!ok) return false;
     // Straight after the click: the browser asks only then.
-    if (await backend.allowAgain().catch(() => false)) return true;
-    toast(`Secure Box still can’t use “${backend.name}”`, 'error', { detail: 'The browser didn’t allow it. Try again to be asked again.' });
+    let off = false; // "File editing" is off, so it doesn't ask at all
+    const allowed = await backend.allowAgain().catch((refusal) => {
+      off = refusal?.code === 'editing-off';
+      return false;
+    });
+    if (allowed) return true;
+    // Only closing Secure Box helps then, and what isn't saved would go with it.
+    const wayOn = `${saving ? 'Copy what isn’t saved, turn “File editing” on' : 'Turn it on'} in the browser’s site settings, then close Secure Box and open it again.`;
+    toast(
+      `Secure Box still can’t use “${backend.name}”`,
+      'error',
+      off ? { detail: `Your browser has “File editing” turned off for this site. ${wayOn}`, button: 'Got it' } : { detail: 'The browser didn’t allow it. Try again to be asked again.' },
+    );
     return false;
   })().finally(() => {
     allowing = null;
@@ -259,7 +277,7 @@ export function syncLabel(status, { unsaved = false, problem = '', waiting = fal
 export const describeSaveError = (err) => failedSentence(err);
 
 // ===========================================================================
-// Cloud access: tokens last an hour; reconnect without locking
+// Cloud access: tokens last an hour (Dropbox: a few); reconnect without locking
 // ===========================================================================
 export function driveFresh(margin = 5 * 60_000) {
   return DEMO || !state.backend || state.backend.tokenExpiresAt() - Date.now() > margin;
@@ -307,35 +325,66 @@ export function refreshQuietly() {
 
 let reconnecting = null;
 
-/** The Reconnect dialog's button: signs in again in a pop-up, for the same account. */
-export async function reconnectNow(signal) {
-  const microsoft = state.auth?.provider === 'microsoft';
-  const result = microsoft
-    ? await reconnectMicrosoftWithPopup({ clientId: state.config.microsoftClientId, loginHint: state.identity.email, previous: state.auth, signal })
-    : await reconnectWithPopup({ clientId: state.config.googleClientId, loginHint: state.identity.email, expectedSub: state.identity.sub, signal });
+/**
+ * The Reconnect dialog's button: signs in again in a pop-up, for the same account. `onAnswer`: you're
+ * done in the pop-up, and the rest is up to Secure Box (a few seconds, with Dropbox).
+ */
+export async function reconnectNow(signal, onAnswer) {
+  const provider = state.auth?.provider;
+  const signIn = { clientId: clientIdOf(provider), loginHint: state.identity.email, signal, onAnswer };
+  const result =
+    provider === 'microsoft'
+      ? await reconnectMicrosoftWithPopup({ ...signIn, previous: state.auth })
+      : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...signIn, expectedSub: state.identity.sub });
+  if (provider === 'dropbox') dropboxSignedIn();
   useToken(result);
   // Every other Secure Box window of this browser can use the new token too.
   channel?.postMessage({ type: 'token', sub: state.identity.sub, accessToken: result.accessToken, expiresAt: result.expiresAt });
   toast(`Reconnected to ${providerName()}`);
 }
 
-/** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out. */
+/** Whether the cloud ended the access before its time was up, and didn't just let it run out. */
+export const accessEndedEarly = () => Boolean(state.backend?.endedEarly?.());
+
+/** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out, or the cloud ended it. */
 export async function ensureDrive() {
   if (driveFresh()) return;
   if (await refreshQuietly()) return;
   reconnecting ??= ask('reconnect', {
     provider: state.provider,
-    title: `Reconnect ${providerName()}`,
-    text:
-      state.auth?.provider === 'microsoft'
-        ? 'Microsoft asks you to sign in again once a day. Reconnect to keep working — your vault stays unlocked.'
-        : 'For your security, Google’s access lasts one hour. Reconnect to keep working — your vault stays unlocked.',
+    ...reconnectWords(state.provider, accessEndedEarly()),
     company: companyName(),
   }).finally(() => {
     reconnecting = null;
   });
   const ok = await reconnecting;
   if (!ok) throw new GoogleError('cancelled', `${providerName()} is disconnected. Reconnect to continue.`);
+}
+
+/**
+ * Runs `work` once the cloud can be used (ensureDrive). Its access can also turn out to be over only
+ * then, when the cloud ended it before its time: that too asks to Reconnect, and `work` runs again
+ * (what the cloud refused wasn't done). For what you've just asked for: an upload waits in its
+ * panel instead, and a check in the background says nothing.
+ */
+export async function connected(work) {
+  await ensureDrive();
+  try {
+    return await work();
+  } catch (err) {
+    if (err?.code !== 'expired') throw err;
+    await reconnectAfterRefusal();
+    return work();
+  }
+}
+
+/**
+ * ensureDrive, after the streaming worker was refused: it reads from the cloud by itself, so this
+ * page may not know yet that the sign-in isn't taken any more. A small request of its own tells.
+ */
+export async function reconnectAfterRefusal() {
+  if (driveFresh()) await state.backend.vaultRevision().catch(() => {});
+  return ensureDrive();
 }
 
 // ===========================================================================
@@ -532,8 +581,8 @@ function busyElsewhere(expected = null, wait = 300) {
 }
 
 export const counted = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : '');
-/** "a", "a and b", "a, b and c". */
-const listOf = (parts) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`);
+/** "a", "a and b", "a, b and c" (or with another `word` before the last). */
+export const listOf = (parts, word = 'and') => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} ${word} ${parts[parts.length - 1]}`);
 
 /**
  * What's under way, in words ("2 uploads and moving your vault"), and whether it's one thing.

@@ -5,19 +5,19 @@
  */
 import { parseKeyring, trustedRevision, verifyRevision } from '../core/keyring.js';
 import { BROWSER_VAULT } from '../experiments.js';
-import { allowFolder, BROWSER_GONE, createLocalBackend, findLocalVaults, forgetFolder, LocalError, localSupport, readBackup, vaultIn } from '../core/localstore.js';
+import { allowFolder, BROWSER_GONE, createLocalBackend, findLocalVaults, folderWindowFailed, forgetFolder, LocalError, localSupport, readBackup, vaultIn } from '../core/localstore.js';
 import { formatBytes } from '../core/filetypes.js';
 import { parseEnvelope } from '../core/vault.js';
 import { runTask } from '../workers/pool.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, counted, lock, saveChain, vaultGone } from './cloud.js';
+import { commit, counted, listOf, lock, saveChain, vaultGone } from './cloud.js';
 import { files, noteCopy } from './files.js';
 import { downloadFile, pickFiles } from './io.js';
 import * as memory from './memory.js';
-import { deviceUnavailable, folderPath, isDevice } from './places.js';
+import { deviceUnavailable, folderPath, isDevice, providerName, readyClouds } from './places.js';
 import { DEMO, publish, state } from './store.js';
 import { channel } from './windows.js';
-import { handleError, openAccount, showError, showPanel, showWelcome, showWorking, spreadKeyring, streamingReady } from './vaults.js';
+import { handleError, openAccount, setGateError, showError, showPanel, showWelcome, showWorking, spreadKeyring, streamingReady } from './vaults.js';
 
 export const notifyVaultChanged = () => channel?.postMessage({ type: 'vault-changed', provider: 'local', kid: state.master?.kid });
 
@@ -35,14 +35,37 @@ export const deviceBackend = (options) => {
 /** Chrome won't let a site use Documents, Desktop or Downloads themselves, only folders inside them (#9). */
 export const FOLDER_HINT = 'Choose a folder inside Documents, or make one in the picker (for example “Vaults”). Browsers don’t allow Documents, Desktop or Downloads themselves.';
 
-/** The folder picker, opening in Documents. Resolves null when cancelled. */
+/** Where a vault can be used on several devices, in words: "Google Drive, OneDrive or Dropbox". */
+export const placesForSeveral = () => listOf(readyClouds().map((provider) => providerName(provider)), 'or');
+
+/**
+ * Whether the open vault still has to say that it's for one device only: once in this browser,
+ * until OK. Another app may sync its folder, and when two devices save before it has, that app
+ * keeps only one of the two files, or puts the other one aside under another name or out of sight.
+ */
+export const oneDeviceNote = () => isDevice() && state.backend.where === 'folder' && !state.device.oneDeviceOk && !memory.oneDeviceExplained();
+
+/** The note's OK. It stays away for this visit even where the browser keeps nothing. */
+export function closeOneDeviceNote() {
+  memory.noteOneDeviceExplained();
+  setDevice({ oneDeviceOk: true });
+}
+
+/** The folder picker, opening in Documents. Resolves null when cancelled; throws why, in words, when it didn't open. */
 export async function pickVaultFolder() {
   try {
     return await window.showDirectoryPicker({ id: 'secure-box-local', mode: 'readwrite', startIn: 'documents' });
   } catch (err) {
     if (err.name === 'AbortError') return null;
-    throw err;
+    console.error(err);
+    throw folderWindowFailed(err);
   }
+}
+
+/** The same from a card, which says itself why it didn't open (null then too). */
+async function pickFolderAtGate() {
+  setGateError('');
+  return pickVaultFolder().catch((err) => void setGateError(err.message));
 }
 
 /**
@@ -150,8 +173,11 @@ export async function createDeviceVault(where) {
   if (!inFolder && !inBrowser) return showDeviceNew(deviceUnavailable());
   let handle = null;
   if (inFolder) {
-    handle = await pickVaultFolder();
+    handle = await pickFolderAtGate();
     if (!handle) return;
+    // The card says that a vault here is for one device only, so a new one needn't say it again.
+    // One that's in the folder already does: another device may be using it.
+    if (!(await vaultIn(handle))) memory.noteOneDeviceExplained();
   } else if (BROWSER_VAULT) {
     navigator.storage?.persist?.().catch(() => {}); // ask the browser to keep it (Firefox asks the person)
   }
@@ -162,8 +188,15 @@ export async function allowDeviceFolder() {
   const pick = state.devicePick;
   if (!pick) return showWelcome();
   // A folder that's gone can't be allowed: opening it then says what happened.
-  const allowed = await allowFolder(pick.handle).catch((err) => (err.name === 'NotFoundError' ? 'gone' : Promise.reject(err)));
-  if (!allowed) return showPanel('device-allow', { name: pick.name, error: 'Secure Box wasn’t allowed to open the folder.' });
+  setGateError('');
+  let refused = 'Secure Box wasn’t allowed to open the folder.';
+  const allowed = await allowFolder(pick.handle).catch((err) => {
+    if (err.name === 'NotFoundError') return 'gone';
+    if (err.why) refused = err.message;
+    else console.error(err);
+    return false;
+  });
+  if (!allowed) return setGateError(refused);
   await useDeviceVault(pick);
 }
 
@@ -212,8 +245,8 @@ async function restoreCopies(backend, backup, say) {
 
 /**
  * Vault tab → This device → Restore a backup: makes this device's vault from a backup, or from a
- * vault's folder downloaded from Google Drive or OneDrive (the way back when Secure Box can't see
- * it there any more).
+ * vault's folder downloaded from Google Drive, OneDrive or Dropbox (the way back when Secure Box
+ * can't see it there any more).
  */
 export async function restoreDeviceFromGate() {
   const files = await pickRestore();
@@ -287,11 +320,16 @@ export async function restoreDamagedDevice() {
 export async function allowDeviceAgain() {
   const backend = state.backend;
   if (!isDevice() || !backend?.allowAgain) return openDeviceVault();
-  if (!(await backend.allowAgain().catch(() => false))) {
-    return showError({ title: 'Can’t open your vault right now', message: `The browser didn’t allow Secure Box to use “${backend.name}”. Choose Allow it again to be asked again.`, action: 'device-allow-again', actionLabel: 'Allow it again' });
-  }
+  let refused = `The browser didn’t allow Secure Box to use “${backend.name}”. Choose Allow it again to be asked again.`;
+  const allowed = await backend.allowAgain().catch((err) => {
+    if (err.why) refused = err.message;
+    return false;
+  });
+  if (!allowed) return showError({ title: 'Can’t open your vault right now', message: refused, action: 'device-allow-again', actionLabel: 'Allow it again' });
   await openAccount();
 }
+
+const OTHERS_STAY = 'Your vaults in the cloud aren’t affected.';
 
 /** Recovery or problem card → Delete this vault: for a vault on this device that can't be opened any more. */
 export async function deleteDeviceAtGate() {
@@ -299,7 +337,7 @@ export async function deleteDeviceAtGate() {
   const backend = state.backend;
   const ok = await confirmDialog({
     title: 'Delete the vault on this device?',
-    message: `This deletes its passwords and files from ${placeOf(backend)} for good, without opening it.${backend.where === 'folder' ? ' Anything else in that folder stays.' : ''} Your Google Drive and OneDrive vaults aren’t affected.`,
+    message: `This deletes its passwords and files from ${placeOf(backend)} for good, without opening it.${backend.where === 'folder' ? ' Anything else in that folder stays.' : ''} ${OTHERS_STAY}`,
     confirmLabel: 'Delete vault',
     danger: true,
   });
@@ -373,7 +411,7 @@ async function restoreDeviceHere(missingKid) {
 
 /** Missing-vault card → Find the folder: the vault's folder was moved or renamed outside Secure Box. */
 export async function relocateDevice() {
-  const handle = await pickVaultFolder();
+  const handle = await pickFolderAtGate();
   if (!handle) return;
   const kid = await vaultIn(handle);
   if (!kid) {
@@ -607,7 +645,7 @@ export async function deleteDevice() {
     message: [
       what ? `This deletes its ${what} from ${placeOf(backend)} for good, then locks Secure Box.` : `It’s empty. This deletes it from ${placeOf(backend)}, then locks Secure Box.`,
       backend.where === 'folder' ? 'Anything else in that folder stays.' : what && !memory.backupAt(state.master.kid) ? 'It has never been backed up.' : '',
-      'Your Google Drive and OneDrive vaults aren’t affected.',
+      OTHERS_STAY,
     ].filter(Boolean).join(' '),
     confirmLabel: 'Delete vault',
     danger: true,

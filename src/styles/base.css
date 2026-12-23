@@ -85,6 +85,7 @@ body {
   background: var(--bg);
   color: var(--text);
   font: 14.5px/1.5 var(--font);
+  overflow-wrap: break-word; /* a long file, folder or account name in a message breaks, rather than running off the side */
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -996,11 +997,9 @@ strong {
 }
 
 .menu-email {
-  overflow: hidden;
   font-size: 13.5px;
   font-weight: 560;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .menu-item {
@@ -1079,6 +1078,11 @@ a.menu-item {
   width: min(420px, calc(100vw - 24px));
 }
 
+/* Room for three buttons in a row, one of them busy (Reconnect, with something to do first) */
+.dialog-sm.is-wide {
+  width: min(460px, calc(100vw - 24px));
+}
+
 /* Exporting and importing passwords: room for the two choices, and a file name of any length wraps */
 .export-dialog {
   width: min(480px, calc(100vw - 24px));
@@ -1126,8 +1130,14 @@ a.menu-item {
   margin-bottom: 0;
 }
 
+.dialog-sm .panel-text + .panel-text {
+  margin-top: 10px;
+}
+
+/* A dialog's buttons: ones that don't fit beside the others take a row of their own. */
 .dialog-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 14px 24px 20px;
@@ -1377,6 +1387,10 @@ a.menu-item {
   color: #7ee2a8;
 }
 
+.toast > span {
+  min-width: 0; /* its words may break (see body) */
+}
+
 .toast-error .icon {
   color: #ff8a80;
 }
@@ -1446,6 +1460,31 @@ a.menu-item {
 .toast-button:focus-visible {
   outline: 2px solid #7ee2a8;
   outline-offset: 2px;
+}
+
+/* On narrower phones a note's button goes under its words: beside it they'd be a thin, tall column.
+   The uploads box's goes under its title: beside it, it would push ✕ out of the box. */
+@media (max-width: 375px) {
+  .toast.is-note {
+    flex-wrap: wrap;
+  }
+
+  .toast.is-note > :is(.toast-text, span) {
+    flex: 1 1 calc(100% - 28px); /* what the icon leaves */
+  }
+
+  .toast.is-note > .toast-button {
+    margin-left: auto;
+  }
+
+  .transfers-head {
+    flex-wrap: wrap;
+  }
+
+  .transfers-head > .btn {
+    order: 1;
+    flex: 0 0 calc(100% - 8px); /* the head has 8px less on the right, for ✕ */
+  }
 }
 
 /* ---------- Small screens ---------- */
@@ -1728,11 +1767,15 @@ a.menu-item {
 }
 
 .source-option-text small {
-  overflow: hidden;
   color: var(--text-3);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+}
+
+/* An email address among other words (common/Address.jsx) */
+.address {
+  display: inline-block;
+  max-width: 100%;
 }
 
 .source-foot {
@@ -2720,7 +2763,7 @@ a.menu-item {
   display: grid;
   justify-items: center;
   gap: 8px;
-  max-width: 420px;
+  max-width: 480px; /* room for three buttons in a row */
   padding: 24px;
   color: #b4b2ac;
   text-align: center;
@@ -2733,6 +2776,8 @@ a.menu-item {
 
 .viewer-message-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin-top: 14px;
 }
@@ -3294,6 +3339,12 @@ a.menu-item {
     height: 38px;
   }
 
+  /* Between the arrows (up to 64px from each side), which would lie over its words */
+  .viewer-message {
+    max-width: min(420px, calc(100vw - 144px));
+    padding-inline: 0;
+  }
+
   .viewer-video,
   .viewer-doc {
     padding: 12px;
@@ -3662,9 +3713,8 @@ a.menu-item {
 }
 
 .local-where span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .local-pill {
@@ -3714,8 +3764,21 @@ a.menu-item {
   flex: 1 1 220px;
 }
 
-.local-strays > .icon {
+.local-strays > .icon,
+.local-one-device .icon {
   color: #d97706;
+}
+
+/* Said once: the icon keeps to the first line of the words, however many there are. */
+.local-one-device > span {
+  position: relative;
+  padding-left: 26px;
+}
+
+.local-one-device .icon {
+  position: absolute;
+  top: 0.1em;
+  left: 0;
 }
 
 .local-setup {
@@ -4314,6 +4377,15 @@ a.menu-item {
 
   .local-status {
     margin: 0 8px 6px;
+  }
+
+  /* The buttons go under the words. */
+  .local-one-device > span {
+    flex-basis: 100%;
+  }
+
+  .local-one-device > span + .btn {
+    margin-left: 26px;
   }
 
   .local-setup {

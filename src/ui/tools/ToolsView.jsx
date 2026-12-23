@@ -32,6 +32,7 @@ import {
   toolsStore,
   unlockForTools,
 } from '../../session/tools.js';
+import { WithAddress } from '../common/Address.jsx';
 import { Check, FormError, PasswordInput, StrengthMeter } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { Segmented } from '../common/Segmented.jsx';
@@ -199,7 +200,9 @@ function WhoCanOpen({ what, share, setShare, password, setPassword, confirm, set
         </span>
         <span className="who-text">
           <strong>You, with your master password</strong>
-          <small>{vaultLabel()}</small>
+          <small>
+            <WithAddress text={vaultLabel()} />
+          </small>
         </span>
         <Icon name="check" size={16} className="who-check" />
       </div>

@@ -373,6 +373,11 @@ export async function zipEntries(content) {
       }
       e += 4 + fieldLength;
     }
+    const next = at + 46 + nameLength + extraLength + commentLength;
+    if (path === '/') {
+      at = next; // the folder itself, as Dropbox names it in its downloads: there's nothing in it
+      continue;
+    }
     const dir = path.endsWith('/');
     // Stored as is (Secure Box's own ZIPs), or deflated (as Google Drive and others pack downloads).
     if (!((method === 0 && packed === length) || method === 8)) throw new BoxError('zip', 'This ZIP file is packed in a way Secure Box doesn’t read.');
@@ -382,7 +387,7 @@ export async function zipEntries(content) {
       throw damaged('This folder box contains an unsafe path.');
     }
     out.push({ path, dir, size: length, packed, method, offset, crc: v.getUint32(at + 16, true) });
-    at += 46 + nameLength + extraLength + commentLength;
+    at = next;
   }
   return out;
 }

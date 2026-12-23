@@ -1,21 +1,40 @@
 /**
- * The places a vault can live (Google Drive, OneDrive, this device) and how the screens name
- * them: the same words on the Vault tab, in the vault switcher and in every message.
+ * The places a vault can live (Google Drive, OneDrive, Dropbox, this device) and how the screens
+ * name them: the same words on the Vault tab, in the vault switcher and in every message.
  */
-import { createCloudBackend, createOneDriveBackend } from '../core/backend.js';
+import { createCloudBackend, createDropboxBackend, createOneDriveBackend } from '../core/backend.js';
+import { CLOUD_IDS, cloud } from '../core/clouds.js';
 import { localSupport } from '../core/localstore.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { VaultCipher } from '../core/vault.js';
-import { deviceChoice, lastProvider, readHint } from './memory.js';
+import { deviceChoice, lastProvider, noteDropboxEnded, readHint } from './memory.js';
 import { DEMO, state } from './store.js';
 
-export const PROVIDERS = ['google', 'microsoft', 'local'];
+export const PROVIDERS = [...CLOUD_IDS, 'local'];
 
-export const microsoftReady = () => Boolean(state.config?.microsoftClientId) && !DEMO;
+/**
+ * Where config.json says who Secure Box is to each cloud: its client id there (Dropbox calls it an
+ * App key), and the one before it.
+ */
+const CLIENT_ID = {
+  google: ['googleClientId', 'previousGoogleClientId'],
+  microsoft: ['microsoftClientId', 'previousMicrosoftClientId'],
+  dropbox: ['dropboxAppKey', 'previousDropboxAppKey'],
+};
+
+/**
+ * Whether this copy of Secure Box can use `provider`: Google Drive always, another cloud once it's
+ * set up (config.json). The demo's stand-in is Google Drive's.
+ */
+export const cloudReady = (provider) => provider === 'google' || (!DEMO && Boolean(clientIdOf(provider)));
+/** The clouds a vault can be kept in here, in the order they're shown. */
+export const readyClouds = () => CLOUD_IDS.filter(cloudReady);
 export const currentProvider = () => state.provider || lastProvider() || 'google';
-export const providerName = (provider = currentProvider()) => ({ microsoft: 'OneDrive', local: 'This device' })[provider] || 'Google Drive';
-export const companyName = (provider = currentProvider()) => (provider === 'microsoft' ? 'Microsoft' : 'Google');
+export const providerName = (provider = currentProvider()) => (provider === 'local' ? 'This device' : cloud(provider).name);
+export const companyName = (provider = currentProvider()) => cloud(provider).company;
 export const isDevice = () => state.backend?.kind === 'local';
+/** Where what's deleted at `provider` can be restored from. */
+export const binOf = (provider) => (provider === 'local' ? 'the Recycle Bin (the Trash on a Mac)' : cloud(provider).theBin);
 
 /**
  * Why a vault can't be kept on this device here, or '' when it can: in the production app that
@@ -31,19 +50,19 @@ export function deviceUnavailable() {
 /**
  * The app Secure Box connects to a cloud as, which decides what it can see there: Google Drive
  * shows an app only the files its Google Cloud project made (the number a client id starts
- * with), and OneDrive only the folder of its app registration (the client id itself).
+ * with), OneDrive and Dropbox only the folder they gave the app (the client id itself).
  */
-export const appOf = (provider, clientId) => (provider === 'microsoft' ? String(clientId || '') : String(clientId || '').split('-')[0]);
-export const clientIdOf = (provider) => (provider === 'microsoft' ? state.config?.microsoftClientId : state.config?.googleClientId) || '';
+export const appOf = (provider, clientId) => (cloud(provider).ownFolder ? String(clientId || '') : String(clientId || '').split('-')[0]);
+export const clientIdOf = (provider) => String(state.config?.[CLIENT_ID[provider]?.[0]] || '').trim();
 export const cloudApp = (provider) => (DEMO ? 'demo' : appOf(provider, clientIdOf(provider)));
 
 /**
  * Secure Box's previous connection to `provider` (config.json, while vaults are brought over
- * from it after a switch to a new Google project or Microsoft app), or '' when there's none.
+ * from it after a switch to a new Google project, Microsoft or Dropbox app), or '' when there's none.
  */
 export function previousClientId(provider) {
   if (DEMO) return state.demoPrevious ? 'demo' : '';
-  const id = String((provider === 'microsoft' ? state.config?.previousMicrosoftClientId : state.config?.previousGoogleClientId) || '');
+  const id = String(state.config?.[CLIENT_ID[provider]?.[1]] || '').trim();
   return id && appOf(provider, id) !== cloudApp(provider) ? id : '';
 }
 
@@ -56,7 +75,17 @@ export const placeOfVault = (provider) => (provider === 'local' ? 'vault on this
 /** "your Google Drive vault", "your vault on this device". */
 export const yourVault = (provider) => `your ${placeOfVault(provider)}`;
 
-export const backendFor = (auth) => (auth.provider === 'microsoft' ? createOneDriveBackend(auth) : createCloudBackend(auth));
+/**
+ * How to clear away a vault in the cloud `provider` that can't be opened, to start over there;
+ * `then`: what to do after that.
+ */
+export function startOverWords(provider, then) {
+  const { name, ownFolder } = cloud(provider);
+  return ownFolder ? `To start over, delete what’s in “Apps/${ownFolder}” in your ${name}, then ${then}.` : `To start over, move the “Secure Box” folder in your ${name} to the bin, then ${then}.`;
+}
+
+const BACKENDS = { google: createCloudBackend, microsoft: createOneDriveBackend, dropbox: createDropboxBackend };
+export const backendFor = (auth) => (BACKENDS[auth.provider] || createCloudBackend)(auth, { onTakenBack: noteDropboxEnded });
 export const cipherFor = (master) => VaultCipher.create(master);
 
 /**
@@ -99,11 +128,11 @@ export function vaultLabel() {
   return detail ? `${placeName()} · ${detail}` : placeName();
 }
 
-/** Other vaults this browser has seen: "Google Drive", "OneDrive", "this device". */
+/** Other vaults this browser has seen: "Google Drive", "OneDrive", "Dropbox", "this device". */
 export function knownVaultsElsewhere(here) {
-  const known = [];
-  if (here !== 'google' && readHint('google')) known.push('Google Drive');
-  if (here !== 'microsoft' && microsoftReady() && readHint('microsoft')) known.push('OneDrive');
+  const known = readyClouds()
+    .filter((provider) => provider !== here && readHint(provider))
+    .map((provider) => providerName(provider));
   if (here !== 'local' && deviceChoice()) known.push('this device');
   return known;
 }
@@ -121,7 +150,7 @@ export function placeRows() {
     rows.push({ provider: 'google', name: 'Demo vault', sub: 'Sample data that lives only in this tab', last: true, icon: 'cloud' });
     return rows;
   }
-  const cloud = (provider) => {
+  const rowOf = (provider) => {
     const email = readHint(provider) || '';
     return {
       provider,
@@ -132,8 +161,7 @@ export function placeRows() {
       icon: 'cloud',
     };
   };
-  rows.push(cloud('google'));
-  if (microsoftReady()) rows.push(cloud('microsoft'));
+  rows.push(...readyClouds().map(rowOf));
   const device = deviceChoice();
   rows.push({
     provider: 'local',

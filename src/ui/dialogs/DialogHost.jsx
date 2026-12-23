@@ -8,6 +8,7 @@ import { recoverWith } from '../../session/gone.js';
 import { copyAndTell, downloadFile } from '../../session/io.js';
 import { changePassword, keyringScope } from '../../session/passwords.js';
 import { openOwnKeyring } from '../../session/vaults.js';
+import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput, StrengthMeter } from '../common/Fields.jsx';
 import { Icon } from '../common/Icon.jsx';
 import { useStore } from '../hooks.js';
@@ -29,7 +30,11 @@ function ConfirmDialog({ id, props, close }) {
     <Modal onDismiss={() => close(null)} labelledBy={titleId}>
       <div className="dialog-body">
         <h2 id={titleId}>{title}</h2>
-        {message ? <p className="panel-text">{message}</p> : null}
+        {message ? (
+          <p className="panel-text">
+            <WithAddress text={message} />
+          </p>
+        ) : null}
       </div>
       <div className="dialog-foot">
         <button type="button" className="btn btn-ghost" data-autofocus={danger || undefined} onClick={() => close(null)}>
@@ -64,7 +69,7 @@ function ChooseDialog({ id, props, close }) {
           </ol>
         ) : null}
       </div>
-      <div className={`dialog-foot is-wrap${props.stack ? ' is-stack' : ''}`}>
+      <div className={`dialog-foot${props.stack ? ' is-stack' : ''}`}>
         <button type="button" className="btn btn-ghost" onClick={() => close(null)}>
           {props.cancelLabel || 'Not now'}
         </button>
@@ -79,17 +84,25 @@ function ChooseDialog({ id, props, close }) {
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * Signs in again to the open vault's cloud, in a pop-up; or, with `signIn`, only asks whether to
+ * go on to one (the caller signs in). `first`: what may have to be done before, and the page to do
+ * it on ({ text, label, href }): the main button, until that page was opened (explain.js, reconnectWords).
+ */
 function ReconnectDialog({ props, close }) {
+  const { first, signIn } = props;
+  const [looked, setLooked] = useState(false);
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const controller = useRef(null);
   useEffect(() => () => controller.current?.abort(), []);
   const go = async () => {
+    if (signIn) return close(true);
     controller.current = new AbortController();
     setBusy(true);
     setStatus(`Finish signing in in the ${props.company} window…`);
     try {
-      await reconnectNow(controller.current.signal);
+      await reconnectNow(controller.current.signal, () => setStatus('Signing in…'));
       close(true);
     } catch (err) {
       setBusy(false);
@@ -97,24 +110,30 @@ function ReconnectDialog({ props, close }) {
     }
   };
   return (
-    <Modal onDismiss={() => close(null)} labelledBy="reconnect-title">
+    <Modal onDismiss={() => close(null)} className={`dialog dialog-sm${first ? ' is-wide' : ''}`} labelledBy="reconnect-title">
       <div className="dialog-body">
         <h2 id="reconnect-title">{props.title}</h2>
         <p className="panel-text">{props.text}</p>
+        {first ? <p className="panel-text">{first.text}</p> : null}
         {status ? (
           <p className="panel-status" role="status">
             {status}
           </p>
         ) : null}
       </div>
-      <div className="dialog-foot">
+      <div className={`dialog-foot${first ? ' is-stack' : ''}`}>
         <button type="button" className="btn btn-ghost" onClick={() => close(null)}>
           Not now
         </button>
-        <button type="button" className={`btn btn-primary${busy ? ' is-busy' : ''}`} disabled={busy} onClick={go}>
+        <button type="button" className={`btn ${first && !looked ? 'btn-ghost' : 'btn-primary'}${busy ? ' is-busy' : ''}`} disabled={busy} onClick={go}>
           <span className="btn-spinner" aria-hidden="true" />
-          <span>Reconnect</span>
+          <span>{signIn ? 'Sign in' : 'Reconnect'}</span>
         </button>
+        {first ? (
+          <a className={`btn ${looked ? 'btn-ghost' : 'btn-primary'}`} href={first.href} target="_blank" rel="noopener noreferrer" onClick={() => setLooked(true)}>
+            {first.label}
+          </a>
+        ) : null}
       </div>
     </Modal>
   );
@@ -192,6 +211,11 @@ function OwnKeyDialog({ props, close }) {
       <div className="dialog-body">
         <h2 id="own-key-title">This vault has its own master password</h2>
         <p className="panel-text">{props.text}</p>
+        {props.note ? (
+          <p className="panel-text">
+            <WithAddress text={props.note} />
+          </p>
+        ) : null}
         <PasswordInput id="own-key-password" label="Its master password" value={secret} onChange={setSecret} onEnter={submit} onCaps={setCaps} autoFocus />
         <FormError error={error} code={error ? 'wrong-password' : ''} caps={caps} value={secret} />
         <p className="panel-hint">Its Emergency Kit’s recovery key works too. Both vaults stay open until you lock, so switching back won’t ask again.</p>
@@ -257,7 +281,7 @@ export function DeviceWhereChoice({ where, onChange, moving = null, folderOk = t
         <input type="radio" name="device-where" value="folder" checked={where === 'folder'} disabled={!folderOk} onChange={() => onChange('folder')} />
         <span>
           <strong>{moving === 'folder' ? 'In another folder' : 'In a folder you choose'}</strong>
-          <small>Ordinary encrypted files you can see, copy and back up. A synced folder (OneDrive, Dropbox, iCloud Drive) works too.</small>
+          <small>Ordinary encrypted files you can see, copy and back up. Use it on one device only: if another app syncs its files, changes saved on two devices can go missing.</small>
           {moving === 'folder' && folderName ? <em className="local-now">Now in “{folderName}”</em> : null}
           {where === 'folder' ? <small className="local-folder-hint">{FOLDER_HINT}</small> : null}
         </span>
@@ -412,6 +436,7 @@ const KINDS = {
   confirm: ConfirmDialog,
   choose: ChooseDialog,
   reconnect: ReconnectDialog,
+  signInAgain: ReconnectDialog,
   ownKey: OwnKeyDialog,
   vaultGone: VaultGoneDialog,
   ...(BROWSER_VAULT ? { deviceWhere: DeviceWhereDialog } : {}),

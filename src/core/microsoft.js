@@ -140,21 +140,24 @@ function toAuth(clientId, data, { nonce = null, previous = null } = {}) {
 }
 
 async function tokenRequest(clientId, fields) {
-  let res;
-  try {
-    res = await fetch(`${AUTHORITY}/token`, {
+  const res = await fetchWithin(
+    `${AUTHORITY}/token`,
+    {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ client_id: clientId, scope: SCOPES, ...fields }),
       cache: 'no-store',
       credentials: 'omit',
-    });
-  } catch {
-    throw Object.assign(
-      worded(new MicrosoftError('network', ''), ...(browserOffline() ? ['You’re offline', 'connect to the internet, then try again'] : ['Secure Box couldn’t reach Microsoft', 'check your connection and try again'])),
-      { offline: browserOffline() },
-    );
-  }
+    },
+    {
+      // Not reached, or no answer in time: the same thing to do.
+      fail: () =>
+        Object.assign(
+          worded(new MicrosoftError('network', ''), ...(browserOffline() ? ['You’re offline', 'connect to the internet, then try again'] : ['Secure Box couldn’t reach Microsoft', 'check your connection and try again'])),
+          { offline: browserOffline() },
+        ),
+    },
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw signInError(data.error, data.error_description, res.status);
   return data;
@@ -199,7 +202,7 @@ export async function refreshMicrosoft(clientId, auth) {
 }
 
 /** Must be called straight from a click (pop-up blockers). Resolves with fresh tokens. */
-export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, prompt = '', signal }) {
+export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, prompt = '', signal, onAnswer }) {
   // Opened first and pointed at Microsoft afterwards, so the click still counts.
   const popup = window.open('', 'unibox-microsoft', 'popup=yes,width=500,height=680');
   if (!popup) return Promise.reject(new MicrosoftError('popup-blocked', 'Your browser blocked the Microsoft window. Allow pop-ups for this site and try again.'));
@@ -211,9 +214,12 @@ export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, pro
     const timer = setTimeout(() => finish(reject, new MicrosoftError('timeout', 'Microsoft sign-in timed out.')), 5 * 60_000);
     // Closed without signing in: say so, instead of waiting for nothing.
     const stopWatching = watchPopup(popup, () => finish(reject, new MicrosoftError('popup-closed', 'The Microsoft window was closed before you signed in.')));
-    const finish = (fn, value) => {
+    const stopWaiting = () => {
       clearTimeout(timer);
       stopWatching();
+    };
+    const finish = (fn, value) => {
+      stopWaiting();
       channel.close();
       signal?.removeEventListener('abort', onAbort);
       fn(value);
@@ -226,6 +232,8 @@ export function reconnectMicrosoftWithPopup({ clientId, loginHint, previous, pro
     channel.onmessage = async (event) => {
       const params = new URLSearchParams(event.data?.fragment || '');
       if (params.get('state') !== state) return;
+      stopWaiting(); // the pop-up closes now, and taking its answer can need seconds more
+      onAnswer?.();
       try {
         const error = params.get('error');
         if (error) throw signInError(error, params.get('error_description') || '');
@@ -295,7 +303,7 @@ async function graphError(res, label, granted = true) {
   console.warn(`OneDrive: ${label} failed (${detail}).`, message);
   const has = (...names) => names.some((name) => codes.includes(name));
   const retryAfter = retryAfterOf(res);
-  if (status === 401) return new MicrosoftError('expired', 'Your Microsoft access expired. Reconnect to continue.', 401);
+  if (status === 401) return new MicrosoftError('expired', 'Your Microsoft access has ended. Reconnect to continue.', 401);
   if (status === 507 || has('quotaLimitReached', 'insufficientStorage')) return oneDriveFailure('quota', status, ONEDRIVE_FULL, 'free up space, then try again');
   if (has('malwareDetected', 'virusSuspicious')) return oneDriveFailure('harmful', status, 'OneDrive won’t hand over this file: it flagged it as possibly harmful');
   if (has('serviceReadOnly')) return oneDriveFailure('read-only', status, 'OneDrive is read-only for a while (Microsoft maintenance)', 'try again later');
@@ -317,10 +325,14 @@ async function graphError(res, label, granted = true) {
 }
 
 export class OneDrive {
-  /** `granted()`: whether the sign-in has Secure Box's permission to use its folder. */
-  constructor(getToken, granted = () => true) {
+  /**
+   * `granted()`: whether the sign-in has Secure Box's permission to use its folder.
+   * `onRefused(token)`: Microsoft doesn't take the access token any more: it ran out, or was taken back.
+   */
+  constructor(getToken, granted = () => true, onRefused = () => {}) {
     this.getToken = getToken;
     this.granted = granted;
+    this.onRefused = onRefused;
     this.urls = new Map(); // item id -> { url, until }: OneDrive's short-lived download links
     this.way = null; // the way of reading files that last worked for this account
   }
@@ -341,9 +353,10 @@ export class OneDrive {
   /** One Graph call, once. */
   async send(url, init, { auth = true, okStatuses = [], timeout = SMALL_REQUEST, stream = false } = {}) {
     const label = requestLabel(init.method || 'GET', url);
+    const token = auth ? this.getToken() : '';
     const res = await fetchWithin(
       url,
-      { ...init, headers: { ...(auth ? { Authorization: `Bearer ${this.getToken()}` } : {}), ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
+      { ...init, headers: { ...(auth ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
       {
         timeout,
         stream,
@@ -353,8 +366,10 @@ export class OneDrive {
         },
       },
     );
-    if (!res.ok && !okStatuses.includes(res.status)) throw await graphError(res, label, this.granted());
-    return res;
+    if (res.ok || okStatuses.includes(res.status)) return res;
+    const failure = await graphError(res, label, this.granted());
+    if (auth && failure.code === 'expired') this.onRefused(token);
+    throw failure;
   }
 
   async json(path, init, options) {

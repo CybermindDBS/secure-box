@@ -2,16 +2,18 @@
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
  * was backed up, why the last window locked, that a copied password is still on the clipboard,
- * that you were told how Secure Box uses the clipboard, and deletes waiting for room in a full
- * storage (sealed with the vault's own key, and naming files only by their random ids). Nothing
- * secret. The demo keeps its own copy, so trying it never changes what the real app opens.
+ * that you were told how Secure Box uses the clipboard and that a vault in a folder is for one
+ * device only, that Dropbox needs you to sign in, and deletes waiting for room in a full storage
+ * (sealed with the vault's own key, and naming files only by their random ids). Nothing secret.
+ * The demo keeps its own copy, so trying it never changes what the real app opens.
  */
+import { CLOUD_IDS } from '../core/clouds.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { DEMO } from './store.js';
 
 const ns = DEMO ? 'secure-box.demo.' : 'secure-box.';
 const KEYS = {
-  provider: `${ns}provider`, // 'google' | 'microsoft' | 'local'
+  provider: `${ns}provider`, // 'google' | 'microsoft' | 'dropbox' | 'local'
   device: `${ns}deviceVault`, // { kid, where } of this device's vault
   backups: `${ns}deviceBackupAt`, // { kid: time } of the last backup of this device's vault
   lockedAt: `${ns}lockedAt`, // last lock in any window
@@ -19,14 +21,16 @@ const KEYS = {
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
+  oneDeviceExplained: `${ns}oneDeviceExplained`, // you were told that a vault in a folder is for one device only
   waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
-  hint: (provider) => `secure-box.loginHint.${provider === 'microsoft' ? 'microsoft' : 'google'}`,
+  askedDropbox: `${ns}askedDropbox`, // when Secure Box last went to Dropbox by itself to sign you in, or 'ended' (below), until a sign-in there works
+  hint: (provider) => `secure-box.loginHint.${CLOUD_IDS.includes(provider) ? provider : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
   silent: 'secure-box.silentSignIn',
 };
 
-const PROVIDERS = ['google', 'microsoft', 'local'];
+const PROVIDERS = [...CLOUD_IDS, 'local'];
 
 function readJson(storage, key, fallback) {
   try {
@@ -73,15 +77,19 @@ export function forgetDeviceChoice(kid) {
 
 // Cloud accounts that had a vault opened here: finding nothing there later means it was deleted,
 // or that Secure Box now connects to that cloud as another app (`app`, places.js cloudApp),
-// which sees nothing the one before it made.
+// which sees nothing the one before it made. `id`: the account's own, where its name can change
+// (at Dropbox: a new address, or a new name for the team).
 const cloudKey = (provider, email) => `${provider}:${String(email || '').toLowerCase()}`;
-export function rememberCloudVault(provider, email, kid, app = '') {
-  if (!email || provider === 'local') return;
-  write(localStorage, KEYS.cloudVaults, { ...readJson(localStorage, KEYS.cloudVaults, {}), [cloudKey(provider, email)]: { kid, app } });
+export function rememberCloudVault(provider, identity, kid, app = '') {
+  if (!identity?.email || provider === 'local') return;
+  const account = { kid, app, ...(provider === 'dropbox' ? { id: identity.sub } : {}) };
+  write(localStorage, KEYS.cloudVaults, { ...readJson(localStorage, KEYS.cloudVaults, {}), [cloudKey(provider, identity.email)]: account });
 }
 export const hadCloudVault = (provider, email) => Boolean(email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]);
 /** The app Secure Box connected to that cloud as when this browser last opened the vault there ('' if unknown). */
 export const cloudVaultApp = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.app) || '');
+/** The id of the account that was called `email` when this browser last opened its vault ('' if unknown). */
+export const cloudAccountId = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.id) || '');
 export function forgetCloudVault(provider, email) {
   const all = readJson(localStorage, KEYS.cloudVaults, {});
   delete all[cloudKey(provider, email)];
@@ -144,9 +152,28 @@ export function watchSecretOnClipboard(fn) {
 export const clipboardExplained = () => readText(localStorage, KEYS.clipboardExplained) === '1';
 export const noteClipboardExplained = () => write(localStorage, KEYS.clipboardExplained, '1');
 
+// A vault in a folder says that it's for one device only, until OK (device.js, oneDeviceNote).
+export const oneDeviceExplained = () => readText(localStorage, KEYS.oneDeviceExplained) === '1';
+export const noteOneDeviceExplained = () => write(localStorage, KEYS.oneDeviceExplained, '1');
+
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;
 export const noteSilentSignIn = () => write(sessionStorage, KEYS.silent, String(Date.now()));
+
+// Dropbox never answers that it needs you: it shows a page of its own instead (dropbox.js,
+// beginDropboxSignIn). So once Secure Box went there by itself and that led to no sign-in, it waits
+// to be asked, or every visit would open on that page, whoever's account it's for.
+export const noteAskedDropbox = () => write(localStorage, KEYS.askedDropbox, String(Date.now()));
+export const dropboxSignedIn = () => write(localStorage, KEYS.askedDropbox, null);
+// It waits too once Dropbox ended the access before its time, as it does when Secure Box's folder
+// there is deleted: a sign-in would keep you from restoring it (dropbox.js, onRefused).
+export const noteDropboxEnded = () => write(localStorage, KEYS.askedDropbox, 'ended');
+export const dropboxEnded = () => readText(localStorage, KEYS.askedDropbox) === 'ended';
+/** Whether either happened. (Not within 20 seconds of going there: another tab can be on its way right now.) */
+export function dropboxNeedsYou() {
+  const at = Number(readText(localStorage, KEYS.askedDropbox)) || 0;
+  return dropboxEnded() || (at > 0 && Math.abs(Date.now() - at) > 20_000);
+}
 
 // Master password changes this browser saw, per key ring (no secrets): a copy of the key ring
 // that missed one can then say so instead of "not correct" (#19).

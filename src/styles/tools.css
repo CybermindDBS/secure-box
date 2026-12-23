@@ -390,11 +390,9 @@
 }
 
 .who-text small {
-  overflow: hidden;
   color: var(--text-3);
   font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .who-check {

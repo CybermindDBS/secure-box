@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
+import { cloud } from '../../core/clouds.js';
 import { bytesText, clearAgain, contentsOf, describeContents, destinations, dropCopies, lookThere, openTheirs, placeOfOpen, reconnect, transfer } from '../../session/migrate.js';
 import { companyName, providerName } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
 import { letGoOfMaster, switchVault } from '../../session/vaults.js';
+import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { Modal } from './Modal.jsx';
 
 /** Where deleted things go at a place, in words: "the Google Drive bin", or null on this device (deleted for good). */
-const binOf = (provider) => (provider === 'microsoft' ? 'the OneDrive recycle bin' : provider === 'google' ? (DEMO ? 'the demo’s bin' : 'the Google Drive bin') : null);
+const binOf = (provider) => (!provider || provider === 'local' ? null : DEMO ? 'the demo’s bin' : cloud(provider).theBin);
 const nameOf = (provider) => (DEMO && provider === 'google' ? 'the demo vault' : providerName(provider)); // in a sentence
 const titleOf = (provider) => (provider === 'local' ? 'This device' : DEMO ? 'Demo vault' : providerName(provider)); // on its own
 
@@ -16,6 +18,31 @@ const titleOf = (provider) => (provider === 'local' ? 'This device' : DEMO ? 'De
 function shortPlace(dest) {
   if (dest.provider !== 'local') return nameOf(dest.provider);
   return dest.backend.where === 'folder' ? `“${dest.backend.name}”` : 'this browser';
+}
+
+/**
+ * What the sentences call the place the vault leaves (`from`) and the one it goes to (`to`), and
+ * where each one's deleted things go (`fromBin`, `toBin`). `toNew`: `to` where it's first named,
+ * in the title; `toDrive`: the storage there. Between two accounts of one cloud (`twins`) its name
+ * would say nothing, as both are "Google Drive": they're "this account", the one open when the
+ * dialog opened, and "the other account". Once the vault moved, "the account it came from".
+ */
+function wordsFor(origin, row, dest, moved) {
+  const provider = dest?.provider || row?.provider;
+  if (provider === 'local' || provider !== origin.provider) {
+    const to = dest ? shortPlace(dest) : provider === 'local' ? 'this device' : provider ? nameOf(provider) : '';
+    return { twins: false, from: origin.label, fromBin: binOf(origin.provider), to, toBin: binOf(provider), toNew: to, toDrive: to };
+  }
+  const bin = cloud(provider).itsBin;
+  return {
+    twins: true,
+    from: moved ? 'the account it came from' : 'this account',
+    fromBin: `${moved ? 'that' : 'this'} account’s ${bin}`,
+    to: 'the other account',
+    toBin: `the other account’s ${bin}`,
+    toNew: `another ${companyName(provider)} account`,
+    toDrive: `the other account’s ${providerName(provider)}`,
+  };
 }
 
 /** Where the open vault is when the dialog opens (a move then opens it elsewhere, behind the dialog). */
@@ -28,11 +55,11 @@ function originNow() {
     name: titleOf(provider),
     detail: local ? (state.backend.where === 'folder' ? 'A folder on this device' : 'In this browser') : DEMO ? 'Sample data' : state.identity?.email,
     icon: local ? 'device' : 'cloud',
-    bin: binOf(provider),
   };
 }
 
-function PlaceCard({ icon, label, name, detail, tone }) {
+/** `other`: { label, aria, disabled, onClick } of a small link under the account, to use another one. */
+function PlaceCard({ icon, label, name, detail, tone, other }) {
   return (
     <div className={`move-place${tone ? ` is-${tone}` : ''}`}>
       <span className="move-place-icon" aria-hidden="true">
@@ -41,14 +68,23 @@ function PlaceCard({ icon, label, name, detail, tone }) {
       <span className="move-place-text">
         <small>{label}</small>
         <strong>{name}</strong>
-        {detail ? <span>{detail}</span> : null}
+        {detail ? (
+          <span>
+            <WithAddress text={detail} />
+          </span>
+        ) : null}
+        {other ? (
+          <button type="button" className="link-btn move-place-other" aria-label={other.aria} disabled={other.disabled} onClick={other.onClick}>
+            {other.label}
+          </button>
+        ) : null}
       </span>
     </div>
   );
 }
 
-/** From where to where: the open vault's place, an arrow, the place it's going. */
-function Route({ origin, dest }) {
+/** From where to where: the open vault's place, an arrow, the place it's going (`other`: PlaceCard's, for that one). */
+function Route({ origin, dest, other = null }) {
   const toDetail = dest.provider === 'local' ? (dest.backend.where === 'folder' ? 'A folder on this device' : 'In this browser') : DEMO ? 'Sample data' : dest.auth?.identity.email;
   return (
     <div className="move-route">
@@ -56,7 +92,7 @@ function Route({ origin, dest }) {
       <span className="move-route-arrow" aria-hidden="true">
         <Icon name="chevronRight" size={18} />
       </span>
-      <PlaceCard icon={dest.provider === 'local' ? 'device' : 'cloud'} label="To" name={titleOf(dest.provider)} detail={toDetail} tone="to" />
+      <PlaceCard icon={dest.provider === 'local' ? 'device' : 'cloud'} label="To" name={titleOf(dest.provider)} detail={toDetail} tone="to" other={other} />
     </div>
   );
 }
@@ -73,10 +109,9 @@ function ownThings(compare) {
 }
 
 /** What's at the place, and (if there's a vault) whether to combine with it or replace it. */
-function ThereNow({ plan, keep, setKeep, secret, setSecret, secretError, setSecretError, busy }) {
+function ThereNow({ plan, words, keep, setKeep, secret, setSecret, secretError, setSecretError, busy }) {
   const { look, dest } = plan;
-  const bin = binOf(dest.provider);
-  const where = shortPlace(dest);
+  const { to: where, toBin: bin } = words;
   const has = plan.there ? `, with its ${describeContents(contentsOf(plan.there))}` : '';
   const replaceText = bin ? `It goes to ${bin} first${has}. You can still restore it from there.` : `It’s deleted from this device for good first${has}.`;
   if (look.kind === 'empty') {
@@ -164,14 +199,13 @@ function ThereNow({ plan, keep, setKeep, secret, setSecret, secretError, setSecr
 }
 
 /** Move or copy, and what each means here. */
-function ModeChoice({ origin, mode, setMode, plan, busy, labelled }) {
-  const from = origin.label;
-  const to = shortPlace(plan.dest);
+function ModeChoice({ origin, words, mode, setMode, busy, labelled }) {
+  const { from, to } = words;
   const From = `${from[0].toUpperCase()}${from.slice(1)}`;
   const moveText =
     origin.provider === 'local'
       ? `Your vault opens from ${to}, and is deleted from ${from}.`
-      : `Your vault opens from ${to}. ${From} keeps only a note of where it went, and its files go to ${origin.bin}.`;
+      : `Your vault opens from ${to}. ${From} keeps only a note of where it went, and its files go to ${words.fromBin}.`;
   return (
     <>
       {labelled ? (
@@ -200,7 +234,7 @@ function ModeChoice({ origin, mode, setMode, plan, busy, labelled }) {
 }
 
 /** How much goes, and whether it fits. */
-function SizeLine({ plan }) {
+function SizeLine({ plan, words }) {
   const c = contentsOf(state.vault);
   const short = plan.free != null && plan.need > plan.free;
   return (
@@ -209,7 +243,7 @@ function SizeLine({ plan }) {
         {describeContents(c)}
         {plan.need ? ` · ${bytesText(plan.need)} to copy` : c.files ? ' · already there' : ''}
       </span>
-      {plan.free != null ? <span>{short ? `Not enough space: ${bytesText(plan.free)} free in ${shortPlace(plan.dest)}` : `${bytesText(plan.free)} free`}</span> : null}
+      {plan.free != null ? <span>{short ? `Not enough space: ${bytesText(plan.free)} free in ${words.to}` : `${bytesText(plan.free)} free`}</span> : null}
     </p>
   );
 }
@@ -306,14 +340,16 @@ export function MoveVaultDialog({ close }) {
   };
   useEffect(() => () => letGoOfMaster(theirs.current), []);
 
-  const look = async (row) => {
+  /** Looks at what's at `row`; `another`: in another account there than the one it just signed in to. */
+  const look = async (row, { another = false } = {}) => {
     holdTheirs(null);
     setPicked(row);
+    setPlan(null); // of a place looked at before: the words below name the one looked at now
     setProblem(null);
     setStep('looking');
     controller.current = new AbortController();
     try {
-      const found = await lookThere(row, { signal: controller.current.signal });
+      const found = await lookThere(row, { signal: controller.current.signal, another });
       if (!found) return setStep('choose');
       setPlan(found);
       setKeep(found.look.kind === 'unreadable' ? 'replace' : 'combine');
@@ -386,7 +422,7 @@ export function MoveVaultDialog({ close }) {
       go();
     } catch (err) {
       setRetrying(false);
-      if (err?.code !== 'popup-closed') setProblem({ ...problem, err });
+      if (!['popup-closed', 'cancelled'].includes(err?.code)) setProblem({ ...problem, err });
     }
   };
 
@@ -409,12 +445,10 @@ export function MoveVaultDialog({ close }) {
     if (plan) dropCopies(plan);
     close(null);
   };
+  const words = wordsFor(origin, picked, plan?.dest, step === 'done' && mode === 'move');
+  const { from, to } = words;
   // With "Replace it", what was there went first: say so, rather than "nothing changed".
-  const clearedNote = plan?.dest.cleared
-    ? ` The vault that was in ${shortPlace(plan.dest)} is gone already, as you chose${binOf(plan.dest.provider) ? `: it’s in ${binOf(plan.dest.provider)}` : ''}.`
-    : '';
-  const from = origin.label;
-  const to = plan ? shortPlace(plan.dest) : picked ? (picked.provider === 'local' ? 'this device' : nameOf(picked.provider)) : '';
+  const clearedNote = plan?.dest.cleared ? ` The vault that was in ${to} is gone already, as you chose${words.toBin ? `: it’s in ${words.toBin}` : ''}.` : '';
   const short = plan && plan.free != null && plan.need > plan.free;
   const replacing = plan && keep === 'replace' && plan.look.kind !== 'empty' && !(plan.look.kind === 'same' && plan.compare?.earlierCopy);
   const verb = mode === 'move' ? 'Move' : 'Copy';
@@ -427,7 +461,7 @@ export function MoveVaultDialog({ close }) {
       title = 'Move or copy your vault';
       body = (
         <>
-          <p className="panel-text">Choose where it goes. It travels as it’s stored, encrypted the whole way, and nothing in {from} changes until it’s safely there.</p>
+          <p className="panel-text">Choose where it goes. It travels as it’s stored, encrypted the whole way, and nothing in {origin.label} changes until it’s safely there.</p>
           <div className="place-list move-dest-list">
             {rows.map((row) => (
               <button key={row.id} type="button" className="place-row" disabled={row.disabled} onClick={() => look(row)}>
@@ -436,7 +470,9 @@ export function MoveVaultDialog({ close }) {
                 </span>
                 <span className="place-row-text">
                   <strong>{row.name}</strong>
-                  <small>{row.disabled ? row.why : row.detail}</small>
+                  <small>
+                    <WithAddress text={row.disabled ? row.why : row.detail} />
+                  </small>
                 </span>
                 <Icon name="chevronRight" size={16} className="place-row-go" />
               </button>
@@ -476,13 +512,21 @@ export function MoveVaultDialog({ close }) {
       );
       break;
     case 'ready':
-      title = `${verb} your vault to ${to}`;
+      title = `${verb} your vault to ${words.toNew}`;
       body = (
         <>
-          <Route origin={origin} dest={plan.dest} />
-          <ThereNow plan={plan} keep={keep} setKeep={setKeep} secret={secret} setSecret={setSecret} secretError={secretError} setSecretError={setSecretError} busy={unlocking} />
-          <ModeChoice origin={origin} mode={mode} setMode={setMode} plan={plan} busy={unlocking} labelled={['same', 'other'].includes(plan.look.kind) && !plan.compare?.earlierCopy} />
-          <SizeLine plan={plan} />
+          <Route
+            origin={origin}
+            dest={plan.dest}
+            other={
+              plan.dest.auth && !words.twins
+                ? { label: 'Use a different account', aria: `Use a different account for ${providerName(plan.dest.provider)}`, disabled: unlocking, onClick: () => look(picked, { another: true }) }
+                : null
+            }
+          />
+          <ThereNow plan={plan} words={words} keep={keep} setKeep={setKeep} secret={secret} setSecret={setSecret} secretError={secretError} setSecretError={setSecretError} busy={unlocking} />
+          <ModeChoice origin={origin} words={words} mode={mode} setMode={setMode} busy={unlocking} labelled={['same', 'other'].includes(plan.look.kind) && !plan.compare?.earlierCopy} />
+          <SizeLine plan={plan} words={words} />
         </>
       );
       foot = (
@@ -538,7 +582,7 @@ export function MoveVaultDialog({ close }) {
                     ? ''
                     : origin.provider === 'local'
                       ? `It’s no longer in ${from}.`
-                      : `${from[0].toUpperCase()}${from.slice(1)} keeps a note for your other devices of where it went, and its old files are in ${origin.bin}.`}
+                      : `${from[0].toUpperCase()}${from.slice(1)} keeps a note for your other devices of where it went, and its old files are in ${words.fromBin}.`}
               </small>
             </div>
           </div>
@@ -555,7 +599,7 @@ export function MoveVaultDialog({ close }) {
                 {result.missing.length === 1
                   ? `“${result.missing[0]}” didn’t come along: its encrypted copy was already missing`
                   : `${result.missing.length} files didn’t come along: their encrypted copies were already missing`}{' '}
-                in {result.from}. {result.missing.length === 1 ? 'It’s still listed, but it won’t open.' : 'They’re still listed, but won’t open.'}
+                in {from}. {result.missing.length === 1 ? 'It’s still listed, but it won’t open.' : 'They’re still listed, but won’t open.'}
               </p>
             </div>
           ) : null}
@@ -563,7 +607,7 @@ export function MoveVaultDialog({ close }) {
             <div className="move-there is-warn" role="alert">
               <Icon name="alert" size={16} />
               <p>
-                The old copy in {result.from} couldn’t be cleared: {result.leftover.message.replace(/\.$/, '')}. Your vault is safe in {to}.
+                The old copy in {from} couldn’t be cleared: {result.leftover.message.replace(/\.$/, '')}. Your vault is safe in {to}.
               </p>
             </div>
           ) : null}
@@ -620,18 +664,23 @@ export function MoveVaultDialog({ close }) {
     default: {
       const err = problem?.err;
       const expired = err?.code === 'expired';
-      const side = err?.side === 'from' ? origin.provider : plan?.dest.provider || picked?.provider;
+      const here = err?.side === 'from';
+      const company = companyName(here ? origin.provider : plan?.dest.provider || picked?.provider);
+      // Of two accounts of one cloud, which one to sign in to again.
+      const email = words.twins ? (here ? origin.detail : plan?.dest.auth?.identity.email) : '';
       title = problem?.at === 'look' ? `Couldn’t open ${to}` : `The ${mode === 'move' ? 'move' : 'copy'} stopped`;
       body = (
         <>
           <p className="panel-text">
-            {expired
-              ? `The ${companyName(side)} sign-in ran out. Sign in again to go on.`
-              : err?.code === 'quota'
-                ? `${to[0].toUpperCase()}${to.slice(1)} is full.`
-                : err?.code === 'popup-blocked'
-                  ? err.message
-                  : err?.message || 'Something went wrong.'}
+            <WithAddress
+              text={
+                expired
+                  ? `The ${company} sign-in${email ? ` for ${email}` : ''} has ended. Sign in again to go on.`
+                  : err?.code === 'quota'
+                    ? `There isn’t enough space left in ${words.toDrive}.`
+                    : err?.message || 'Something went wrong.'
+              }
+            />
           </p>
           {problem?.at === 'transfer' ? (
             <p className="panel-hint">
@@ -668,7 +717,7 @@ export function MoveVaultDialog({ close }) {
     <Modal onDismiss={() => (working ? null : close(step === 'done' ? true : null))} className="dialog move-dialog" labelledBy="move-title" busy={working}>
       <div className="dialog-body">
         <h2 id="move-title" ref={heading} tabIndex={-1}>
-          {title}
+          <WithAddress text={title} />
         </h2>
         <div className="move-body" aria-live="polite">
           {body}

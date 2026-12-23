@@ -7,8 +7,11 @@
  * files wait (sealed with the vault's own key, naming them only by their random ids), and shows
  * them "In the bin", with a note at the top of Files saying what to do. Once there's room (the
  * bin emptied), it saves the vault without them by itself. A copy brought back from the bin keeps
- * its file. The note outlives a lock or a closed window; on another device, or once this
- * browser's data is cleared, the files show as "Encrypted copy missing" until they're removed.
+ * its file. The note outlives a lock or a closed window; on another device, or once this browser's
+ * data is cleared, the files show as "Encrypted copy missing" until they're removed.
+ *
+ * Dropbox doesn't count deleted files: moving the copies there makes room by itself. So nothing
+ * more is asked, the vault is saved right after, and the delete waits only if it still can't be.
  *
  * Normal use costs nothing: opening a vault reads one small note on this device. While something
  * waits, a check (one small request for the free space, and one for the waiting files' copies)
@@ -16,6 +19,7 @@
  * minutes. The vault is saved only once there's room, and not again at the same free space after
  * a refusal, so it's never uploaded in vain.
  */
+import { trashCopies } from '../core/backend.js';
 import { isFull, isOffline } from '../core/failure.js';
 import { transient } from '../core/retry.js';
 import { vaultIndex } from '../core/vault.js';
@@ -65,6 +69,7 @@ let checking = null;
 let lastCheck = -Infinity;
 let refused = null; // { free, at }: a save refused for want of room (core/waiting.js roomToSave)
 let latest = null; // the latest storage check, for the note's words
+let holding = false; // a delete finishing right away (Dropbox): nothing of it shows as waiting meanwhile
 let timer = 0;
 let writing = Promise.resolve(true);
 
@@ -148,6 +153,7 @@ async function reread() {
 // What Files shows
 // ---------------------------------------------------------------------------
 function show() {
+  if (holding) return;
   if (!note || !current()) {
     const { items, notice } = waitingStore.get();
     if (items.size || notice) waitingStore.set({ items: new Map(), notice: null });
@@ -175,7 +181,7 @@ function show() {
   }
   const top = topLevel(note, index);
   const names = [...top.folders, ...top.files].map((x) => x.name);
-  const notice = noticeWords(state.provider, { names, oneFile: names.length === 1 && top.files.length === 1, files: binned }, { bytes, storage: latest });
+  const notice = noticeWords(state.provider, { names, oneFile: names.length === 1 && top.files.length === 1, files: binned }, { bytes, storage: latest, refused: Boolean(refused) });
   waitingStore.set({ items, notice });
   startTimer();
 }
@@ -270,22 +276,14 @@ function foldersAbove(file, index) {
  */
 async function moveToBin(list, backend, progress = () => {}) {
   const moved = [];
-  const refusedHere = [];
-  let next = 0;
-  const worker = async () => {
-    while (next < list.length) {
-      const file = list[next++];
-      try {
-        await backend.trash(file.blob);
-        moved.push(file.id);
-        progress();
-      } catch (err) {
-        if (isMissingCopy(err)) moved.push(file.id); // gone already
-        else if (!(transient(err) || isOffline(err) || err?.code === 'expired' || err?.code === 'cancelled')) refusedHere.push({ file, err });
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(3, list.length) }, worker));
+  const fileOf = new Map(list.map((file) => [file.blob, file]));
+  const stayed = await trashCopies(backend, [...fileOf.keys()], {
+    onTrashed: (name) => {
+      moved.push(fileOf.get(name).id);
+      progress();
+    },
+  });
+  const refusedHere = stayed.filter(({ err }) => !(transient(err) || isOffline(err) || err?.code === 'expired' || err?.code === 'cancelled')).map(({ name, err }) => ({ file: fileOf.get(name), err }));
   if (!note || state.backend !== backend) return refusedHere;
   let next_ = markInNote(note, moved, MOVED);
   if (refusedHere.length) {
@@ -301,16 +299,17 @@ function tellRefused(refusedHere) {
   if (!refusedHere.length) return;
   const one = refusedHere.length === 1;
   const p = placeWords(state.provider);
-  tellFailed(`move ${one ? `“${refusedHere[0].file.name}”` : `${refusedHere.length} files`} to your ${p.bin}`, refusedHere[0].err, one ? 'it’s still in your vault' : 'they’re still in your vault');
+  tellFailed(`move ${one ? `“${refusedHere[0].file.name}”` : `${refusedHere.length} files`} to ${p.into}`, refusedHere[0].err, one ? 'it’s still in your vault' : 'they’re still in your vault');
 }
 
 /**
  * A delete the storage was too full to save (files.js deleteEntries): asks, then moves the files'
  * encrypted copies to the bin and waits for room. `chosen`: the folder and file ids chosen;
  * `folders`, `list`: every folder id and file going (the chosen folders' insides too);
- * `missing`: copy names already missing. Resolves 'waiting', 'cancelled' (nothing changed), or
- * 'no' when it can't be done here (files.js then says the delete failed). `moving(on)` marks the
- * files as being deleted while their copies go.
+ * `missing`: copy names already missing. Resolves 'waiting', 'deleted' (moving the copies made
+ * room, in Dropbox: files.js says so), 'cancelled' (nothing more to say), or 'no' when it can't be
+ * done here (files.js then says the delete failed). `moving(on)` marks the files as being deleted
+ * while their copies go.
  */
 export async function waitForRoom({ chosen, folders, list, missing, moving = () => {} }) {
   if (!cloudVault() || !list.length) return 'no';
@@ -331,38 +330,74 @@ export async function waitForRoom({ chosen, folders, list, missing, moving = () 
     toMove = toMove.filter((f) => there.has(f.blob));
   }
   const ours = toMove.reduce((n, f) => n + copyBytes(f), 0);
+  // Where deleted files don't count (Dropbox), moving the copies there makes room by itself, and
+  // that they go there is what the delete said: nothing more to ask.
+  const makesRoom = !placeWords(state.provider).binCounts && toMove.length > 0;
   const words = askWords(state.provider, { names, oneFile: !chosen.folders.length && chosen.files.length === 1, moving: toMove.length }, { freed: (storage?.bin ?? 0) + ours, over: storage?.over ?? 0, binKnown: storage?.bin != null });
-  const answer = await ask('choose', { title: words.title, message: words.message, steps: words.steps, choices: [{ id: 'go', label: words.confirmLabel, primary: true }], cancelLabel: 'Cancel', stack: true });
-  if (answer !== 'go' || !current() || placeNow() !== place || state.backend !== backend) return 'cancelled';
-  // As it will be once they're moved: these files' copies in the bin too (the next check measures it).
-  if (storage) latest = storage.bin == null ? storage : { ...storage, bin: storage.bin + ours };
-  refused = { free: storage?.free ?? null, at: Date.now() }; // the delete's save was just refused: not tried again at this free space
-  // The note first: whatever happens next (the window closed, the connection lost), this device
-  // knows what waits, and goes on from there.
-  const before = note;
-  const kept = await setNote(addToNote(note, { files: list.map((f) => [f.id, lost.has(f.blob) ? WAS_MISSING : TO_MOVE]), folders }));
-  if (!kept) {
-    note = before;
-    show();
-    return 'no';
+  const answer = makesRoom || (await ask('choose', { title: words.title, message: words.message, steps: words.steps, choices: [{ id: 'go', label: words.confirmLabel, primary: true }], cancelLabel: 'Cancel', stack: true })) === 'go';
+  if (!answer || !current() || placeNow() !== place || state.backend !== backend) return 'cancelled';
+  // As it will be once they're moved: these files' copies in the bin too (the next check measures
+  // it). The delete's save was just refused: it isn't tried again at this free space, unless
+  // moving the copies makes room.
+  if (makesRoom) {
+    latest = null;
+    refused = null;
+  } else {
+    if (storage) latest = storage.bin == null ? storage : { ...storage, bin: storage.bin + ours };
+    refused = { free: storage?.free ?? null, at: Date.now() };
   }
-  if (toMove.length) {
-    moving(true);
-    try {
-      tellRefused(await doing('delete', (progress) => moveToBin(toMove, backend, progress), toMove.length, names.length === 1 ? `“${names[0]}”` : `${names.length} items`));
-    } finally {
-      moving(false);
+  const before = note;
+  holding = makesRoom;
+  try {
+    // The note first: whatever happens next (the window closed, the connection lost), this device
+    // knows what waits, and goes on from there.
+    const kept = await setNote(addToNote(note, { files: list.map((f) => [f.id, lost.has(f.blob) ? WAS_MISSING : TO_MOVE]), folders }));
+    if (!kept) {
+      note = before;
+      return 'no';
     }
+    if (toMove.length) {
+      moving(true);
+      tellRefused(await doing('delete', (progress) => moveToBin(toMove, backend, progress), toMove.length, names.length === 1 ? `“${names[0]}”` : `${names.length} items`));
+      if (makesRoom) return await finishNow(list, place);
+    }
+  } finally {
+    moving(false);
+    holding = false;
+    show();
   }
   check({ force: true }); // there may be room after all (the bin emptied meanwhile)
   return 'waiting';
 }
 
+/**
+ * The copies that went made room (Dropbox): the vault is saved without their files now. The save
+ * itself tells whether there's room, as the storage's count may take a moment to follow. Resolves
+ * as waitForRoom does.
+ */
+async function finishNow(list, place) {
+  while (checking) await checking;
+  await check({ force: true, asked: true });
+  if (placeNow() !== place) return 'cancelled'; // locked, or another vault opened meanwhile
+  const inVault = vaultIndex(state.vault).files;
+  const stay = list.filter((f) => inVault.has(f.id));
+  if (!stay.length) return 'deleted';
+  if (stay.some((f) => note?.files.has(f.id))) return 'waiting';
+  // Dropbox wouldn't move some of them (said already): they stay in the vault, and the others went.
+  const went = list.length - stay.length;
+  if (went) toast(`Deleted ${went === 1 ? 'the other file' : `the other ${went} files`}`);
+  return 'cancelled';
+}
+
 // ---------------------------------------------------------------------------
 // Checks: back from the bin, and finishing once there's room
 // ---------------------------------------------------------------------------
-/** A check, when something waits. `force`: even if one ran a moment ago. */
-function check({ force = false } = {}) {
+/**
+ * A check, when something waits. `force`: even if one ran a moment ago. `asked`: for a delete just
+ * asked for, whose copies made room by going (finishNow): it waits for its turn, tries the save
+ * whatever the storage says, and leaves saying how it went to that.
+ */
+function check({ force = false, asked = false } = {}) {
   if (checking) return checking;
   if (!note || !current()) return null;
   const now = performance.now();
@@ -370,7 +405,7 @@ function check({ force = false } = {}) {
   lastCheck = now;
   const place = loadedFor;
   // One window at a time checks (and saves) for a vault.
-  const run = () => (globalThis.navigator?.locks ? navigator.locks.request(`secure-box-waiting:${place}`, { ifAvailable: true }, (lock) => (lock ? runCheck() : null)) : runCheck());
+  const run = () => (globalThis.navigator?.locks ? navigator.locks.request(`secure-box-waiting:${place}`, { ifAvailable: !asked }, (lock) => (lock ? runCheck(asked) : null)) : runCheck(asked));
   checking = run()
     .catch((err) => console.warn('Deletes waiting for room:', err))
     .finally(() => {
@@ -379,7 +414,7 @@ function check({ force = false } = {}) {
   return checking;
 }
 
-async function runCheck() {
+async function runCheck(asked) {
   const backend = state.backend;
   const place = loadedFor;
   const still = () => Boolean(note) && current() && placeNow() === place && state.backend === backend;
@@ -418,7 +453,7 @@ async function runCheck() {
   if (!still()) return;
   if (storage && storage.free != null) latest = storage;
   show();
-  if (!roomToSave(storage, refused, Date.now())) return;
+  if (!asked && !roomToSave(storage, refused, Date.now())) return;
 
   // The vault, saved without what waits.
   index = vaultIndex(state.vault);
@@ -458,7 +493,7 @@ async function runCheck() {
       toast(backWords(state.provider, back.map((f) => f.name)));
     } catch (err) {
       const one = back.length === 1;
-      tellFailed(`keep ${one ? `“${back[0].name}”` : `${back.length} files`}`, err, `${one ? 'it' : 'they'} came back from the ${placeWords(state.provider).short} just as Secure Box finished deleting ${one ? 'it' : 'them'}`);
+      tellFailed(`keep ${one ? `“${back[0].name}”` : `${back.length} files`}`, err, `${one ? 'it' : 'they'} came back from ${placeWords(state.provider).from} just as Secure Box finished deleting ${one ? 'it' : 'them'}`);
     }
   }
 
@@ -466,7 +501,7 @@ async function runCheck() {
   if (!note || placeNow() !== place) return;
   await setNote(settleFolders(dropFromNote(note, { files: leaving, folders }), vaultIndex(state.vault)));
   files.vaultChanged();
-  const finished = names.length ? finishedWords({ names }, { removing }) : '';
+  const finished = names.length && !asked ? finishedWords({ names }, { removing }) : '';
   if (finished && back.length < removed.length) toast(finished);
 }
 

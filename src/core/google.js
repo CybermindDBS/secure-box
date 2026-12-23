@@ -145,11 +145,17 @@ export function takeGoogleRedirect(clientId) {
 // ---------------------------------------------------------------------------
 // Reconnect pop-up (Google's access tokens last one hour)
 // ---------------------------------------------------------------------------
-export const isAuthPopupReturn = () => (new URLSearchParams(location.hash.slice(1)).get('state') || '').startsWith(POPUP_PREFIX);
+/** What a sign-in page sent back to this address: after the # (Google, Microsoft), or the ? (Dropbox). */
+const sentBack = () => [location.hash, location.search].map((part) => part.slice(1)).find((part) => new URLSearchParams(part).has('state')) || '';
 
-/** Runs inside the pop-up after Google redirects back: hands the tokens to the app tab. */
+/** Whether this page load is a sign-in page's answer. */
+export const isSignInReturn = () => Boolean(sentBack());
+
+export const isAuthPopupReturn = () => (new URLSearchParams(sentBack()).get('state') || '').startsWith(POPUP_PREFIX);
+
+/** Runs inside the pop-up after the sign-in page redirects back: hands what it sent to the app tab. */
 export function relayAuthPopupReturn() {
-  const fragment = location.hash.slice(1);
+  const fragment = sentBack();
   history.replaceState(null, '', location.pathname);
   const channel = new BroadcastChannel(CHANNEL);
   channel.postMessage({ fragment });
@@ -228,7 +234,7 @@ async function driveError(res) {
   }
   const { status } = res;
   const has = (pattern) => pattern.test(reasons);
-  if (status === 401) return new GoogleError('expired', 'Your Google access expired. Reconnect to continue.', 401);
+  if (status === 401) return new GoogleError('expired', 'Your Google access has ended. Reconnect to continue.', 401);
   if (has(/accessNotConfigured|SERVICE_DISABLED/i) || /has not been used|is disabled/i.test(message)) {
     return new GoogleError('drive-disabled', 'The Google Drive API is turned off for this Google Cloud project. Enable it in the Cloud Console, wait a minute, then try again.', 403);
   }
@@ -260,8 +266,10 @@ const RETRY = {
 };
 
 export class Drive {
-  constructor(getToken) {
+  /** `onRefused(token)`: Google doesn't take the access token any more: it ran out, or was taken back. */
+  constructor(getToken, onRefused = () => {}) {
     this.getToken = getToken;
+    this.onRefused = onRefused;
   }
 
   /**
@@ -275,13 +283,16 @@ export class Drive {
 
   /** One Drive request, once. */
   async send(url, init, { raw = false, timeout = SMALL_REQUEST, stream = false } = {}) {
+    const token = this.getToken();
     const res = await fetchWithin(
       url,
-      { ...init, headers: { Authorization: `Bearer ${this.getToken()}`, ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
+      { ...init, headers: { Authorization: `Bearer ${token}`, ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
       { timeout, stream, fail: (kind) => driveFailure(kind) },
     );
-    if (!res.ok && !(raw && res.status === 308)) throw await driveError(res);
-    return res;
+    if (res.ok || (raw && res.status === 308)) return res;
+    const failure = await driveError(res);
+    if (failure.code === 'expired') this.onRefused(token);
+    throw failure;
   }
 
   /** Everything Secure Box keeps in Drive, except the encrypted copies; with `trashed`, what of it is in the bin. */

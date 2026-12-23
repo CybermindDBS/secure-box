@@ -1,11 +1,10 @@
 /**
  * A vault file, or a key ring file, that can't be read even after reading it again: damaged
  * (cut off, or changed by something other than Secure Box). Instead of a dead end:
- *   Google Drive, OneDrive   they keep earlier versions of each file: the newest one that opens is
- *                            offered, with when it was saved, and put back after asking
- *   this device              a backup of the vault takes the damaged file's place
- *   the key ring             a copy kept by this device's vault, an earlier version, or a key ring
- *                            backup file
+ *   a cloud        Google Drive, OneDrive and Dropbox keep earlier versions of each file: the newest
+ *                  one that opens is offered, with when it was saved, and put back after asking
+ *   this device    a backup of the vault takes the damaged file's place
+ *   the key ring   a copy kept by this device's vault, an earlier version, or a key ring backup file
  * While a vault is open, gone.js deals with it (what's open is saved again).
  */
 import { parseKeyring } from '../core/keyring.js';
@@ -13,9 +12,9 @@ import { createLocalBackend, findLocalVaults } from '../core/localstore.js';
 import { VaultError, parseEnvelope } from '../core/vault.js';
 import { confirmDialog, toast } from './bridge.js';
 import { pickFile } from './io.js';
-import { folderPath, providerName } from './places.js';
+import { folderPath, providerName, startOverWords } from './places.js';
 import { DEMO, state } from './store.js';
-import { openAccount, showError, showWorking } from './vaults.js';
+import { handleError, openAccount, showError, showWorking } from './vaults.js';
 
 const MOST = 40; // earlier versions read at most, newest first
 
@@ -44,8 +43,6 @@ export async function newestVaultThatOpens(backend, cipher) {
 }
 
 const DAMAGED = 'Your vault file is damaged';
-const startOver = () =>
-  state.provider === 'microsoft' ? 'To start over, delete what’s in “Apps/Secure Box” in your OneDrive, then try again.' : 'To start over, move the “Secure Box” folder in your Google Drive to the bin, then try again.';
 
 /**
  * At unlock: the vault file is damaged (read three times). Offers the newest earlier version that
@@ -69,7 +66,7 @@ export async function restoreVault({ cipher, rev }) {
   showWorking('Looking for an earlier version of your vault…');
   const found = await newestVaultThatOpens(backend, cipher);
   if (!found) {
-    showError({ title: DAMAGED, message: `It can’t be read, even after reading it again, and none of the earlier versions ${place} keeps opens either. ${startOver()}` });
+    showError({ title: DAMAGED, message: `It can’t be read, even after reading it again, and none of the earlier versions ${place} keeps opens either. ${startOverWords(state.provider, 'try again')}` });
     return null;
   }
   const ok = await confirmDialog({
@@ -151,9 +148,18 @@ export async function restoreKeyring() {
     cancelLabel: 'Not now',
   });
   if (!ok) return keyringDeadEnd({ declined: true });
+  await putKeyringBack(here || earlier.text, 'Your key ring is back. Unlock with your master password.');
+}
+
+/** `text` takes the damaged key ring's place, and the unlock card follows; a card says why when it can't be saved. */
+async function putKeyringBack(text, said) {
   showWorking('Restoring your key ring…');
-  await backend.saveKeyring(here || earlier.text);
-  toast('Your key ring is back. Unlock with your master password.');
+  try {
+    await state.backend.saveKeyring(text);
+  } catch (err) {
+    return handleError(err, { title: 'Couldn’t restore your key ring' });
+  }
+  toast(said);
   await openAccount();
 }
 
@@ -181,9 +187,6 @@ export async function restoreKeyringBackup() {
   if (kid && doc.kid !== kid) {
     return showError({ title: KEYRING_DAMAGED, message: `“${file.name}” is the key ring of another vault, which has its own master key, so it can’t open this one.`, action: 'keyring-restore', actionLabel: 'Restore a key ring backup' });
   }
-  showWorking('Restoring your key ring…');
-  await state.backend.saveKeyring(await file.text());
-  toast(`Your key ring is back from “${file.name}”. Unlock with the master password it had.`);
-  await openAccount();
+  await putKeyringBack(await file.text(), `Your key ring is back from “${file.name}”. Unlock with the master password it had.`);
 }
 
