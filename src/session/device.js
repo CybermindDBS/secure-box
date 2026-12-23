@@ -10,11 +10,11 @@ import { formatBytes } from '../core/filetypes.js';
 import { parseEnvelope } from '../core/vault.js';
 import { runTask } from '../workers/pool.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, counted, lock, saveChain, vaultGone } from './cloud.js';
+import { commit, counted, listOf, lock, saveChain, vaultGone } from './cloud.js';
 import { files, noteCopy } from './files.js';
 import { downloadFile, pickFiles } from './io.js';
 import * as memory from './memory.js';
-import { deviceUnavailable, folderPath, isDevice } from './places.js';
+import { deviceUnavailable, folderPath, isDevice, providerName, readyClouds } from './places.js';
 import { DEMO, publish, state } from './store.js';
 import { channel } from './windows.js';
 import { handleError, openAccount, showError, showPanel, showWelcome, showWorking, spreadKeyring, streamingReady } from './vaults.js';
@@ -34,6 +34,22 @@ export const deviceBackend = (options) => {
 
 /** Chrome won't let a site use Documents, Desktop or Downloads themselves, only folders inside them (#9). */
 export const FOLDER_HINT = 'Choose a folder inside Documents, or make one in the picker (for example “Vaults”). Browsers don’t allow Documents, Desktop or Downloads themselves.';
+
+/** Where a vault can be used on several devices, in words: "Google Drive, OneDrive or Dropbox". */
+export const placesForSeveral = () => listOf(readyClouds().map((provider) => providerName(provider)), 'or');
+
+/**
+ * Whether the open vault still has to say that it's for one device only: once in this browser,
+ * until OK. Another app may sync its folder, and when two devices save before it has, that app
+ * keeps only one of the two files, or puts the other one aside under another name or out of sight.
+ */
+export const oneDeviceNote = () => isDevice() && state.backend.where === 'folder' && !state.device.oneDeviceOk && !memory.oneDeviceExplained();
+
+/** The note's OK. It stays away for this visit even where the browser keeps nothing. */
+export function closeOneDeviceNote() {
+  memory.noteOneDeviceExplained();
+  setDevice({ oneDeviceOk: true });
+}
 
 /** The folder picker, opening in Documents. Resolves null when cancelled. */
 export async function pickVaultFolder() {
@@ -152,6 +168,9 @@ export async function createDeviceVault(where) {
   if (inFolder) {
     handle = await pickVaultFolder();
     if (!handle) return;
+    // The card says that a vault here is for one device only, so a new one needn't say it again.
+    // One that's in the folder already does: another device may be using it.
+    if (!(await vaultIn(handle))) memory.noteOneDeviceExplained();
   } else if (BROWSER_VAULT) {
     navigator.storage?.persist?.().catch(() => {}); // ask the browser to keep it (Firefox asks the person)
   }
