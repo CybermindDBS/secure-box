@@ -6,7 +6,7 @@ import { Icon } from '../common/Icon.jsx';
 import { useIncremental, useStore } from '../hooks.js';
 import { run } from '../run.js';
 
-const STATUS = { queued: 'Waiting', preparing: 'Preparing…', uploading: 'Encrypting & uploading', saving: 'Saving to your vault…', done: 'Encrypted & saved', error: 'Failed', cancelled: 'Cancelled', paused: 'Paused — sign-in expired' };
+const STATUS = { queued: 'Waiting', preparing: 'Preparing…', uploading: 'Encrypting & uploading', saving: 'Saving to your vault…', done: 'Encrypted & saved', error: 'Failed', cancelled: 'Cancelled', paused: 'Paused — sign-in ended' };
 
 /** What an upload is doing, in words. */
 function statusOf(t) {

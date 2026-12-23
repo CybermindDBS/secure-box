@@ -91,13 +91,14 @@ test('signing in asks for Secure Box’s own folder only, for a few hours, and w
   assert.match(verifier, /^[\w-]{43}$/);
   assert.ok(!tab.went.includes(verifier) && !tab.went.includes('example.com'), 'neither the secret half nor the email goes into the address');
 
-  // Another account, approving again, and without showing anything.
+  // Another account, approving again, and by itself: never "without showing anything" (prompt=none),
+  // which Dropbox answers with its sign-in page all the same, or with an "Error (500)".
   const prompts = [];
   for (const options of [{ prompt: 'select_account' }, { prompt: 'consent' }, { silent: true, loginHint: 'you@example.com' }]) {
     await beginDropboxSignIn({ clientId: 'app', ...options });
     prompts.push(new URL(tab.went).searchParams.get('prompt'));
   }
-  assert.deepEqual(prompts, ['login', 'consent', 'none']);
+  assert.deepEqual(prompts, ['login', 'consent', null]);
   kept.clear();
 });
 
@@ -141,11 +142,11 @@ test('one address can have several accounts: a team’s goes by the team’s nam
     assert.deepEqual((await takeDropboxRedirect('app')).identity, { sub: 'dbid:AAAteam', email: 'you@example.com · Acme' });
     // In the background, only the one used last is taken, whichever of them that was.
     await signIn(dropbox, { silent: true, loginHint: 'you@example.com' }, { account: 'dbid:AAAteam' });
-    await assert.rejects(takeDropboxRedirect('app'), { code: 'login_required', silent: true });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'other-account', silent: true, message: 'You’re signed in to Dropbox as you@example.com · Acme, but this browser last used you@example.com there.' });
     await signIn(dropbox, { silent: true, loginHint: 'you@example.com · Acme' }, { account: 'dbid:AAAteam' });
     assert.equal((await takeDropboxRedirect('app')).identity.sub, 'dbid:AAAteam');
     await signIn(dropbox, { silent: true, loginHint: 'you@example.com · Acme' });
-    await assert.rejects(takeDropboxRedirect('app'), { code: 'login_required', silent: true });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'other-account', silent: true });
   });
   goTo(HOME);
 });
@@ -190,12 +191,12 @@ test('a sign-in that fails says why; one tried in the background never does', as
     dropbox.codes.clear();
     await assert.rejects(takeDropboxRedirect('app'), { code: 'invalid_grant', message: 'The Dropbox sign-in expired. Please sign in again.' });
 
-    // In the background: signed out of Dropbox, and signed in there as someone else.
-    await signIn(dropbox, { silent: true, loginHint: 'you@example.com' }, { error: 'interaction_required' });
-    await assert.rejects(takeDropboxRedirect('app'), { code: 'interaction_required', silent: true });
+    // By itself: Dropbox showed its own page, where you pressed Cancel; and signed in there as someone else.
+    await signIn(dropbox, { silent: true, loginHint: 'you@example.com' }, { error: 'access_denied' });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'access_denied', silent: true });
     dropbox.accounts.set('dbid:AAAother', 'other@example.com');
     await signIn(dropbox, { silent: true, loginHint: 'you@example.com' }, { account: 'dbid:AAAother' });
-    await assert.rejects(takeDropboxRedirect('app'), { code: 'login_required', silent: true });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'other-account', silent: true, message: 'You’re signed in to Dropbox as other@example.com, but this browser last used you@example.com there.' });
     await signIn(dropbox, { silent: true, loginHint: 'You@Example.com' });
     assert.equal((await takeDropboxRedirect('app')).identity.sub, 'dbid:AAAyou', 'the same address, however it’s written');
 
@@ -204,6 +205,24 @@ test('a sign-in that fails says why; one tried in the background never does', as
     await assert.rejects(takeDropboxRedirect(''), { code: 'setup' });
   });
   goTo(HOME);
+});
+
+test('once Dropbox was gone to for nothing, Secure Box waits to be asked to', async (t) => {
+  const local = new Map();
+  globalThis.localStorage = { getItem: (k) => local.get(k) ?? null, setItem: (k, v) => local.set(k, String(v)), removeItem: (k) => local.delete(k) };
+  const { dropboxNeedsYou, dropboxSignedIn, noteAskedDropbox } = await import('../src/session/memory.js');
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  assert.equal(dropboxNeedsYou(), false);
+  noteAskedDropbox();
+  assert.equal(dropboxNeedsYou(), false, 'it may be answering right now, in another tab');
+  t.mock.timers.tick(21_000);
+  assert.equal(dropboxNeedsYou(), true, 'it showed a page of its own, and you left it');
+  t.mock.timers.setTime(1_799_000_000_000);
+  assert.equal(dropboxNeedsYou(), true, 'also after the clock was set back');
+  dropboxSignedIn();
+  assert.equal(dropboxNeedsYou(), false);
+  assert.equal(local.size, 0, 'and nothing stays behind');
+  delete globalThis.localStorage;
 });
 
 test('Reconnect: a pop-up, for the account that’s open and no other', async () => {
@@ -520,6 +539,24 @@ test('an upload Dropbox no longer knows says so, so the file starts over', async
   });
 });
 
+test('an upload says when all of it is sent, before it’s in its place: the next can go meanwhile', async () => {
+  await withDropbox(async (dropbox, client) => {
+    const file = bytes(DROPBOX_PIECE + 10);
+    const told = [];
+    const onSent = () => told.push(dropbox.paths().length);
+    const send = client.startUpload({ path: '/a', onSent });
+    await send(file.subarray(0, DROPBOX_PIECE), 0, file.length);
+    assert.deepEqual(told, [], 'not while a piece is still to come');
+    await send(file.subarray(DROPBOX_PIECE), DROPBOX_PIECE, file.length);
+    assert.deepEqual(told, [0]);
+    assert.deepEqual(dropbox.paths(), ['/a']);
+    // One that can't be sent never says so.
+    dropbox.next('files/upload_session/start', { status: 409, error: { '.tag': 'other' } });
+    await assert.rejects(upload(client, '/b', bytes(10), { onSent }));
+    assert.deepEqual(told, [0]);
+  });
+});
+
 test('uploads that finish together are put in their places together, and one failing leaves the others be', async () => {
   await withDropbox(async (dropbox, client) => {
     dropbox.takes = 300;
@@ -809,8 +846,8 @@ test('Dropbox’s answers become words: what happened, whose side it’s on, and
   const path = (tag, more) => ({ '.tag': 'path', path: { '.tag': tag, ...more } });
   const failed = (tag, more) => ({ '.tag': 'path', reason: { '.tag': tag, ...more }, upload_session_id: 'S' });
   const cases = [
-    [{ status: 401, error: { '.tag': 'expired_access_token' } }, 'expired', 'Your Dropbox access expired. Reconnect to continue.'],
-    [{ status: 401, error: { '.tag': 'invalid_access_token' } }, 'expired', 'Your Dropbox access expired. Reconnect to continue.'],
+    [{ status: 401, error: { '.tag': 'expired_access_token' } }, 'expired', 'Your Dropbox access has ended. Reconnect to continue.'],
+    [{ status: 401, error: { '.tag': 'invalid_access_token' } }, 'expired', 'Your Dropbox access has ended. Reconnect to continue.'],
     [{ status: 401, error: { '.tag': 'missing_scope', required_scope: 'files.content.write' } }, 'drive-scope', 'Secure Box needs permission to use its folder in your Dropbox.'],
     [{ status: 401, error: { '.tag': 'user_suspended' } }, 'refused', 'Dropbox has suspended this account. Sign in at dropbox.com to see why.'],
     [{ error: failed('insufficient_space') }, 'quota', 'Your Dropbox is full. Free up space, then try again.'],

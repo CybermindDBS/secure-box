@@ -234,7 +234,7 @@ async function driveError(res) {
   }
   const { status } = res;
   const has = (pattern) => pattern.test(reasons);
-  if (status === 401) return new GoogleError('expired', 'Your Google access expired. Reconnect to continue.', 401);
+  if (status === 401) return new GoogleError('expired', 'Your Google access has ended. Reconnect to continue.', 401);
   if (has(/accessNotConfigured|SERVICE_DISABLED/i) || /has not been used|is disabled/i.test(message)) {
     return new GoogleError('drive-disabled', 'The Google Drive API is turned off for this Google Cloud project. Enable it in the Cloud Console, wait a minute, then try again.', 403);
   }
@@ -266,9 +266,10 @@ const RETRY = {
 };
 
 export class Drive {
-  constructor(getToken) {
+  /** `onRefused(token)`: Google doesn't take the access token any more: it ran out, or was taken back. */
+  constructor(getToken, onRefused = () => {}) {
     this.getToken = getToken;
-    this.refused = ''; // the access token Google last said had run out, or was taken back
+    this.onRefused = onRefused;
   }
 
   /**
@@ -290,7 +291,7 @@ export class Drive {
     );
     if (res.ok || (raw && res.status === 308)) return res;
     const failure = await driveError(res);
-    if (failure.code === 'expired') this.refused = token;
+    if (failure.code === 'expired') this.onRefused(token);
     throw failure;
   }
 

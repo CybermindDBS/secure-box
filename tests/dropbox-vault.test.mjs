@@ -250,7 +250,7 @@ test('“Save it again”: over its own key ring, never over another vault’s, 
 });
 
 test('a vault moved away leaves a note; its key ring and files go; a new vault takes the note’s place', async () => {
-  const { mine } = await rings;
+  const { mine, other } = await rings;
   await withVault(async (dropbox, backend) => {
     await backend.create({ keyringText: mine, vaultText: '{"v":1}' });
     for (let i = 0; i < 3; i++) await store(backend, crypto.randomUUID(), random(50));
@@ -272,6 +272,19 @@ test('a vault moved away leaves a note; its key ring and files go; a new vault t
     dropbox.put(VAULT, '{"v":"theirs"}');
     await assert.rejects(backend.createVault('{"v":4}'), { code: 'conflict' });
     assert.equal(dropbox.text(VAULT), '{"v":"theirs"}');
+    // Its key ring stayed with the note (clearing the old place was cut off there): a new vault
+    // takes that place too, but not that of one another device made meanwhile.
+    dropbox.put(VAULT, movedNoteText('google'));
+    dropbox.put(KEYRING, other);
+    await backend.load();
+    await backend.create({ keyringText: mine, vaultText: '{"v":5}' });
+    assert.deepEqual([dropbox.text(KEYRING), dropbox.text(VAULT)], [mine, '{"v":5}']);
+    dropbox.put(VAULT, movedNoteText('google'));
+    await backend.load();
+    dropbox.put(KEYRING, other);
+    await assert.rejects(backend.create({ keyringText: mine, vaultText: '{"v":6}' }), { code: 'conflict' });
+    assert.equal(dropbox.text(KEYRING), other);
+    assert.equal(movedNote(dropbox.text(VAULT)).to, 'google');
   });
 });
 
@@ -324,27 +337,115 @@ test('a vault moves from one Dropbox to another whole, and picks up where it sto
   }
 });
 
-test('a sign-in the cloud takes back counts as run out, in every cloud, until there’s a new one', async () => {
+test('many small files going to Dropbox: three are sent at a time, also while it puts others in their place', async () => {
+  await withVault(async (dropbox, backend) => {
+    const files = Array.from({ length: 12 }, () => crypto.randomUUID()).map((blob) => ({ blob, name: blob, bytes: 500 }));
+    const from = { readRange: async () => new Blob([random(500)]).stream() };
+    dropbox.takes = 20_000; // 200 ms here, and 5 ms to send one
+    let now = 0;
+    let most = 0;
+    const answer = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      if (!url.endsWith('/upload_session/start')) return answer(url, init);
+      most = Math.max(most, ++now);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      now--;
+      return answer(url, init);
+    };
+    assert.equal((await copyFiles({ from, to: backend, files })).copied, 12);
+    assert.equal(most, 3);
+    const places = dropbox.routes('files/upload_session/finish_batch_v2').map((c) => c.arg.entries.length);
+    assert.ok(places.length <= 3, `not one for every three: ${places}`);
+    assert.equal(dropbox.crossed, 0);
+  });
+});
+
+test('an access the cloud refuses is over, in every cloud, until there’s a new one; and whether it was ended early', async () => {
+  const dropboxSays = (tag) => () => new Response(JSON.stringify({ error_summary: `${tag}/`, error: { '.tag': tag } }), { status: 401 });
   const refusals = {
     google: [createCloudBackend, () => new Response(JSON.stringify({ error: { code: 401, errors: [{ reason: 'authError' }] } }), { status: 401 })],
     microsoft: [createOneDriveBackend, () => new Response(JSON.stringify({ error: { code: 'InvalidAuthenticationToken' } }), { status: 401 })],
-    dropbox: [createDropboxBackend, () => new Response(JSON.stringify({ error_summary: 'expired_access_token/', error: { '.tag': 'expired_access_token' } }), { status: 401 })],
+    dropbox: [createDropboxBackend, dropboxSays('invalid_access_token')],
   };
   const real = { fetch: globalThis.fetch, warn: console.warn };
   console.warn = () => {};
   try {
     for (const [name, [make, refuse]] of Object.entries(refusals)) {
       const auth = signedIn();
+      const lasts = auth.expiresAt;
       const backend = make(auth);
       globalThis.fetch = async () => refuse();
-      assert.equal(backend.tokenExpiresAt(), auth.expiresAt, name);
+      assert.equal(backend.tokenExpiresAt(), lasts, name);
+      assert.equal(backend.endedEarly(), false, name);
+      // One it had before, refused late: it says nothing about the one in use.
+      const load = backend.load();
+      auth.accessToken = 'a newer one';
+      await assert.rejects(load, { code: 'expired' }, name);
+      assert.equal(backend.tokenExpiresAt(), lasts, name);
+      for (let again = 0; again < 2; again++) {
+        await assert.rejects(backend.load(), { code: 'expired' }, name);
+        assert.equal(backend.tokenExpiresAt(), 0, `${name}: Reconnect is offered, though its time isn’t up`);
+        assert.equal(backend.endedEarly(), true, name);
+        assert.equal(auth.expiresAt, 0, `${name}: no other vault is opened with it either`);
+      }
+      Object.assign(auth, { accessToken: 'a new one', expiresAt: Date.now() + 30_000 });
+      assert.deepEqual([backend.tokenExpiresAt(), backend.endedEarly()], [auth.expiresAt, false], name);
+      if (name === 'dropbox') globalThis.fetch = async () => dropboxSays('expired_access_token')();
       await assert.rejects(backend.load(), { code: 'expired' }, name);
-      assert.equal(backend.tokenExpiresAt(), 0, `${name}: Reconnect is offered, though its time isn’t up`);
-      auth.accessToken = 'a new one';
-      assert.equal(backend.tokenExpiresAt(), auth.expiresAt, name);
+      assert.deepEqual([backend.tokenExpiresAt(), backend.endedEarly()], [0, false], `${name}: its time was up`);
     }
+    // Dropbox says itself that an access ran out, whatever this computer's clock makes of it.
+    const auth = signedIn();
+    const told = [];
+    const backend = createDropboxBackend(auth, { onTakenBack: () => told.push('taken back') });
+    await assert.rejects(backend.load(), { code: 'expired' });
+    assert.deepEqual([backend.endedEarly(), told], [false, []]);
+    Object.assign(auth, signedIn('another'));
+    globalThis.fetch = async () => dropboxSays('invalid_access_token')();
+    await assert.rejects(backend.load(), { code: 'expired' });
+    assert.deepEqual([backend.endedEarly(), told], [true, ['taken back']]);
   } finally {
     globalThis.fetch = real.fetch;
     console.warn = real.warn;
   }
+});
+
+test('Dropbox: the app’s whole folder deleted there: restored before the next sign-in, or listed nowhere any more', async () => {
+  const { master, kid, mine } = await rings;
+  const cipher = await VaultCipher.create(master);
+  const vaultText = await cipher.seal(emptyVault());
+  /** What a sign-in at Dropbox does there: a new access, and a new folder if the old one is still deleted. */
+  const signInAgain = (dropbox, auth) => {
+    const token = `token${dropbox.takenBack.size + 1}`;
+    dropbox.tokens.set(token, 'dbid:AAAyou');
+    dropbox.deletedFolder = null;
+    Object.assign(auth, signedIn(token));
+  };
+  await withVault(async (dropbox, backend, auth) => {
+    const rev = await backend.create({ keyringText: mine, vaultText, kid });
+    const copy = await addFile(backend, 'a.txt', random(900));
+    dropbox.deleteAppFolder();
+    await assert.rejects(backend.vaultRevision(), { code: 'expired' });
+    assert.equal(backend.endedEarly(), true, 'the Reconnect dialog can say why, and what to do first');
+    // Restored there first: all of it is back, also for the open vault.
+    assert.equal(dropbox.restoreAppFolder(), true);
+    signInAgain(dropbox, auth);
+    assert.equal(await backend.vaultRevision(), rev);
+    assert.equal((await backend.readBytes(copy.blob, 0, 9)).byteLength, 10);
+
+    // Signed in first: there's a new, empty folder, and nothing to restore.
+    dropbox.deleteAppFolder();
+    await assert.rejects(backend.vaultRevision(), { code: 'expired' });
+    signInAgain(dropbox, auth);
+    assert.equal(dropbox.restoreAppFolder(), false);
+    await assert.rejects(backend.vaultRevision(), { code: 'gone' });
+    assert.equal(await backend.restorable(), false);
+    assert.deepEqual(await backend.load(), { keyring: null, vault: null });
+    // Saved again from what's open; then only its file is deleted: that one can be restored there.
+    await backend.recreate({ keyringText: mine, vaultText, kid });
+    assert.equal(await backend.restorable(), false, 'it’s there');
+    dropbox.delete(VAULT);
+    await assert.rejects(backend.vaultRevision(), { code: 'gone' });
+    assert.equal(await backend.restorable(), true);
+  });
 });

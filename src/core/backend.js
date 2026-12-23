@@ -28,10 +28,20 @@ function isKeyringOf(text, kid) {
 }
 
 /**
- * When the access token of `auth` runs out. One the cloud has refused already (`client.refused`: the
- * account took back Secure Box's access, say) has run out, so Reconnect is offered.
+ * What a cloud's client tells when the access `token` was refused: the sign-in `auth` is over,
+ * whatever its time said, so Reconnect is offered, and no other vault is opened with it.
+ * `endedEarly`: the cloud ended it before its time was up (you took it back in your account there,
+ * say). Dropbox says so itself (`takenBack`), and `onTakenBack` hears of it; the others don't
+ * say, so the time that was left tells.
  */
-const runsOut = (client, auth) => (client.refused && client.refused === auth.accessToken ? 0 : auth.expiresAt);
+const accessOver = (auth, onTakenBack = () => {}) => (token, takenBack) => {
+  if (auth.accessToken !== token || auth.expiresAt === 0) return; // there's a newer one, or it's known
+  auth.endedEarly = takenBack ?? auth.expiresAt - Date.now() > 60_000;
+  auth.expiresAt = 0;
+  if (takenBack) onTakenBack();
+};
+/** When the access of `auth` runs out (0: it's over), and whether the cloud ended it early. */
+const accessOf = (auth) => ({ tokenExpiresAt: () => auth.expiresAt, endedEarly: () => auth.expiresAt === 0 && Boolean(auth.endedEarly) });
 
 /** Runs `run` while holding the browser-wide lock `name`: this site's windows take turns. */
 const withLock = (name, run) => (globalThis.navigator?.locks ? navigator.locks.request(name, run) : run());
@@ -172,6 +182,7 @@ export function createOneDriveBackend(auth) {
   const od = new OneDrive(
     () => auth.accessToken,
     () => auth.driveGranted !== false,
+    accessOver(auth),
   );
   const ids = { files: null, keyring: null, vault: null, note: false }; // note: the vault moved away from here (vault.js, movedNote)
   const copies = createCopies({
@@ -190,7 +201,7 @@ export function createOneDriveBackend(auth) {
     get identity() {
       return auth.identity;
     },
-    tokenExpiresAt: () => runsOut(od, auth),
+    ...accessOf(auth),
     // The streaming worker fetches files itself, in one request each (as with Google Drive), from
     // these addresses. Where it can't, it asks this page for the bytes.
     describe: async (entry, { fresh = false } = {}) => {
@@ -214,10 +225,11 @@ export function createOneDriveBackend(auth) {
     },
 
     async create({ keyringText, vaultText, kid }) {
-      if (ids.note && ids.vault) {
-        // A note that a vault moved away from here: a new vault takes its place.
-        await od.remove(ids.vault);
-        Object.assign(ids, { vault: null, note: false });
+      if (ids.note) {
+        // A note that a vault moved away from here: a new vault takes its place, and that of a key
+        // ring that was left with it.
+        for (const id of [ids.vault, ids.keyring]) if (id) await od.remove(id);
+        Object.assign(ids, { keyring: null, vault: null, note: false });
       }
       ids.keyring = (await od.createText(KEYRING_FILE_NAME, keyringText)).id;
       return this.createVault(vaultText, kid);
@@ -338,12 +350,14 @@ const DROPBOX_FILES = `/${FILES_FOLDER}`;
  * (Secure Box can't see anything else), each file by its path there:
  *   Secure Box Key Ring.json, Secure Box Vault.json, Encrypted files/<random id>
  * The vault is only ever replaced if it's still the version this device last read. What's deleted
- * goes to Dropbox's "Deleted files", which doesn't count toward the storage.
+ * goes to Dropbox's "Deleted files", which doesn't count toward the storage. `onTakenBack()`:
+ * Dropbox ended the access before its time (dropbox.js).
  */
-export function createDropboxBackend(auth) {
-  const dropbox = new Dropbox(() => auth.accessToken);
+export function createDropboxBackend(auth, { onTakenBack } = {}) {
+  const dropbox = new Dropbox(() => auth.accessToken, accessOver(auth, onTakenBack));
   const room = createRoom(() => dropbox.storage());
   let note = ''; // the version of a note that the vault moved away from here (vault.js, movedNote), if that's what's there
+  let left = ''; // and of a key ring that was left with it
   const missing = () => new DropboxError('not-found', 'This file’s encrypted copy is missing from your Dropbox.', 404);
   const gone = (message = 'Your vault was deleted from Dropbox.') => new DropboxError('gone', message, 404);
   const copies = createCopies({
@@ -364,7 +378,7 @@ export function createDropboxBackend(auth) {
     get identity() {
       return auth.identity;
     },
-    tokenExpiresAt: () => runsOut(dropbox, auth),
+    ...accessOf(auth),
     // The streaming worker fetches files itself, in one request each (as with Google Drive).
     describe: async (entry) => ({ source: 'link', links: [dropbox.streamSource(pathOf(entry.blob))] }),
 
@@ -372,12 +386,15 @@ export function createDropboxBackend(auth) {
       const [keyring, vault] = await Promise.all([dropbox.readText(DROPBOX_KEYRING), dropbox.readText(DROPBOX_VAULT)]);
       if (vault) copies.reload();
       note = vault && movedNote(vault.text) ? vault.rev : '';
+      left = (note && keyring?.rev) || '';
       return { keyring: keyring?.text || null, vault };
     },
 
     async create({ keyringText, vaultText }) {
-      await dropbox.writeText(DROPBOX_KEYRING, keyringText);
-      return this.createVault(vaultText);
+      left = await dropbox.writeText(DROPBOX_KEYRING, keyringText, { over: left });
+      const rev = await this.createVault(vaultText);
+      left = '';
+      return rev;
     },
 
     async createVault(vaultText) {
@@ -414,6 +431,12 @@ export function createDropboxBackend(auth) {
       return vault;
     },
 
+    /**
+     * Whether a vault that's gone is in "Deleted files", to be restored there. One deleted with its
+     * whole folder isn't listed any more: Dropbox made a new folder at the sign-in after that.
+     */
+    restorable: () => dropbox.wasDeletedAt(DROPBOX_VAULT),
+
     /** Looks for the vault again (it may have been restored from "Deleted files"). */
     async findAgain() {
       const { vault } = await this.load();
@@ -438,7 +461,7 @@ export function createDropboxBackend(auth) {
       await dropbox.remove(DROPBOX_VAULT);
       await dropbox.remove(DROPBOX_KEYRING);
       await dropbox.removeFolder(DROPBOX_FILES);
-      note = '';
+      note = left = '';
       copies.reset();
     },
 
@@ -456,11 +479,14 @@ export function createDropboxBackend(auth) {
     /**
      * Stores a new encrypted copy under `name`: returns send(piece, offset, total) for the piece
      * writer. One that doesn't fit isn't sent: Dropbox would only say so at the very end.
+     * `onSent()`: all of it was sent, and the next one can go. (Dropbox puts what was sent in its
+     * place one request at a time, for all that wait then. The other clouds do that as part of
+     * the last piece, so with them there's nothing to tell.)
      */
-    async openUpload({ name, size, signal, onWait }) {
+    async openUpload({ name, size, signal, onWait, onSent }) {
       const path = pathOf(name);
       const done = await room.take(size);
-      const upload = dropbox.startUpload({ path, signal, onWait });
+      const upload = dropbox.startUpload({ path, signal, onWait, onSent });
       const send = async (piece, offset, total) => {
         try {
           const id = await upload(piece, offset, total);
@@ -502,7 +528,7 @@ export function createDropboxBackend(auth) {
 }
 
 export function createCloudBackend(auth) {
-  const drive = new Drive(() => auth.accessToken);
+  const drive = new Drive(() => auth.accessToken, accessOver(auth));
   const ids = { root: null, files: null, keyring: null, vault: null, note: false }; // note: the vault moved away from here
   const copies = createCopies({
     listAll: () => drive.findCopies(),
@@ -531,7 +557,7 @@ export function createCloudBackend(auth) {
     get identity() {
       return auth.identity;
     },
-    tokenExpiresAt: () => runsOut(drive, auth),
+    ...accessOf(auth),
     // The streaming worker fetches the file from Drive itself, by Drive's id for it.
     describe: async (entry) => ({ source: 'drive', token: auth.accessToken, id: await copies.locate(entry.blob) }),
 
@@ -560,10 +586,11 @@ export function createCloudBackend(auth) {
     },
 
     async create({ keyringText, vaultText, kid }) {
-      if (ids.note && ids.vault) {
-        // A note that a vault moved away from here: a new vault takes its place (the note goes to the bin).
-        await drive.trash(ids.vault);
-        Object.assign(ids, { vault: null, note: false });
+      if (ids.note) {
+        // A note that a vault moved away from here: a new vault takes its place, and that of a key
+        // ring that was left with it (they go to the bin).
+        for (const id of [ids.vault, ids.keyring]) if (id) await drive.trash(id);
+        Object.assign(ids, { keyring: null, vault: null, note: false });
       }
       const parentId = await rootFolder();
       ids.keyring = (

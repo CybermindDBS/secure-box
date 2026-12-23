@@ -9,7 +9,7 @@ import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unloc
 import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
 import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, describeSaveError, ensureDrive, notSavedWords } from './cloud.js';
+import { commit, connected, describeSaveError, notSavedWords } from './cloud.js';
 import { notSavedText, savesWhenOnline, storagePageFor, tellFailed } from './explain.js';
 import { copyAndTell, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
@@ -204,8 +204,7 @@ function persist(id) {
   track(
     (async () => {
       try {
-        await ensureDrive();
-        await doing('save', () => commit(change), 1, id);
+        await connected(() => doing('save', () => commit(change), 1, id));
         if (mine()) setDraft(id, null);
       } catch (err) {
         if (!mine()) return;
@@ -284,8 +283,7 @@ export async function deleteItem(item) {
   await track(
     (async () => {
       try {
-        await ensureDrive();
-        await doing('delete', () => commit({ op: 'delete', id: item.id }), 1, `“${item.title}”`);
+        await connected(() => doing('delete', () => commit({ op: 'delete', id: item.id }), 1, `“${item.title}”`));
         if (state.drafts.has(item.id)) setDraft(item.id, null); // changes that weren't saved go with it
         if (state.selectedId === item.id) state.selectedId = null;
         if (state.chosen.has(item.id)) state.chosen = new Set([...state.chosen].filter((id) => id !== item.id));
@@ -315,9 +313,8 @@ export async function deleteChosen() {
   await track(
     (async () => {
       try {
-        await ensureDrive();
         const what = saved.length === 1 ? `“${itemById(saved[0]).title}”` : `${saved.length} items`;
-        await doing('delete', () => commit({ op: 'batch', changes: saved.map((id) => ({ op: 'delete', id })) }), 1, what);
+        await connected(() => doing('delete', () => commit({ op: 'batch', changes: saved.map((id) => ({ op: 'delete', id })) }), 1, what));
         const gone = new Set(saved);
         for (const id of saved) if (state.drafts.has(id)) setDraft(id, null);
         if (gone.has(state.selectedId)) state.selectedId = null;
@@ -440,8 +437,7 @@ export async function importPasswords() {
   });
   if (!ok) return;
   try {
-    await ensureDrive();
-    await doing('import', () => commit({ op: 'import', items }));
+    await connected(() => doing('import', () => commit({ op: 'import', items })));
     publish();
     toast(`Imported ${added} item${plural}`);
   } catch (err) {
@@ -497,23 +493,28 @@ export function keyringScope() {
 /** After a key ring change here: the other Secure Box windows read it too. */
 const announceKeyring = (kid) => channel?.postMessage({ type: 'keyring-changed', kid });
 
+/**
+ * Changes the open key ring where the vault is kept: `make(doc, options)` resolves with the change
+ * ({ doc, … }), made on top of the newest copy, so it never undoes one made in another window or
+ * device. Resolves with what `make` did.
+ */
+const changeKeyring = (make) =>
+  connected(async () => {
+    const made = await make(await freshenOpenKeyring(), { after: memory.keyringMemory(state.master.kid)?.revision || 0 });
+    await state.backend.saveKeyring(serializeKeyring(made.doc));
+    return made;
+  });
+
 /** The Change master password dialog: resolves '' when changed, or what went wrong. */
 export async function changePassword({ current, next, confirm }) {
   const problem = passwordProblem(next, confirm);
   if (!current) return 'Enter your current master password.';
   if (problem) return problem;
   try {
-    // On top of the newest copy, so it never undoes a change made in another window or device.
-    const doc = await freshenOpenKeyring();
-    try {
+    const { doc: changed } = await changeKeyring(async (doc, options) => {
       wipe((await unlockWithPassword(doc, current)).key); // only a check: the open vault has the key
-    } catch (err) {
-      if (err instanceof KeyringError) return 'Your current master password is not correct.';
-      throw err;
-    }
-    await ensureDrive();
-    const changed = await withNewPassword(doc, state.master, next, { after: memory.keyringMemory(state.master.kid)?.revision || 0 });
-    await state.backend.saveKeyring(serializeKeyring(changed));
+      return { doc: await withNewPassword(doc, state.master, next, options) };
+    });
     state.keyringDoc = changed;
     state.masters.set(state.master.kid, { master: state.master, keyringDoc: changed });
     memory.rememberKeyring(state.master.kid, trustedRevision(changed), { passwordChanged: true });
@@ -522,6 +523,7 @@ export async function changePassword({ current, next, confirm }) {
     toast('Master password changed');
     return '';
   } catch (err) {
+    if (err instanceof KeyringError) return 'Your current master password is not correct.';
     return describeSaveError(err);
   }
 }
@@ -535,10 +537,7 @@ export async function newEmergencyKit() {
   });
   if (!ok) return;
   try {
-    await ensureDrive();
-    const doc = await freshenOpenKeyring();
-    const { doc: changed, recovery } = await withNewRecovery(doc, state.master, { after: memory.keyringMemory(state.master.kid)?.revision || 0 });
-    await state.backend.saveKeyring(serializeKeyring(changed));
+    const { doc: changed, recovery } = await changeKeyring((doc, options) => withNewRecovery(doc, state.master, options));
     state.keyringDoc = changed;
     state.masters.set(state.master.kid, { master: state.master, keyringDoc: changed });
     memory.rememberKeyring(state.master.kid, trustedRevision(changed));

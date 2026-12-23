@@ -19,7 +19,7 @@ import { BROWSER_VAULT } from '../experiments.js';
 import { forgetFolder, localSupport, vaultIn } from '../core/localstore.js';
 import { compareVaults, mergeVaults } from '../core/vault.js';
 import { ask, toast } from './bridge.js';
-import { isGone, lock, pullLatest, setSyncStatus, vaultPlace } from './cloud.js';
+import { connected, isGone, lock, pullLatest, setSyncStatus, stillInBin, vaultPlace } from './cloud.js';
 import { newestVaultThatOpens, savedOn } from './damaged.js';
 import { deviceBackend, pickVaultFolder, refreshDeviceStatus } from './device.js';
 import { files } from './files.js';
@@ -96,7 +96,17 @@ async function describe(err) {
       ],
     };
   }
-  const { name, ownFolder, theBin } = cloud(state.provider);
+  const { name, ownFolder, theBin, itsBin } = cloud(state.provider);
+  if (ownFolder && !(await stillInBin(backend))) {
+    return {
+      title: `Your vault was deleted from ${name}`,
+      text: `It was deleted from your ${name} while Secure Box had it open, and ${itsBin} doesn’t list it any more. That happens when the whole folder (Apps › ${ownFolder}) is deleted. ${name}’s support may still be able to bring it back. Or save what’s open again: ${NOT_ITS_FILES}.`,
+      actions: [
+        { id: 'retry', label: 'Try again' },
+        { id: 'again', label: 'Save it again', primary: true },
+      ],
+    };
+  }
   if (ownFolder) {
     return {
       title: `Your vault was deleted from ${name}`,
@@ -134,7 +144,13 @@ export async function recoverVault(err) {
 }
 
 /** A button of the dialog: resolves once the vault is back, or throws what's still wrong. */
-export async function recoverWith(action) {
+export function recoverWith(action) {
+  // The access can be over by now: the dialog waits for you, and deleting the folder at Dropbox
+  // ends it at once. Reconnect is asked for on top of the dialog.
+  return connected(() => recover(action));
+}
+
+async function recover(action) {
   const backend = state.backend;
   if (action === 'retry') {
     try {
@@ -201,6 +217,7 @@ function back(message) {
   state.lastSync = Date.now();
   setSyncStatus('saved');
   files.vaultChanged();
+  files.checkCopies(); // files that went with it are marked, and ones that came back aren't any more
   publish();
   toast(message);
 }

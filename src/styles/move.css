@@ -16,6 +16,10 @@
 }
 
 /* The last button may name the place: it takes a second line, and the ones beside it keep theirs. */
+.move-dialog .dialog-foot {
+  flex-wrap: nowrap;
+}
+
 .move-dialog .dialog-foot .btn {
   flex: none;
 }
@@ -360,10 +364,6 @@
 
 .dialog-choose .panel-text {
   margin-bottom: 0;
-}
-
-.dialog-foot.is-wrap {
-  flex-wrap: wrap;
 }
 
 /* What happens, in order (a ChooseDialog's steps) */

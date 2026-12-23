@@ -4,7 +4,7 @@
  * core/failure.js and the places' clients). One set of words, so the same failure always reads
  * the same.
  */
-import { CLOUDS } from '../core/clouds.js';
+import { CLOUDS, cloud } from '../core/clouds.js';
 import { adviceOf, shortWhy, whyOf } from '../core/failure.js';
 import { toast } from './bridge.js';
 import { providerName } from './places.js';
@@ -32,6 +32,66 @@ export function openPage(url) {
   if (url) window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+// ---------------------------------------------------------------------------
+// The access to a cloud, when it's over
+// ---------------------------------------------------------------------------
+/** Why a cloud's sign-in runs out while a vault is open. */
+const ACCESS_LASTS = {
+  google: 'For your security, Google’s access lasts one hour.',
+  microsoft: 'Microsoft asks you to sign in again once a day.',
+  dropbox: 'For your security, Dropbox’s access lasts a few hours.',
+};
+const STAYS_UNLOCKED = 'Reconnect to keep working — your vault stays unlocked.';
+
+/**
+ * What the Reconnect dialog says: { title, text, first }. The access to `provider` ran out, or the
+ * cloud ended it before its time (`early`). `first`: what may have to be done before
+ * reconnecting, and the page to do it on: { text, label, href }. `open`: it's for the open vault;
+ * otherwise it's asked before signing in there again (vaults.js, restoredFirst).
+ */
+export function reconnectWords(provider, early = false, { open = true } = {}) {
+  const { name, company, ownFolder } = cloud(provider);
+  const title = `Reconnect ${name}`;
+  if (!early) return { title, text: `${ACCESS_LASTS[provider] || ACCESS_LASTS.google} ${STAYS_UNLOCKED}` };
+  if (provider !== 'dropbox') {
+    return { title, text: `${company} ended Secure Box’s access early. That happens, for example, when you remove Secure Box in your ${company} account. ${STAYS_UNLOCKED}` };
+  }
+  return {
+    title: 'Dropbox ended Secure Box’s access',
+    text: `That happens when Secure Box’s folder in your Dropbox (Apps › ${ownFolder}) is deleted, or when you disconnect Secure Box in your Dropbox settings.${open ? ' Your vault stays unlocked here.' : ''}`,
+    // Why first: dropbox.js, onRefused. “Deleted files” calls the folder empty, and restores all of it.
+    first: {
+      text: `If the folder was deleted, restore it first: once you ${open ? 'reconnect' : 'sign in'}, Dropbox makes a new, empty one and “Deleted files” no longer lists the old one. The folder may look empty there, but restoring it brings everything back.`,
+      label: 'Open “Deleted files”',
+      href: 'https://www.dropbox.com/deleted_files',
+    },
+  };
+}
+
+/** Whether `text`, what a cloud's client or the streaming worker said, is that its access is over. */
+export const saysAccessEnded = (text) => /\baccess has ended\b/.test(text);
+
+// ---------------------------------------------------------------------------
+// A vault that isn't in its cloud any more, though this browser knows it there
+// ---------------------------------------------------------------------------
+export const VAULT_IN_BIN = {
+  title: 'Your vault is in the bin',
+  text: 'The Secure Box folder in your Google Drive was moved to the bin. Take it out to open your vault: everything in it comes back as it was.',
+};
+
+/**
+ * What happened to it, and the way back if there's one. `listed`: the cloud's bin still has it
+ * (cloud.js, stillInBin); `then`: what to do once it's restored.
+ */
+export function missingVaultText(provider, listed, then) {
+  const { name, ownFolder, theBin, itsBin } = cloud(provider);
+  if (!ownFolder) return `Secure Box can’t find its folder in your ${name}, not even in the bin, so it was deleted for good.`;
+  const its = `Secure Box’s folder there (Apps › ${ownFolder}) has no vault in it`;
+  return listed
+    ? `${its}. If your vault was deleted by mistake, restore it from ${theBin}, then ${then}.`
+    : `${its}, and ${itsBin} doesn’t list one. That happens when the whole folder was deleted: ${name}’s support may still be able to bring it back.`;
+}
+
 /** Whether a change that failed this way saves by itself once the browser is back online. */
 export const savesWhenOnline = (err) => err?.code === 'network' && Boolean(err.offline);
 
@@ -41,7 +101,7 @@ export const savesWhenOnline = (err) => err?.code === 'network' && Boolean(err.o
  */
 export function notSavedText(err, { edit = false } = {}) {
   const kept = edit ? 'Your changes are kept here' : 'It’s kept here';
-  if (err?.code === 'expired') return `${providerName()} access expired. ${kept} until you try again.`;
+  if (err?.code === 'expired') return `${providerName()} access has ended. ${kept} until you try again.`; // it ran out, or the cloud ended it: Reconnect says which
   if (err?.code === 'cancelled') return `${providerName()} is disconnected. ${kept} until you try again.`; // Reconnect was turned down (ensureDrive)
   if (savesWhenOnline(err)) return `You’re offline. ${kept} and ${edit ? 'save by themselves' : 'saves by itself'} when you’re back online.`;
   const why = whyOf(err);
@@ -59,7 +119,7 @@ export function notSavedText(err, { edit = false } = {}) {
  */
 export function failedWords(action, err, still = '') {
   if (err?.code === 'cancelled') return { title: `Couldn’t ${action}`, detail: `${providerName()} is disconnected. Reconnect, then try again.`, page: '' };
-  if (err?.code === 'expired') return { title: `Couldn’t ${action}`, detail: `${providerName()} access expired${still ? `, so ${still}` : ''}. Reconnect, then try again.`, page: '' };
+  if (err?.code === 'expired') return { title: `Couldn’t ${action}`, detail: `${providerName()} access has ended${still ? `, so ${still}` : ''}. Reconnect, then try again.`, page: '' };
   const advice = adviceOf(err);
   const detail = `${shortWhy(err)}${still ? `, so ${still}` : ''}.${advice ? ` ${capital(advice)}.` : ''}`;
   return { title: `Couldn’t ${action}`, detail, page: storagePageFor(err) };
@@ -74,7 +134,7 @@ export function tellFailed(action, err, still = '') {
 /** One sentence for a dialog or a form: what happened and what to do (nothing was saved). */
 export function failedSentence(err) {
   if (err?.code === 'cancelled') return `${providerName()} is disconnected. Reconnect, then try again.`;
-  if (err?.code === 'expired') return `${providerName()} access expired, so nothing was saved. Reconnect, then try again.`;
+  if (err?.code === 'expired') return `${providerName()} access has ended, so nothing was saved. Reconnect, then try again.`;
   const advice = adviceOf(err);
   return `Not saved. ${whyOf(err)}. ${advice ? capital(advice) : 'Try again'}.`;
 }

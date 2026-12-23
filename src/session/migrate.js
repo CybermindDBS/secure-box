@@ -28,7 +28,7 @@ import { refreshMicrosoft } from '../core/microsoft.js';
 import { checkPlace, copyFiles, encryptedSize, lookAt } from '../core/transfer.js';
 import { compareVaults, emptyVault, mergeVaults, movedNoteText, parseEnvelope } from '../core/vault.js';
 import { ask, crossFade } from './bridge.js';
-import { counted, ensureDrive, pullLatest, reconnectNow, saveChain } from './cloud.js';
+import { accessEndedEarly, counted, ensureDrive, pullLatest, reconnectNow, saveChain } from './cloud.js';
 import { chooseDeviceWhere, deviceBackend, deviceVaultGone, forgetDeletedDevice } from './device.js';
 import { files } from './files.js';
 import * as memory from './memory.js';
@@ -471,9 +471,12 @@ export const clearAgain = (leftover) => leftover.retry();
 // ---------------------------------------------------------------------------
 // Reconnecting mid-way, and keeping the screen on
 // ---------------------------------------------------------------------------
-/** A transfer stopped because a sign-in ran out (`err.side`): signs in again there. Needs a click. */
+/**
+ * A transfer stopped because the access to a cloud is over (`err.side`): signs in again there. Needs
+ * a click. When the cloud ended it before its time, the Reconnect dialog first says what that means.
+ */
 export async function reconnect(plan, side) {
-  if (side === 'from') return reconnectNow();
+  if (side === 'from') return accessEndedEarly() ? ensureDrive() : reconnectNow();
   const auth = plan.dest.auth;
   if (!auth) return;
   if (auth.refreshToken) {

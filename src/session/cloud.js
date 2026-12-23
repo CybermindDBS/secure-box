@@ -14,14 +14,14 @@ import { stopWorkers } from '../workers/pool.js';
 import { answerAll, ask, confirmDialog, dismissDialogs, loadPart, toast, toasts } from './bridge.js';
 import { files } from './files.js';
 import { revokeDownloads, wipeClipboard } from './io.js';
-import { lockedAt, rememberLock, setLockReason } from './memory.js';
+import { dropboxSignedIn, lockedAt, rememberLock, setLockReason } from './memory.js';
 import { clientIdOf, companyName, isDevice, providerName } from './places.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
 import { channel } from './windows.js';
 import { workCount, workWhat } from './work.js';
-import { failedSentence, tellFailed } from './explain.js';
+import { failedSentence, reconnectWords, tellFailed } from './explain.js';
 
 // ===========================================================================
 // Saving & syncing
@@ -143,7 +143,7 @@ export async function syncNow({ quiet = false } = {}) {
   setSyncStatus('syncing');
   try {
     await saveChain;
-    const changed = await pullLatest();
+    const changed = await (quiet ? pullLatest() : connected(pullLatest));
     // The open item stays open unless it's gone (one still being saved here, or not saved, isn't).
     if (changed && !state.vault.items.some((it) => it.id === state.selectedId) && !state.drafts.has(state.selectedId)) state.selectedId = null;
     state.syncProblem = '';
@@ -174,6 +174,12 @@ export async function syncNow({ quiet = false } = {}) {
 export const isGone = (err) => err?.code === 'gone' || err?.code === 'trashed' || err?.code === 'moved';
 /** The open vault can't be saved to until it's back: gone (isGone), or its file damaged. */
 const needsRecovery = (err) => isGone(err) || err?.code === 'damaged';
+
+/**
+ * Whether the cloud's bin still lists a vault that was deleted, so it can be restored there. Only
+ * Dropbox tells (backend.js, restorable); it's taken to be there otherwise.
+ */
+export const stillInBin = async (backend) => (backend.restorable ? backend.restorable().catch(() => true) : true);
 
 let allowing = null;
 
@@ -308,41 +314,57 @@ export function refreshQuietly() {
 
 let reconnecting = null;
 
-/** The Reconnect dialog's button: signs in again in a pop-up, for the same account. */
-export async function reconnectNow(signal) {
+/**
+ * The Reconnect dialog's button: signs in again in a pop-up, for the same account. `onAnswer`: you're
+ * done in the pop-up, and the rest is up to Secure Box (a few seconds, with Dropbox).
+ */
+export async function reconnectNow(signal, onAnswer) {
   const provider = state.auth?.provider;
-  const signIn = { clientId: clientIdOf(provider), loginHint: state.identity.email, signal };
+  const signIn = { clientId: clientIdOf(provider), loginHint: state.identity.email, signal, onAnswer };
   const result =
     provider === 'microsoft'
       ? await reconnectMicrosoftWithPopup({ ...signIn, previous: state.auth })
       : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...signIn, expectedSub: state.identity.sub });
+  if (provider === 'dropbox') dropboxSignedIn();
   useToken(result);
   // Every other Secure Box window of this browser can use the new token too.
   channel?.postMessage({ type: 'token', sub: state.identity.sub, accessToken: result.accessToken, expiresAt: result.expiresAt });
   toast(`Reconnected to ${providerName()}`);
 }
 
-/** Why a cloud's sign-in runs out while a vault is open. */
-const ACCESS_LASTS = {
-  google: 'For your security, Google’s access lasts one hour.',
-  microsoft: 'Microsoft asks you to sign in again once a day.',
-  dropbox: 'For your security, Dropbox’s access lasts a few hours.',
-};
+/** Whether the cloud ended the access before its time was up, and didn't just let it run out. */
+export const accessEndedEarly = () => Boolean(state.backend?.endedEarly?.());
 
-/** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out. */
+/** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out, or the cloud ended it. */
 export async function ensureDrive() {
   if (driveFresh()) return;
   if (await refreshQuietly()) return;
   reconnecting ??= ask('reconnect', {
     provider: state.provider,
-    title: `Reconnect ${providerName()}`,
-    text: `${ACCESS_LASTS[state.auth?.provider] || ACCESS_LASTS.google} Reconnect to keep working — your vault stays unlocked.`,
+    ...reconnectWords(state.provider, accessEndedEarly()),
     company: companyName(),
   }).finally(() => {
     reconnecting = null;
   });
   const ok = await reconnecting;
   if (!ok) throw new GoogleError('cancelled', `${providerName()} is disconnected. Reconnect to continue.`);
+}
+
+/**
+ * Runs `work` once the cloud can be used (ensureDrive). Its access can also turn out to be over only
+ * then, when the cloud ended it before its time: that too asks to Reconnect, and `work` runs again
+ * (what the cloud refused wasn't done). For what you've just asked for: an upload waits in its
+ * panel instead, and a check in the background says nothing.
+ */
+export async function connected(work) {
+  await ensureDrive();
+  try {
+    return await work();
+  } catch (err) {
+    if (err?.code !== 'expired') throw err;
+    await reconnectAfterRefusal();
+    return work();
+  }
 }
 
 /**

@@ -1078,6 +1078,11 @@ a.menu-item {
   width: min(420px, calc(100vw - 24px));
 }
 
+/* Room for three buttons in a row, one of them busy (Reconnect, with something to do first) */
+.dialog-sm.is-wide {
+  width: min(460px, calc(100vw - 24px));
+}
+
 /* Exporting and importing passwords: room for the two choices, and a file name of any length wraps */
 .export-dialog {
   width: min(480px, calc(100vw - 24px));
@@ -1129,8 +1134,10 @@ a.menu-item {
   margin-top: 10px;
 }
 
+/* A dialog's buttons: ones that don't fit beside the others take a row of their own. */
 .dialog-foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 14px 24px 20px;
@@ -1455,7 +1462,8 @@ a.menu-item {
   outline-offset: 2px;
 }
 
-/* On narrower phones a note's button goes under its words: beside it they'd be a thin, tall column. */
+/* On narrower phones a note's button goes under its words: beside it they'd be a thin, tall column.
+   The uploads box's goes under its title: beside it, it would push ✕ out of the box. */
 @media (max-width: 375px) {
   .toast.is-note {
     flex-wrap: wrap;
@@ -1467,6 +1475,15 @@ a.menu-item {
 
   .toast.is-note > .toast-button {
     margin-left: auto;
+  }
+
+  .transfers-head {
+    flex-wrap: wrap;
+  }
+
+  .transfers-head > .btn {
+    order: 1;
+    flex: 0 0 calc(100% - 8px); /* the head has 8px less on the right, for ✕ */
   }
 }
 
@@ -2746,7 +2763,7 @@ a.menu-item {
   display: grid;
   justify-items: center;
   gap: 8px;
-  max-width: 420px;
+  max-width: 480px; /* room for three buttons in a row */
   padding: 24px;
   color: #b4b2ac;
   text-align: center;
@@ -2759,6 +2776,8 @@ a.menu-item {
 
 .viewer-message-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin-top: 14px;
 }
@@ -3318,6 +3337,12 @@ a.menu-item {
   .viewer-nav {
     width: 38px;
     height: 38px;
+  }
+
+  /* Between the arrows (up to 64px from each side), which would lie over its words */
+  .viewer-message {
+    max-width: min(420px, calc(100vw - 144px));
+    padding-inline: 0;
   }
 
   .viewer-video,

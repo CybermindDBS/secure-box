@@ -26,6 +26,8 @@ export class StandInDropbox {
     this.others = others; // what other things in the account take
     this.accounts = new Map([[account, email]]); // id -> its address, or { email, team: 'the team it belongs to' }
     this.tokens = new Map([['token', account]]); // access token -> account
+    this.takenBack = new Set(); // access tokens Dropbox ended before their time
+    this.deletedFolder = null; // the app's folder, deleted at dropbox.com: what was in it
     this.codes = new Map(); // sign-in code -> { challenge, account, client, redirect }
     this.scope = 'account_info.read files.metadata.read files.content.read files.content.write';
     this.files = new Map(); // lower-case path -> { path, rev, bytes, at }
@@ -114,6 +116,27 @@ export class StandInDropbox {
     return null;
   }
 
+  /**
+   * The app's whole folder deleted at dropbox.com. As the real one does (2026-12-23): every access
+   * ends at once, and "Deleted files" lists the folder until somebody signs in to the app again,
+   * which makes a new, empty one.
+   */
+  deleteAppFolder() {
+    for (const token of this.tokens.keys()) this.takenBack.add(token);
+    this.tokens.clear();
+    this.deletedFolder = { files: this.files, folders: this.folders, history: this.history };
+    this.files = new Map();
+    this.folders = new Map();
+    this.history = new Map();
+  }
+
+  /** Restores that folder in "Deleted files": false when it isn't listed there (any more). */
+  restoreAppFolder() {
+    if (!this.deletedFolder) return false;
+    Object.assign(this, this.deletedFolder, { deletedFolder: null });
+    return true;
+  }
+
   // -------------------------------------------------------------------------
   // Requests
   // -------------------------------------------------------------------------
@@ -162,7 +185,8 @@ export class StandInDropbox {
     if (trouble === 'unsent') throw new TypeError('Failed to fetch');
     if (trouble && trouble !== 'lost') return typeof trouble === 'function' ? trouble() : this.answer(trouble);
 
-    if (!this.tokens.has((headers.get('Authorization') || '').replace(/^Bearer /, ''))) return this.answer({ status: 401, error: { '.tag': 'expired_access_token' } });
+    const access = (headers.get('Authorization') || '').replace(/^Bearer /, '');
+    if (!this.tokens.has(access)) return this.answer({ status: 401, error: { '.tag': this.takenBack.has(access) ? 'invalid_access_token' : 'expired_access_token' } });
 
     const run = ROUTES[route];
     if (!run) return refuse('Unknown API function');
@@ -222,8 +246,9 @@ export class StandInDropbox {
     if (!asked || asked.redirect !== form.get('redirect_uri')) return fail('invalid_grant');
     if (asked.client !== form.get('client_id')) return fail('invalid_client: Invalid client_id or client_secret');
     if (createHash('sha256').update(form.get('code_verifier') || '').digest('base64url') !== asked.challenge) return fail('invalid_grant');
-    const token = `token${this.tokens.size + 1}`;
+    const token = `token${this.tokens.size + this.takenBack.size + 1}`;
     this.tokens.set(token, asked.account);
+    this.deletedFolder = null; // its place is taken by a new, empty one, and it's listed nowhere any more
     return { status: 200, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ access_token: token, token_type: 'bearer', expires_in: this.lasts, scope: this.scope, account_id: asked.account, uid: '1' }) };
   }
 }
@@ -238,9 +263,10 @@ const ROUTES = {
   'users/get_space_usage'() {
     return { body: { used: this.used(), allocation: { '.tag': 'individual', allocated: this.allocated } } };
   },
-  'files/get_metadata'({ path }) {
+  'files/get_metadata'({ path, include_deleted: deleted = false }) {
     const file = this.files.get(path.toLowerCase());
     if (file) return { body: { '.tag': 'file', ...this.meta(file) } };
+    if (deleted && this.history.has(path.toLowerCase())) return { body: { '.tag': 'deleted', name: path.split('/').pop(), path_display: path } };
     const folder = this.folders.get(path.toLowerCase());
     return folder ? { body: { '.tag': 'folder', name: folder.split('/').pop(), path_display: folder } } : { error: { '.tag': 'path', path: NOT_FOUND } };
   },

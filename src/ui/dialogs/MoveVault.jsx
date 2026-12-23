@@ -422,7 +422,7 @@ export function MoveVaultDialog({ close }) {
       go();
     } catch (err) {
       setRetrying(false);
-      if (err?.code !== 'popup-closed') setProblem({ ...problem, err });
+      if (!['popup-closed', 'cancelled'].includes(err?.code)) setProblem({ ...problem, err });
     }
   };
 
@@ -675,7 +675,7 @@ export function MoveVaultDialog({ close }) {
             <WithAddress
               text={
                 expired
-                  ? `The ${company} sign-in${email ? ` for ${email}` : ''} ran out. Sign in again to go on.`
+                  ? `The ${company} sign-in${email ? ` for ${email}` : ''} has ended. Sign in again to go on.`
                   : err?.code === 'quota'
                     ? `There isn’t enough space left in ${words.toDrive}.`
                     : err?.message || 'Something went wrong.'

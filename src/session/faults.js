@@ -51,7 +51,7 @@ export function injectFaults(backend, list) {
   if (!faults.size) return;
   console.warn('Secure Box demo: injecting failures:', [...faults].join(', '));
   if (faults.has('quota')) backend.openUpload = async () => Promise.reject(new GoogleError('quota', 'Your Google Drive is full.', 403));
-  if (faults.has('expire')) backend.openUpload = async () => Promise.reject(new GoogleError('expired', 'Your Google access expired. Reconnect to continue.', 401));
+  if (faults.has('expire')) backend.openUpload = async () => Promise.reject(new GoogleError('expired', 'Your Google access has ended. Reconnect to continue.', 401));
   if (faults.has('trash')) backend.trash = async () => Promise.reject(new GoogleError('network', 'Could not reach Google Drive. Check your connection and try again.'));
   if (faults.has('bin')) {
     const load = backend.load.bind(backend);

@@ -22,8 +22,8 @@
   min-width: 0;
 }
 
-.viewer-heading h2,
-.viewer-heading p {
+/* (The line under it, with "2 of 9" at its end, wraps when it doesn't fit beside the buttons.) */
+.viewer-heading h2 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

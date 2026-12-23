@@ -2,10 +2,11 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { canThumbnail, extOf, formatBytes, kindOf, typeLabel, viewerFor, TEXT_SNIFF_LIMIT } from '../../core/filetypes.js';
 import { looksLikeText } from '../../core/readers.js';
 import { modalClosed, modalOpened, toast } from '../../session/bridge.js';
-import { driveFresh, ensureDrive, reconnectAfterRefusal } from '../../session/cloud.js';
+import { connected, driveFresh, ensureDrive, reconnectAfterRefusal } from '../../session/cloud.js';
 import { waitsOut } from '../../session/explain.js';
 import { KIND_ICON, copyGone, deleteEntries, download, fetchBytes, fetchRange, fileForSharing, files, folderPath, isMissingCopy, missingCopyText, moveEntries, noteCopy, releaseUrls, renameEntry, sourceUrl } from '../../session/files.js';
 import { formatDate } from '../../session/io.js';
+import { companyName } from '../../session/places.js';
 import { pref, setPref } from '../../session/prefs.js';
 import { canEditText, textStyle } from '../../core/textfile.js';
 import { closeViewer, dropFromViewer, leaveEditing, requestCloseViewer, requestStepViewer, startEditing, toggleViewerInfo, viewerStore } from '../../session/viewer.js';
@@ -283,12 +284,12 @@ function ShareButton({ file, primary = false }) {
     }
     setBusy(true);
     try {
-      const prepared = await fileForSharing(file);
+      const prepared = await connected(() => fileForSharing(file));
       if (!navigator.canShare({ files: [prepared] })) throw new Error('This browser can’t hand this kind of file to another app.');
       // Decrypting took a moment: sharing needs a fresh tap.
       setReady(prepared);
     } catch (err) {
-      toast(err.message, 'error');
+      if (err?.code !== 'cancelled') toast(err.message, 'error');
     } finally {
       setBusy(false);
     }
@@ -312,7 +313,7 @@ const TryAgainButton = ({ onClick }) => (
 /** What a file is called in “Can’t show this … right now”. */
 const nounOf = (file) => ({ image: 'photo', video: 'video', audio: 'audio file', pdf: 'PDF' })[viewerFor(file)] || 'file';
 
-/** The cloud's sign-in ran out, or Reconnect was turned down ("Not now"). */
+/** The access to the cloud is over (it ran out, or the cloud ended it), or Reconnect was turned down ("Not now"). */
 const signedOut = (err) => err?.status === 401 || err?.code === 'expired' || err?.code === 'cancelled';
 
 /**
@@ -323,7 +324,7 @@ const signedOut = (err) => err?.status === 401 || err?.code === 'expired' || err
 function Failed({ file, err, onRetry, title = '' }) {
   if (signedOut(err)) {
     return (
-      <Message file={file} title="Your sign-in expired" text="Reconnect to keep viewing your files.">
+      <Message file={file} title={`Your ${companyName()} access has ended`} text="Reconnect to keep viewing your files.">
         <button type="button" className="btn btn-primary btn-sm" onClick={() => run(async () => reconnectAfterRefusal().then(onRetry))}>
           <Icon name="refresh" size={16} />
           <span>Reconnect</span>
@@ -539,7 +540,7 @@ function PdfStage({ file, url, onMissing, onRetry }) {
 
 /** Chooses what to show, after decrypting the start of the file if its type is unknown. */
 function Stage({ file, control, onSwipe }) {
-  const [what, setWhat] = useState({ kind: 'loading' });
+  const [what, setWhat] = useState({ kind: 'loading' }); // `attempt`: the one it's from
   const [attempt, setAttempt] = useState(0); // Try again: the file is looked for anew
   const stoppedAt = useRef(0); // where a sound or video stopped when it couldn't be read any further
   // Its encrypted copy isn't where the vault is (deleted outside Secure Box, say).
@@ -563,11 +564,11 @@ function Stage({ file, control, onSwipe }) {
         const url = await sourceUrl(file);
         // Try again: an address of its own, so the browser asks for it anew (the worker ignores `try`).
         const again = attempt && !url.startsWith('blob:') ? `${url}${url.includes('?') ? '&' : '?'}try=${attempt}` : url;
-        if (alive) setWhat({ kind, url: again });
+        if (alive) setWhat({ kind, url: again, attempt });
       } else if (kind) {
-        if (alive) setWhat({ kind: 'doc', doc: kind });
+        if (alive) setWhat({ kind: 'doc', doc: kind, attempt });
       } else if (file.size <= TEXT_SNIFF_LIMIT && (file.size === 0 || looksLikeText(await fetchRange(file, 0, Math.min(file.size, 65536) - 1)))) {
-        if (alive) setWhat({ kind: 'doc', doc: 'code', note: 'Unknown file type — shown as plain text.' });
+        if (alive) setWhat({ kind: 'doc', doc: 'code', note: 'Unknown file type — shown as plain text.', attempt });
       } else if (alive) setWhat({ kind: 'none' });
     })().catch((err) => {
       if (!alive) return;
@@ -579,6 +580,7 @@ function Stage({ file, control, onSwipe }) {
       releaseUrls();
     };
   }, [file, attempt, onMissing]);
+  // Each attempt gets a view of its own (the key): one that failed would go on saying so.
   switch (what.kind) {
     case 'loading':
       return (
@@ -590,14 +592,14 @@ function Stage({ file, control, onSwipe }) {
     case 'missing':
       return <MissingCopy file={file} onRetry={onRetry} />;
     case 'image':
-      return <ImageStage file={file} url={what.url} control={control} onSwipe={onSwipe} onMissing={onMissing} onFailed={onFailed} />;
+      return <ImageStage key={what.attempt} file={file} url={what.url} control={control} onSwipe={onSwipe} onMissing={onMissing} onFailed={onFailed} />;
     case 'video':
     case 'audio':
-      return <MediaStage file={file} url={what.url} tag={what.kind} stoppedAt={stoppedAt} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
+      return <MediaStage key={what.attempt} file={file} url={what.url} tag={what.kind} stoppedAt={stoppedAt} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
     case 'pdf':
-      return <PdfStage file={file} url={what.url} onMissing={onMissing} onRetry={onRetry} />;
+      return <PdfStage key={what.attempt} file={file} url={what.url} onMissing={onMissing} onRetry={onRetry} />;
     case 'doc':
-      return <DocStage file={file} kind={what.doc} note={what.note} onMissing={onMissing} onRetry={onRetry} />;
+      return <DocStage key={what.attempt} file={file} kind={what.doc} note={what.note} onMissing={onMissing} onRetry={onRetry} />;
     case 'failed':
       return <Failed file={file} err={what.error} onRetry={onRetry} />;
     default:
@@ -740,8 +742,8 @@ export function Viewer() {
                   {file.name}
                 </h2>
                 <p>
-                  {typeLabel(file)} · {formatBytes(file.size)}
-                  {ids.length > 1 ? ` · ${index + 1} of ${ids.length}` : ''}
+                  {typeLabel(file)} · {formatBytes(file.size).replace(' ', '\u00a0')}
+                  {ids.length > 1 ? ` · ${index + 1}\u00a0of\u00a0${ids.length}` : ''}
                 </p>
               </div>
             </div>

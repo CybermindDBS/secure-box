@@ -2,9 +2,10 @@
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
  * was backed up, why the last window locked, that a copied password is still on the clipboard,
- * that you were told how Secure Box uses the clipboard, and deletes waiting for room in a full
- * storage (sealed with the vault's own key, and naming files only by their random ids). Nothing
- * secret. The demo keeps its own copy, so trying it never changes what the real app opens.
+ * that you were told how Secure Box uses the clipboard, that Dropbox needs you to sign in, and
+ * deletes waiting for room in a full storage (sealed with the vault's own key, and naming files
+ * only by their random ids). Nothing secret. The demo keeps its own copy, so trying it never
+ * changes what the real app opens.
  */
 import { CLOUD_IDS } from '../core/clouds.js';
 import { BROWSER_VAULT } from '../experiments.js';
@@ -21,6 +22,7 @@ const KEYS = {
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
   waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
+  askedDropbox: `${ns}askedDropbox`, // when Secure Box last went to Dropbox by itself to sign you in, or 'ended' (below), until a sign-in there works
   hint: (provider) => `secure-box.loginHint.${CLOUD_IDS.includes(provider) ? provider : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
@@ -152,6 +154,21 @@ export const noteClipboardExplained = () => write(localStorage, KEYS.clipboardEx
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;
 export const noteSilentSignIn = () => write(sessionStorage, KEYS.silent, String(Date.now()));
+
+// Dropbox never answers that it needs you: it shows a page of its own instead (dropbox.js,
+// beginDropboxSignIn). So once Secure Box went there by itself and that led to no sign-in, it waits
+// to be asked, or every visit would open on that page, whoever's account it's for.
+export const noteAskedDropbox = () => write(localStorage, KEYS.askedDropbox, String(Date.now()));
+export const dropboxSignedIn = () => write(localStorage, KEYS.askedDropbox, null);
+// It waits too once Dropbox ended the access before its time, as it does when Secure Box's folder
+// there is deleted: a sign-in would keep you from restoring it (dropbox.js, onRefused).
+export const noteDropboxEnded = () => write(localStorage, KEYS.askedDropbox, 'ended');
+export const dropboxEnded = () => readText(localStorage, KEYS.askedDropbox) === 'ended';
+/** Whether either happened. (Not within 20 seconds of going there: another tab can be on its way right now.) */
+export function dropboxNeedsYou() {
+  const at = Number(readText(localStorage, KEYS.askedDropbox)) || 0;
+  return dropboxEnded() || (at > 0 && Math.abs(Date.now() - at) > 20_000);
+}
 
 // Master password changes this browser saw, per key ring (no secrets): a copy of the key ring
 // that missed one can then say so instead of "not correct" (#19).

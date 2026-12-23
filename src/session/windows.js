@@ -25,7 +25,7 @@ export function sessionToShare() {
   return {
     vault: isDevice() ? { provider: 'local', where: state.backend.where, kid: state.master.kid } : { provider: state.provider },
     // The access token only: a Microsoft refresh token stays in the window that signed in.
-    auth: DEMO || isDevice() ? null : { provider: state.auth.provider || 'google', accessToken: state.auth.accessToken, expiresAt: state.auth.expiresAt, identity: { ...state.identity }, driveGranted: true },
+    auth: DEMO || isDevice() ? null : { provider: state.auth.provider || 'google', accessToken: state.auth.accessToken, expiresAt: state.auth.expiresAt, endedEarly: Boolean(state.auth.endedEarly), identity: { ...state.identity }, driveGranted: true },
     master: { kid: state.master.kid, key: state.master.key },
     unlockedAt: state.unlockedAt,
   };

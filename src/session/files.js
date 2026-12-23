@@ -22,11 +22,12 @@ import { forgetThumbs } from './thumbs.js';
 import { runTask } from '../workers/pool.js';
 import { collectTree, copiesInUse, folderChain, makeFileEntry, makeFolder, uniqueName, uniqueNameWhere, vaultIndex } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, driveFresh, ensureDrive, workHere } from './cloud.js';
-import { storagePageFor, tellFailed } from './explain.js';
+import { commit, connected, driveFresh, ensureDrive, listOf, reconnectAfterRefusal, workHere } from './cloud.js';
+import { saysAccessEnded, storagePageFor, tellFailed } from './explain.js';
 import { roomFor } from './storage.js';
 import { downloadFile, pickFiles } from './io.js';
 import { pushNav } from './nav.js';
+import { providerName } from './places.js';
 import { pref } from './prefs.js';
 import { DEMO, createStore, pause, state } from './store.js';
 import { dropFromViewer } from './viewer.js';
@@ -201,12 +202,17 @@ export async function sourceUrl(file) {
   return objectUrls.get(file.id);
 }
 
-const readError = async (res) => (res.status === 401 ? 'Access to your cloud drive expired. Reconnect and try again.' : (await res.text()) || `The file couldn’t be read (${res.status}).`);
+/** Why the streaming worker couldn't read a file, from its answer `res`. */
+async function readFailure(res) {
+  const { status } = res;
+  if (status === 401) return Object.assign(new Error(`${providerName()} access has ended. Reconnect, then try again.`), { status, code: 'expired' });
+  return Object.assign(new Error((await res.text()) || `The file couldn’t be read (${status}).`), { status });
+}
 
 export async function fetchBytes(file) {
   if (state.streaming) {
     const res = await fetch(fileUrl(file.id), { cache: 'no-store' });
-    if (!res.ok) throw Object.assign(new Error(await readError(res)), { status: res.status });
+    if (!res.ok) throw await readFailure(res);
     return res.arrayBuffer();
   }
   return new Blob(await decryptHere(file)).arrayBuffer();
@@ -216,7 +222,7 @@ export async function fetchBytes(file) {
 export async function fetchRange(file, start, end) {
   if (state.streaming) {
     const res = await fetch(fileUrl(file.id), { headers: { Range: `bytes=${start}-${end}` }, cache: 'no-store' });
-    if (!res.ok) throw Object.assign(new Error(await readError(res)), { status: res.status });
+    if (!res.ok) throw await readFailure(res);
     return new Uint8Array(await res.arrayBuffer());
   }
   return new Uint8Array(await new Blob(await decryptHere(file)).arrayBuffer()).subarray(start, end + 1);
@@ -263,14 +269,18 @@ export async function checkCopies() {
   set({ missing: new Set([...[...get().missing].filter((name) => !checked.has(name)), ...gone]) });
 }
 
-/** Is this file's encrypted copy missing? One found missing before is asked about afresh: it may be back. */
-export async function copyGone(file) {
+/** Of `list`, the files whose encrypted copy is missing. Ones found missing before are asked about afresh: they may be back. */
+async function copiesGone(list) {
   const backend = state.backend;
-  if (!backend?.absent) return false;
-  const gone = (await backend.absent([file.blob], { fresh: get().missing.has(file.blob) }).catch(() => [])).length > 0;
-  if (state.backend === backend) noteCopy(file, !gone);
-  return gone;
+  if (!backend?.absent) return [];
+  const names = new Set(await backend.absent(list.map((f) => f.blob), { fresh: list.every((f) => get().missing.has(f.blob)) }));
+  const gone = (f) => names.has(f.blob);
+  if (state.backend === backend) for (const f of list) noteCopy(f, !gone(f));
+  return list.filter(gone);
 }
+
+/** Is this file's encrypted copy missing? (When that can't be told now, opening it will.) */
+export const copyGone = (file) => copiesGone([file]).then((gone) => gone.length > 0, () => false);
 
 // Where a missing copy was, and how to get it back, in each cloud.
 const MISSING_FROM = {
@@ -279,17 +289,15 @@ const MISSING_FROM = {
   dropbox: ['in your Dropbox', 'restore it from “Deleted files” there'],
 };
 
+function missingFrom() {
+  if (DEMO && state.provider !== 'local') return ['in the demo vault', 'put it back'];
+  if (state.provider !== 'local') return MISSING_FROM[state.provider] || MISSING_FROM.google;
+  return state.backend?.where === 'folder' ? ['in the vault’s folder', 'put it back from the Recycle Bin or Trash, or restore a backup'] : ['in this browser', 'restore a backup'];
+}
+
 /** What to say about a file whose encrypted copy is missing, for where the vault is. */
 export function missingCopyText() {
-  const folder = state.backend?.where === 'folder';
-  const [where, back] =
-    DEMO && state.provider !== 'local'
-      ? ['in the demo vault', 'put it back']
-      : state.provider === 'local'
-        ? folder
-          ? ['in the vault’s folder', 'put it back from the Recycle Bin or Trash, or restore a backup']
-          : ['in this browser', 'restore a backup']
-        : MISSING_FROM[state.provider] || MISSING_FROM.google;
+  const [where, back] = missingFrom();
   return `It isn’t ${where} any more, so it can’t be opened. If it was deleted by mistake, ${back}, then try again. Otherwise, remove the file from your vault.`;
 }
 
@@ -306,9 +314,11 @@ export function releaseUrls() {
 /**
  * Hands a service-worker URL to the browser as a download. Chrome can send <a download> clicks
  * straight to the server, skipping the worker; a navigation in a hidden frame always reaches it.
- * If the worker answers with an error instead of a file, the frame shows its text: pass it on.
+ * If the worker answers with an error instead of a file, the frame shows its text: pass it on. But
+ * when it's that the cloud's access is over, that asks to Reconnect, and the download starts again,
+ * at a new address (`address()`: Reconnect clears what the worker was told).
  */
-function downloadViaWorker(url) {
+function downloadViaWorker(address, again = true) {
   const frame = document.createElement('iframe');
   frame.hidden = true;
   frame.title = 'Download';
@@ -321,9 +331,15 @@ function downloadViaWorker(url) {
     } catch {
       /* not readable: nothing to report */
     }
-    if (text) toast(text.length > 200 ? 'The download failed. Try again.' : text, 'error');
+    if (!text) return;
+    frame.remove();
+    if (again && saysAccessEnded(text)) {
+      reconnectAfterRefusal()
+        .then(() => downloadViaWorker(address, false))
+        .catch((err) => err?.code !== 'cancelled' && toast(err.message, 'error'));
+    } else toast(text.length > 200 ? 'The download failed. Try again.' : text, 'error');
   });
-  frame.src = url;
+  frame.src = address();
   document.body.append(frame);
   setTimeout(() => frame.remove(), 120_000);
 }
@@ -332,7 +348,7 @@ export async function download(file) {
   if (waitingKind(file.id)) return tellWaiting(file);
   await ensureDrive();
   // The worker streams the decrypted file straight into the browser's download.
-  if (state.streaming) downloadViaWorker(fileUrl(file.id, { download: true }));
+  if (state.streaming) downloadViaWorker(() => fileUrl(file.id, { download: true }));
   // Without it, the file is decrypted here first, counted as a download under way until it's
   // handed to the browser (Auto-lock waits for it; Lock asks first).
   else await doing('download', (moved) => saveHere(file, moved));
@@ -410,18 +426,45 @@ function zipEntries(folderIds, fileIds) {
   return entries;
 }
 
+/**
+ * Of `chosen`, files to download, the ones marked as missing their encrypted copy: a ZIP would
+ * break off at the first of them. A few are looked for again, as they may be back by now.
+ */
+async function lostOf(chosen) {
+  const marked = chosen.filter((f) => get().missing.has(f.blob));
+  return marked.length && marked.length <= 20 ? copiesGone(marked).catch(() => marked) : marked;
+}
+
+/** Whether to download without the `lost` ones: `rest` files are left then. */
+async function goOnWithout(lost, rest) {
+  const one = lost.length === 1;
+  const names = lost.slice(0, lost.length > 3 ? 2 : 3).map((f) => `“${f.name}”`);
+  const which = listOf(names.length < lost.length ? [...names, `${lost.length - names.length} more`] : names);
+  const why = `The encrypted ${one ? 'copy' : 'copies'} of ${which} ${one ? 'isn’t' : 'aren’t'} ${missingFrom()[0]} any more`;
+  if (rest) return confirmDialog({ title: `Download without ${one ? which : `${lost.length} files`}?`, message: `${why}, so ${one ? 'it' : 'they'} can’t be downloaded.`, confirmLabel: 'Download the rest' });
+  toast(one ? `${which} can’t be downloaded` : 'These files can’t be downloaded', 'error', { detail: `${why}.` });
+  return false;
+}
+
 /** Several folders and files as one ZIP that keeps the folders, built while it downloads. */
 export async function downloadZip(folderIds, fileIds) {
-  const entries = zipEntries(folderIds, fileIds);
-  const list = entries.filter((e) => !e.dir);
-  if (!list.length) return toast('Nothing to download: the chosen folders are empty.');
-  if (!state.streaming) return downloadEach(list.map((e) => fileById(e.fileId)));
+  let entries = zipEntries(folderIds, fileIds);
+  const chosen = entries.filter((e) => !e.dir).map((e) => fileById(e.fileId));
+  if (!chosen.length) return toast('Nothing to download: the chosen folders are empty.');
   await ensureDrive();
+  const lost = await lostOf(chosen);
+  if (lost.length) {
+    if (!(await goOnWithout(lost, chosen.length - lost.length))) return undefined;
+    const without = new Set(lost.map((f) => f.id));
+    entries = entries.filter((e) => !without.has(e.fileId));
+  }
+  const list = entries.filter((e) => !e.dir);
+  if (!state.streaming) return downloadEach(list.map((e) => fileById(e.fileId)).filter(Boolean));
   const single = folderIds.length === 1 && !fileIds.length ? folderById(folderIds[0]) : null;
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const name = single ? `${zipName(single.name)}.zip` : `Secure Box ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.zip`;
-  downloadViaWorker(zipUrl({ name, entries }));
+  downloadViaWorker(() => zipUrl({ name, entries }));
   const bytes = list.reduce((n, e) => n + e.size, 0);
   toast(`Downloading ${name}: ${list.length} ${list.length === 1 ? 'file' : 'files'}, ${formatBytes(bytes)}`);
   return undefined;
@@ -446,7 +489,7 @@ export async function newFolder() {
   const siblings = index().foldersIn(parent).map((f) => f.name);
   const folder = makeFolder({ name: uniqueName(name, siblings, { isFolder: true }), parent });
   try {
-    await commit({ op: 'folder-put', folder });
+    await connected(() => commit({ op: 'folder-put', folder }));
   } catch (err) {
     return tellFailed(`make the folder “${folder.name}”`, err);
   }
@@ -459,11 +502,10 @@ export async function renameEntry(entry, isFolder) {
   if (!name || name === entry.name) return;
   setPending([entry.id], 'renaming');
   try {
-    await ensureDrive();
     // Only the new name goes: it applies to the folder or file as it is now (another device may
     // have changed it meanwhile), and is kept apart from the names already beside it there.
-    if (isFolder) await commit({ op: 'folder-update', id: entry.id, fields: { name, updated: Date.now() } });
-    else await commit({ op: 'file-update', id: entry.id, fields: { name, type: guessType(name, entry.type), updated: Date.now() } });
+    const fields = { name, ...(isFolder ? {} : { type: guessType(name, entry.type) }), updated: Date.now() };
+    await connected(() => commit({ op: isFolder ? 'folder-update' : 'file-update', id: entry.id, fields }));
     if (!(isFolder ? folderById(entry.id) : fileById(entry.id))) toast(`“${entry.name}” was deleted on another device or in another window.`, 'error');
   } catch (err) {
     tellFailed(`rename “${entry.name}”`, err, 'its name is as it was');
@@ -498,7 +540,7 @@ export async function moveEntries(folderIds, fileIds, target) {
       ...fileIds.filter((id) => fileById(id) && fileById(id).folder !== target).map((id) => ({ op: 'file-update', id, fields: { folder: target, updated: now } })),
     ];
     if (!changes.length) return;
-    await commit({ op: 'batch', changes });
+    await connected(() => commit({ op: 'batch', changes }));
     clearSelection();
     const gone = changes.filter((c) => !(c.op === 'file-update' ? fileById(c.id) : folderById(c.id))).length;
     if (target && !folderById(target)) toast(`That folder was deleted on another device or in another window, so they went to ${ROOT_NAME}.`, 'error');
@@ -544,10 +586,9 @@ export async function deleteEntries(folderIds, fileIds) {
   const copies = allFiles.map((f) => f.blob);
   const deletedWords = gone ? 'Removed from your vault' : allFiles.length + allFolders.length === 1 ? 'Deleted' : `Deleted ${allFiles.length + allFolders.length} items`;
   try {
-    await ensureDrive();
     // Out of the vault first, with a note of the encrypted copies still to delete: if deleting
     // them fails now, a later sync finishes the job.
-    await commit({ op: 'batch', changes: [{ op: 'remove', folders: allFolders, files: allFiles.map((f) => f.id) }, ...(copies.length ? [{ op: 'trash-add', names: copies }] : [])] });
+    await connected(() => commit({ op: 'batch', changes: [{ op: 'remove', folders: allFolders, files: allFiles.map((f) => f.id) }, ...(copies.length ? [{ op: 'trash-add', names: copies }] : [])] }));
   } catch (err) {
     setPending(ids, null);
     // The storage is too full to save the delete, and deleting the usual way would free nothing
@@ -620,8 +661,9 @@ export function deleteSelection() {
  * the same folder. Resolves with the saved file's entry. If an edit was saved elsewhere at the
  * very same moment, nothing is replaced: this fails with code 'changed' (textedit.js asks).
  */
-export async function saveTextFile(base, bytes, { asNew = false } = {}) {
-  await ensureDrive();
+export const saveTextFile = (base, bytes, { asNew = false } = {}) => connected(() => saveText(base, bytes, asNew));
+
+async function saveText(base, bytes, asNew) {
   const current = asNew ? null : fileById(base.id);
   const folder = current ? current.folder : folderById(base.folder) ? base.folder : null;
   const id = current ? current.id : crypto.randomUUID();
@@ -671,6 +713,7 @@ const tasks = [];
 const ACTIVE = new Set(['queued', 'preparing', 'uploading', 'saving', 'paused']);
 const RUNNING = new Set(['queued', 'preparing', 'uploading', 'saving']);
 let running = 0; // uploads sending their encrypted copy right now (not the ones going into the vault)
+let placing = 0; // uploads sent in full, which Dropbox still has to put in their place (backend.js, onSent)
 let reading = 0; // dropped folders still being read: their files are queued as they're found
 let drops = 0; // bumped by Stop all: a dropped folder still being read stops there
 let stoppedFor = ''; // the storage is full: nothing else starts until you retry
@@ -854,21 +897,31 @@ function pump() {
 /**
  * An upload: its encrypted copy is sent, then it goes into the vault with others that finish
  * about then. One whose copy is stored already (it was waiting for the connection, or a fresh
- * sign-in, when it was to be saved) only goes into the vault.
+ * sign-in, when it was to be saved) only goes into the vault. The next file starts once this one
+ * is sent.
  */
 async function run(task) {
   running++;
   task.status = 'preparing';
   snapSoon();
   let entry = task.entry || null;
+  let sent = false;
+  const onSent = () => {
+    if (sent) return;
+    sent = true;
+    running--;
+    placing++;
+    pump();
+  };
   if (!entry) {
     try {
-      entry = await uploadOne(task);
+      entry = await uploadOne(task, onSent);
     } catch (err) {
       failed(task, err);
     }
   }
-  running--;
+  if (sent) placing--;
+  else running--;
   if (entry) {
     // The encrypted copy is stored: the next file starts while this one is saved to the vault.
     task.entry = entry;
@@ -994,8 +1047,8 @@ async function ensurePath(target, path) {
   return parent;
 }
 
-/** Encrypts and stores one file's copy; resolves with its vault entry (not saved to the vault yet). */
-async function uploadOne(task) {
+/** Encrypts and stores one file's copy (`onSent`: backend.js); resolves with its vault entry (not saved to the vault yet). */
+async function uploadOne(task, onSent) {
   const { file } = task;
   if (file.size > MAX_FILE_SIZE) throw new Error(`Files up to ${formatBytes(MAX_FILE_SIZE)} are supported.`);
   const folder = await ensurePath(task.target, task.path);
@@ -1019,7 +1072,7 @@ async function uploadOne(task) {
     Object.assign(task, waits ? { status: 'paused', pausedFor: waits === 'signin' ? 'signin' : 'offline', live: true } : { status: 'uploading', pausedFor: '', live: false });
     snapSoon();
   };
-  const send = await backend.openUpload({ name: id, size: plan.total, signal: task.abort.signal, onWait });
+  const send = await backend.openUpload({ name: id, size: plan.total, signal: task.abort.signal, onWait, onSent });
   const writer = createPieceWriter({
     total: plan.total,
     send,
@@ -1056,7 +1109,7 @@ function saveEntry(entry, backend) {
 /** Saves what's waiting: now if nothing else is uploading, else within a second, to take in more. */
 function saveSoon() {
   if (saving || !batch.length) return; // the next save goes once this one is done
-  if (!running || batch.length >= 1000) flush();
+  if (!(running + placing) || batch.length >= 1000) flush();
   else batchTimer ||= setTimeout(flush, 1000);
 }
 

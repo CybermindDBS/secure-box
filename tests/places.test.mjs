@@ -224,21 +224,29 @@ test('Google Drive: a vault moved away leaves a note of where it went, and a vau
     assert.deepEqual([loaded.keyring, movedNote(loaded.vault.text).to], [null, 'microsoft']);
     await later.create({ keyringText: '{}', vaultText: '{}', kid: 'kid1' });
     assert.ok(trashed.includes('V'), 'the note went to the bin first');
+    // The same with its key ring still there (clearing the old place was cut off after the note).
+    trashed.length = 0;
+    const cutOff = createCloudBackend(auth);
+    await cutOff.load();
+    await cutOff.create({ keyringText: '{}', vaultText: '{}', kid: 'kid2' });
+    assert.deepEqual(trashed, ['V', 'K'], 'the note and that key ring went to the bin first');
   });
 });
 
 test('OneDrive: a vault moved away leaves a note of where it went; its key ring and files go to the recycle bin', async () => {
   const removed = [];
   let note = '';
+  let made = 0;
   const answer = (url, init) => {
     const path = decodeURIComponent(new URL(url).pathname);
     if (path === '/v1.0/me/drive/special/approot/children') return json({ value: [{ id: 'K', name: 'Secure Box Key Ring.json', file: {} }, { id: 'V', name: 'Secure Box Vault.json', file: {}, eTag: 'e1' }, { id: 'F', name: 'Encrypted files', folder: {} }] });
     if (path === '/v1.0/me/drive/items/F/children') return json({ value: [] });
-    if (path.endsWith('/contentStream')) return new Response('{"format":"secure-box-vault"}');
+    if (path.endsWith('/contentStream')) return new Response(path.includes('/V/') && note ? note : '{"format":"secure-box-vault"}');
     if (path === '/v1.0/me/drive/items/V/content' && init.method === 'PUT') {
       note = init.body;
       return json({ eTag: 'e2' });
     }
+    if (path.startsWith('/v1.0/me/drive/special/approot:/') && init.method === 'PUT') return json({ id: `NEW${(made += 1)}`, eTag: 'n1' });
     if (init.method === 'DELETE') {
       removed.push(path.split('/').pop());
       return new Response(null, { status: 204 });
@@ -251,6 +259,12 @@ test('OneDrive: a vault moved away leaves a note of where it went; its key ring 
     await backend.retire(movedNoteText('google'));
     assert.equal(movedNote(note).to, 'google');
     assert.deepEqual(removed, ['K', 'F']);
+    // A new vault takes the note's place, and that of a key ring still there with it.
+    removed.length = 0;
+    const later = createOneDriveBackend(auth);
+    assert.equal(movedNote((await later.load()).vault.text).to, 'google');
+    await later.create({ keyringText: '{}', vaultText: '{}', kid: 'kid2' });
+    assert.deepEqual([removed, made], [['V', 'K'], 2]);
   });
 });
 

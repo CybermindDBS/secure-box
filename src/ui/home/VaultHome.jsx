@@ -7,8 +7,9 @@ import { formatDate, pickFile } from '../../session/io.js';
 import { deviceChoice } from '../../session/memory.js';
 import { setSection } from '../../session/nav.js';
 import { bringOver } from '../../session/bringover.js';
+import { VAULT_IN_BIN, missingVaultText } from '../../session/explain.js';
 import { listOf } from '../../session/cloud.js';
-import { companyName, currentProvider, placeDetail, placeRows, providerName, readyClouds } from '../../session/places.js';
+import { binOf, companyName, currentProvider, placeDetail, placeRows, providerName, readyClouds } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
 import {
   adoptChange,
@@ -43,9 +44,6 @@ import { useAction, useSession } from '../hooks.js';
 import { run } from '../run.js';
 
 const placeIcon = (provider) => (provider === 'local' ? 'device' : 'cloud');
-
-/** Where a vault's file deleted from `provider` can be restored from. */
-const binOf = (provider) => (provider === 'local' ? 'the Recycle Bin (the Trash on a Mac)' : cloud(provider).theBin);
 
 /** A button that shows it's working while its action runs. */
 function Go({ action, children, kind = 'primary', block = true, disabled = false }) {
@@ -634,8 +632,8 @@ function VaultMissing({ gate }) {
   if (gate.kind === 'bin') {
     return (
       <>
-        {head('Your vault is in the bin')}
-        <p className="panel-text">The Secure Box folder in your Google Drive was moved to the bin. Take it out to open your vault: everything in it comes back as it was.</p>
+        {head(VAULT_IN_BIN.title)}
+        <p className="panel-text">{VAULT_IN_BIN.text}</p>
         <Go action={restoreFromBin}>Restore it</Go>
         <div className="home-links">
           {otherAccount}
@@ -645,7 +643,7 @@ function VaultMissing({ gate }) {
     );
   }
   // Secure Box now connects to this cloud as a new app, which can't see what the old one made.
-  const { name, ownFolder, theBin } = cloud(provider);
+  const { name, ownFolder } = cloud(provider);
   const sees = `${name} shows an app only ${ownFolder ? 'its own folder' : 'the files it made itself'}`;
   if (gate.kind === 'previous') {
     return (
@@ -713,11 +711,10 @@ function VaultMissing({ gate }) {
   if (gate.kind === 'cloud') {
     return (
       <>
-        {head(`Your vault isn’t in your ${providerName(provider)} any more`)}
+        {head(`Your vault isn’t in your ${name} any more`)}
         <p className="panel-text">
-          {ownFolder
-            ? `Secure Box can’t find its folder (Apps › ${ownFolder}) in your ${name}. If it was deleted by mistake, restore it from ${theBin}, then try again. If it’s gone for good, start a new vault here.`
-            : 'Secure Box can’t find its folder in your Google Drive, not even in the bin, so it was deleted for good. If your vault is in another Google account, use that one. Otherwise, start a new vault here.'}
+          {missingVaultText(provider, gate.inBin, 'try again')}{' '}
+          {ownFolder && gate.inBin ? 'If it’s gone for good, start a new vault here.' : `If your vault is in another ${companyName(provider)} account, use that one. Otherwise, start a new vault here.`}
         </p>
         <div className="btn-stack">
           {ownFolder ? <Go action={retry}>Try again</Go> : null}

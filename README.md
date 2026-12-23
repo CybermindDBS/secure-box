@@ -40,7 +40,7 @@ The details are under [Security model](#security-model).
 - **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
 - **Your data stays in your storage.** A vault lives in your own Google Drive, OneDrive or Dropbox, or only on your device. Google, Microsoft and Dropbox see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to the sign-in and storage of the clouds it works with: Google's, Microsoft's and Dropbox's.
-- **Tested on every change.** 189 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Tested on every change.** 205 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
@@ -161,7 +161,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 - **Google Drive:** only the `drive.file` permission, so Secure Box sees the files it made itself and nothing else in your Drive. Google's access lasts an hour; after that, **Reconnect** is one click and your vault stays unlocked.
 - **OneDrive:** Microsoft's authorization code flow with PKCE, and only `Files.ReadWrite.AppFolder`, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Access renews in the background for up to 24 hours.
-- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box Vault`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked.
+- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box Vault`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked. If Dropbox ends the access sooner, as it does when that folder is deleted, Secure Box says so before it signs in again: a deleted folder has to be restored first.
 - Once you've signed in on a browser, Secure Box signs in again by itself next time, so only your master password is asked. It remembers only which account you used.
 
 ### Sessions
@@ -245,7 +245,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 - **Organise** with folders, breadcrumbs and search across every folder. **View** holds grid or list, sorting and thumbnails.
 - **Select** with checkboxes, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>-click or <kbd>Shift</kbd>-click (on a phone, long-press one, then tap more), or by dragging a box around them. Then Download, Move or Delete them together. Drag items onto a folder or a breadcrumb to move them.
 - **Download** a file as itself, or several items as one `.zip` that keeps their folders. The ZIP is built and decrypted while it downloads, and your browser shows its real size and progress.
-- **A file whose encrypted copy was deleted** outside Secure Box is marked **Encrypted copy missing**, and opening it says how to put it back, or offers **Remove from vault**.
+- **A file whose encrypted copy was deleted** outside Secure Box is marked **Encrypted copy missing**, and opening it says how to put it back, or offers **Remove from vault**. When you download it together with others, Secure Box asks whether to go on without it.
 
 ### The viewer
 
@@ -292,6 +292,7 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 | Deleted the Secure Box folder, or a file of it, in Google Drive | Open your vault: Secure Box finds it in the bin and offers **Restore it**. Google Drive keeps it 30 days. |
 | Deleted it from OneDrive | Restore it from the OneDrive recycle bin, then choose **Try again**. |
 | Deleted it from Dropbox | Restore it from **Deleted files** on dropbox.com, then choose **Try again**. Dropbox keeps it 30 days, or longer on some paid plans. |
+| Deleted the whole `Secure Box Vault` folder in Dropbox | Restore it from **Deleted files** on dropbox.com **before** Secure Box signs in to Dropbox again, then choose **Reconnect**. It can look empty there, but restoring it brings everything back. The sign-in makes a new, empty folder in its place, and Dropbox then no longer lists the old one: after that, only Dropbox's support may still be able to bring it back. |
 | Deleted the vault's folder on this device | Restore it from the Recycle Bin (the Trash on a Mac), then choose **Try again**. If you moved it instead, choose **Find the folder…**. |
 | Deleted it while it was open, for good | Choose **Save it again**: your passwords, notes and folders come back from what's open. Its files can come back only from a backup. |
 | Deleted some encrypted files by hand | Those files stay in your vault, marked **Encrypted copy missing**. Put the copies back from the bin, Recycle Bin or a backup, then open the file again. Or choose **Remove from vault**. |
@@ -424,7 +425,7 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 | OneDrive asks you to sign in again | Normal once a day: Microsoft lets apps in a browser renew their access for 24 hours at most. |
 | Microsoft sign-in: "Cross-origin token redemption is permitted only for the 'Single-Page Application' client-type" | Move the redirect URIs to the **Single-page application** platform (step 3), not *Web*. |
 | Microsoft sign-in: "The redirect URI … does not match" | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost. |
-| Dropbox says "Before you connect this app…" | It asks that for every app it hasn't reviewed yet, which it does once 50 people use it. Check that you opened Secure Box at its own address, then choose **Continue**: the next page lists what Secure Box may see, which is only its own folder. |
+| Dropbox says "Before you connect this app…" | It asks that for every app it hasn't reviewed yet, which it does once 50 people use it. Check that you opened Secure Box at its own address, then choose **Continue**: the next page lists what Secure Box may see, which is only its own folder. On your site's `https` address Dropbox shows both pages only the first time; on `localhost`, at every sign-in. |
 | "Reconnect Dropbox" appears | Normal after 4 hours: one click, and your vault stays unlocked. |
 | Dropbox shows an error about `redirect_uri` | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost (step 4). |
 | Dropbox says the app has reached its user limit | It's still in development: choose **Enable additional users**, or apply for production (step 4). |
@@ -458,7 +459,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 190 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs 205 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 

@@ -69,7 +69,7 @@ function ChooseDialog({ id, props, close }) {
           </ol>
         ) : null}
       </div>
-      <div className={`dialog-foot is-wrap${props.stack ? ' is-stack' : ''}`}>
+      <div className={`dialog-foot${props.stack ? ' is-stack' : ''}`}>
         <button type="button" className="btn btn-ghost" onClick={() => close(null)}>
           {props.cancelLabel || 'Not now'}
         </button>
@@ -84,17 +84,25 @@ function ChooseDialog({ id, props, close }) {
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * Signs in again to the open vault's cloud, in a pop-up; or, with `signIn`, only asks whether to
+ * go on to one (the caller signs in). `first`: what may have to be done before, and the page to do
+ * it on ({ text, label, href }): the main button, until that page was opened (explain.js, reconnectWords).
+ */
 function ReconnectDialog({ props, close }) {
+  const { first, signIn } = props;
+  const [looked, setLooked] = useState(false);
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const controller = useRef(null);
   useEffect(() => () => controller.current?.abort(), []);
   const go = async () => {
+    if (signIn) return close(true);
     controller.current = new AbortController();
     setBusy(true);
     setStatus(`Finish signing in in the ${props.company} window…`);
     try {
-      await reconnectNow(controller.current.signal);
+      await reconnectNow(controller.current.signal, () => setStatus('Signing in…'));
       close(true);
     } catch (err) {
       setBusy(false);
@@ -102,24 +110,30 @@ function ReconnectDialog({ props, close }) {
     }
   };
   return (
-    <Modal onDismiss={() => close(null)} labelledBy="reconnect-title">
+    <Modal onDismiss={() => close(null)} className={`dialog dialog-sm${first ? ' is-wide' : ''}`} labelledBy="reconnect-title">
       <div className="dialog-body">
         <h2 id="reconnect-title">{props.title}</h2>
         <p className="panel-text">{props.text}</p>
+        {first ? <p className="panel-text">{first.text}</p> : null}
         {status ? (
           <p className="panel-status" role="status">
             {status}
           </p>
         ) : null}
       </div>
-      <div className="dialog-foot">
+      <div className={`dialog-foot${first ? ' is-stack' : ''}`}>
         <button type="button" className="btn btn-ghost" onClick={() => close(null)}>
           Not now
         </button>
-        <button type="button" className={`btn btn-primary${busy ? ' is-busy' : ''}`} disabled={busy} onClick={go}>
+        <button type="button" className={`btn ${first && !looked ? 'btn-ghost' : 'btn-primary'}${busy ? ' is-busy' : ''}`} disabled={busy} onClick={go}>
           <span className="btn-spinner" aria-hidden="true" />
-          <span>Reconnect</span>
+          <span>{signIn ? 'Sign in' : 'Reconnect'}</span>
         </button>
+        {first ? (
+          <a className={`btn ${looked ? 'btn-ghost' : 'btn-primary'}`} href={first.href} target="_blank" rel="noopener noreferrer" onClick={() => setLooked(true)}>
+            {first.label}
+          </a>
+        ) : null}
       </div>
     </Modal>
   );
@@ -422,6 +436,7 @@ const KINDS = {
   confirm: ConfirmDialog,
   choose: ChooseDialog,
   reconnect: ReconnectDialog,
+  signInAgain: ReconnectDialog,
   ownKey: OwnKeyDialog,
   vaultGone: VaultGoneDialog,
   ...(BROWSER_VAULT ? { deviceWhere: DeviceWhereDialog } : {}),

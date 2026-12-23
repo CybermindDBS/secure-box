@@ -54,7 +54,7 @@ const challengeFor = async (verifier) => toBase64Url(new Uint8Array(await crypto
  * What the app's sign-in prompts are at Dropbox. It has no account chooser, and can't be told
  * which account to use: for another one, it's asked to sign in anew.
  */
-const PROMPTS = { select_account: 'login', consent: 'consent', none: 'none' };
+const PROMPTS = { select_account: 'login', consent: 'consent' };
 
 function authorizeUrl({ clientId, state, challenge, prompt }) {
   const params = new URLSearchParams({
@@ -72,15 +72,19 @@ function authorizeUrl({ clientId, state, challenge, prompt }) {
 }
 
 /**
- * Full-page redirect to Dropbox; `prompt` may be '', 'select_account' or 'consent'. `silent` asks
- * Dropbox to answer without showing anything: `loginHint` is then the account it must be, as
- * Dropbox answers for whichever one is signed in to it in this browser.
+ * Full-page redirect to Dropbox; `prompt` may be '', 'select_account' or 'consent'. `silent`:
+ * Secure Box goes there by itself. Someone signed in to Dropbox in this browser, who allowed Secure
+ * Box before, comes straight back (to an https address; for localhost, Dropbox asks every time).
+ * Anyone else gets a page of Dropbox's own, to sign in or to allow Secure Box. It can't be told not
+ * to show one, as the other clouds can: asked for that (prompt=none), it shows its sign-in page all
+ * the same, or an "Error (500)" where it would have to ask. `loginHint` is then the account it must
+ * be, as Dropbox answers for whichever one is signed in to it.
  */
 export async function beginDropboxSignIn({ clientId, loginHint = '', prompt = '', silent = false }) {
   const state = `${STATE_PREFIX}${toBase64Url(randomBytes(16))}`;
   const verifier = toBase64Url(randomBytes(32));
   sessionStorage.setItem(PENDING_KEY, JSON.stringify({ state, verifier, silent, email: loginHint, chosen: prompt === 'select_account' }));
-  location.assign(authorizeUrl({ clientId, state, challenge: await challengeFor(verifier), prompt: silent ? 'none' : prompt }));
+  location.assign(authorizeUrl({ clientId, state, challenge: await challengeFor(verifier), prompt }));
 }
 
 function pendingSignIn() {
@@ -192,10 +196,12 @@ export async function takeDropboxRedirect(clientId) {
     const auth = await finishSignIn(clientId, { code: params.get('code'), verifier: pending.verifier, chosen: Boolean(pending.chosen) });
     // In the background Dropbox answers for the account signed in to it here: only the one used
     // last is taken without asking.
-    if (pending.silent && pending.email && !sameName(auth.identity.email, pending.email)) throw new DropboxError('login_required', OAUTH_ERRORS.login_required);
+    if (pending.silent && pending.email && !sameName(auth.identity.email, pending.email)) {
+      throw new DropboxError('other-account', `You’re signed in to Dropbox as ${auth.identity.email}, but this browser last used ${pending.email} there.`);
+    }
     return auth;
   } catch (err) {
-    // A background (prompt=none) attempt that needs the person isn't an error to show.
+    // One Secure Box made by itself isn't an error to show: nobody asked for it.
     if (pending?.silent && err instanceof DropboxError) err.silent = true;
     throw err;
   }
@@ -205,7 +211,7 @@ export async function takeDropboxRedirect(clientId) {
 let cameAsAnother = false;
 
 /** Must be called straight from a click (pop-up blockers). Resolves with a fresh sign-in, for the account `expectedSub`. */
-export function reconnectDropboxWithPopup({ clientId, expectedSub = '', prompt = '', signal }) {
+export function reconnectDropboxWithPopup({ clientId, expectedSub = '', prompt = '', signal, onAnswer }) {
   // Opened first and pointed at Dropbox afterwards, so the click still counts.
   const popup = window.open('', 'unibox-dropbox', 'popup=yes,width=600,height=740');
   if (!popup) return Promise.reject(new DropboxError('popup-blocked', 'Your browser blocked the Dropbox window. Allow pop-ups for this site and try again.'));
@@ -217,9 +223,12 @@ export function reconnectDropboxWithPopup({ clientId, expectedSub = '', prompt =
     const timer = setTimeout(() => finish(reject, new DropboxError('timeout', 'Dropbox sign-in timed out.')), 5 * 60_000);
     // Closed without signing in: say so, instead of waiting for nothing.
     const stopWatching = watchPopup(popup, () => finish(reject, new DropboxError('popup-closed', 'The Dropbox window was closed before you signed in.')));
-    const finish = (fn, value) => {
+    const stopWaiting = () => {
       clearTimeout(timer);
       stopWatching();
+    };
+    const finish = (fn, value) => {
+      stopWaiting();
       channel.close();
       signal?.removeEventListener('abort', onAbort);
       fn(value);
@@ -232,6 +241,8 @@ export function reconnectDropboxWithPopup({ clientId, expectedSub = '', prompt =
     channel.onmessage = async (event) => {
       const params = new URLSearchParams(event.data?.fragment || '');
       if (params.get('state') !== state) return;
+      stopWaiting(); // the pop-up closes now, and taking its answer needs seconds more
+      onAnswer?.();
       try {
         if (params.get('error')) throw signInError(params.get('error'));
         const auth = await finishSignIn(clientId, { code: params.get('code'), verifier, expectedSub, chosen: asks === 'select_account' });
@@ -285,7 +296,7 @@ function failureOf(tags, { status = 409, retryAfter = 0, said = '' } = {}) {
     if (status === 401) {
       if (has('missing_scope')) return new DropboxError('drive-scope', 'Secure Box needs permission to use its folder in your Dropbox.', 401);
       if (has('user_suspended')) return dropboxFailure('refused', 401, 'Dropbox has suspended this account. Sign in at dropbox.com to see why');
-      return new DropboxError('expired', 'Your Dropbox access expired. Reconnect to continue.', 401);
+      return new DropboxError('expired', 'Your Dropbox access has ended. Reconnect to continue.', 401);
     }
     if (has('insufficient_space')) return dropboxFailure('quota', status, DROPBOX_FULL, 'free up space, then try again');
     if (has('member_folder_insufficient_space', 'team_folder_insufficient_space')) return dropboxFailure('quota', status, 'Your Dropbox has reached the storage limit your team set', 'free up space, then try again');
@@ -349,9 +360,16 @@ const stopped = () => new DOMException('Stopped.', 'AbortError');
 // Dropbox, inside the app's own folder
 // ---------------------------------------------------------------------------
 export class Dropbox {
-  constructor(getToken) {
+  /**
+   * `onRefused(token, takenBack)`: Dropbox doesn't take the access token any more. It ran out, or was
+   * taken back: Dropbox does that when the app's folder is deleted, or the app is disconnected in
+   * the account's settings. The next sign-in then makes a new, empty folder, and "Deleted files" no
+   * longer lists the deleted one: it has to be restored before that (session/explain.js says so).
+   */
+  constructor(getToken, onRefused = () => {}) {
     this.getToken = getToken;
-    this.refused = ''; // the access token Dropbox last said had run out, or was taken back
+    this.onRefused = onRefused;
+    this.refused = ''; // the token it last refused
     this.line = Promise.resolve(); // the changes, one after another (turn)
     this.sent = []; // uploads sent in full, waiting to be put in their place (place)
     this.placing = null; // ...in the next turn, already asked for
@@ -393,7 +411,10 @@ export class Dropbox {
     if (res.ok) return res;
     const failure = await dropboxError(res, route, absent);
     if (!failure) return null;
-    if (failure.code === 'expired') this.refused = token;
+    if (failure.code === 'expired') {
+      this.refused = token;
+      this.onRefused(token, failure.tags.includes('invalid_access_token')); // one that ran out is "expired_access_token"
+    }
     throw failure;
   }
 
@@ -450,6 +471,15 @@ export class Dropbox {
   async fileAt(path) {
     const item = await this.json('files/get_metadata', { path }, { retry: 'safe', absent: true });
     return item?.['.tag'] === 'file' ? { id: path, rev: item.rev, size: Number(item.size) || 0 } : null;
+  }
+
+  /**
+   * Whether "Deleted files" lists the file that was at `path`, so it can be restored there. One that
+   * went with the app's whole folder isn't listed any more once the app was signed in to again.
+   */
+  async wasDeletedAt(path) {
+    const item = await this.json('files/get_metadata', { path, include_deleted: true }, { retry: 'safe', absent: true });
+    return item?.['.tag'] === 'deleted';
   }
 
   /** The files in the folder at `path`: a Map of name -> size, every page of them (empty if there's no folder). */
@@ -598,10 +628,12 @@ export class Dropbox {
   /**
    * Starts an upload to `path`. Returns send(piece, offset, total) for the piece writer: null until
    * the last piece, then the new file's path. Nothing shows in Dropbox until then: one that stops
-   * leaves nothing behind (what was sent runs out by itself, in a week). `onWait('signin')`, then
-   * `onWait(false)`: it waits for a fresh sign-in, as it does for the connection.
+   * leaves nothing behind (what was sent runs out by itself, in a week). `onSent()`: all of it was
+   * sent, and it only waits for its turn to be put in its place, so the next one can be sent
+   * meanwhile. `onWait('signin')`, then `onWait(false)`: it waits for a fresh sign-in, as it does
+   * for the connection.
    */
-  startUpload({ path, signal, onWait }) {
+  startUpload({ path, signal, onWait, onSent }) {
     let session = '';
     /** The piece at `offset`, with `last` the one that ends the upload; sent again after a passing failure. */
     const sendPiece = async (piece, offset, last) => {
@@ -636,6 +668,7 @@ export class Dropbox {
       const last = offset + piece.length === total;
       await sendPiece(piece, offset, last);
       if (!last) return null;
+      onSent?.();
       await this.place({ session, size: total, path }, { signal, onWait });
       return path;
     };

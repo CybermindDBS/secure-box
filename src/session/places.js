@@ -7,7 +7,7 @@ import { CLOUD_IDS, cloud } from '../core/clouds.js';
 import { localSupport } from '../core/localstore.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { VaultCipher } from '../core/vault.js';
-import { deviceChoice, lastProvider, readHint } from './memory.js';
+import { deviceChoice, lastProvider, noteDropboxEnded, readHint } from './memory.js';
 import { DEMO, state } from './store.js';
 
 export const PROVIDERS = [...CLOUD_IDS, 'local'];
@@ -33,6 +33,8 @@ export const currentProvider = () => state.provider || lastProvider() || 'google
 export const providerName = (provider = currentProvider()) => (provider === 'local' ? 'This device' : cloud(provider).name);
 export const companyName = (provider = currentProvider()) => cloud(provider).company;
 export const isDevice = () => state.backend?.kind === 'local';
+/** Where what's deleted at `provider` can be restored from. */
+export const binOf = (provider) => (provider === 'local' ? 'the Recycle Bin (the Trash on a Mac)' : cloud(provider).theBin);
 
 /**
  * Why a vault can't be kept on this device here, or '' when it can: in the production app that
@@ -83,7 +85,7 @@ export function startOverWords(provider, then) {
 }
 
 const BACKENDS = { google: createCloudBackend, microsoft: createOneDriveBackend, dropbox: createDropboxBackend };
-export const backendFor = (auth) => (BACKENDS[auth.provider] || createCloudBackend)(auth);
+export const backendFor = (auth) => (BACKENDS[auth.provider] || createCloudBackend)(auth, { onTakenBack: noteDropboxEnded });
 export const cipherFor = (master) => VaultCipher.create(master);
 
 /**
