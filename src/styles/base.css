@@ -1451,6 +1451,21 @@ a.menu-item {
   outline-offset: 2px;
 }
 
+/* On narrower phones a note's button goes under its words: beside it they'd be a thin, tall column. */
+@media (max-width: 375px) {
+  .toast.is-note {
+    flex-wrap: wrap;
+  }
+
+  .toast.is-note > :is(.toast-text, span) {
+    flex: 1 1 calc(100% - 28px); /* what the icon leaves */
+  }
+
+  .toast.is-note > .toast-button {
+    margin-left: auto;
+  }
+}
+
 /* ---------- Small screens ---------- */
 @media (max-width: 760px) {
   .topbar {
