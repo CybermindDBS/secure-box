@@ -161,7 +161,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 - **Google Drive:** only the `drive.file` permission, so Secure Box sees the files it made itself and nothing else in your Drive. Google's access lasts an hour; after that, **Reconnect** is one click and your vault stays unlocked.
 - **OneDrive:** Microsoft's authorization code flow with PKCE, and only `Files.ReadWrite.AppFolder`, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Access renews in the background for up to 24 hours.
-- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked.
+- **Dropbox:** Dropbox's authorization code flow with PKCE, and only an app folder, so Secure Box sees its own folder (`Apps/Secure Box Vault`) and nothing else. Dropbox's access lasts 4 hours, and Secure Box doesn't ask for anything that lasts longer; after that, **Reconnect** is one click and your vault stays unlocked.
 - Once you've signed in on a browser, Secure Box signs in again by itself next time, so only your master password is asked. It remembers only which account you used.
 
 ### Sessions
@@ -260,7 +260,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 
 - **Where it lives.** In a folder you choose, in Chrome and Edge on a computer and in Chrome on Android: ordinary encrypted files you can see, copy and back up, in a "Secure Box" folder inside it. A synced folder (OneDrive, Dropbox, iCloud Drive) works too.
 - **Backing it up** is copying that folder somewhere else, still encrypted.
-- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's "Secure Box" folder as Google Drive, OneDrive or Dropbox download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
+- **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's folder as Google Drive, OneDrive or Dropbox download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
 - **Files put in by hand** into a folder vault are listed, with **Encrypt them**.
 - **Delete this vault** (**⋯ → Delete this vault…**) deletes it from this device. Anything else in a chosen folder stays.
 
@@ -298,7 +298,7 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 | A bad change to the vault | In Google Drive, right-click `Secure Box Vault.json` → **Manage versions**, and download an earlier version. |
 | A cloud says **Your vault moved** | It was moved from another device or window. Choose **Open your … vault** to open it in its new place. |
 | Secure Box says your vault is with its previous connection | Secure Box now connects to that cloud as a new app. Choose **Bring it over** and approve the sign-in: it copies your vault across, as it is. The old copy stays until you delete it. |
-| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its "Secure Box" folder from drive.google.com (or from **Apps** on onedrive.com or dropbox.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
+| Secure Box can't see your vault, as it now connects as a different app | Your vault is still there. Download its folder ("Secure Box" on drive.google.com, **Apps → Secure Box** on onedrive.com, **Apps → Secure Box Vault** on dropbox.com), choose **This device → Restore a backup…**, pick every ZIP file and a folder for it, then use **⋯ → Move or copy this vault…** to put it back. In a browser that can't open a folder, use Chrome or Edge on a computer for this. |
 | The vault on this device is gone (a new computer or phone) | Copy its folder over and choose it under **This device**, or choose **Restore a backup…** with a backup, then unlock with your master password. |
 | You need your `.sbox` files without your vault | In **Encrypt & decrypt** (no sign-in needed), drop the files in, choose **Use a key ring backup**, and enter your master password or Emergency Kit recovery key. |
 | Lost both the master password and the Emergency Kit | The data can't be recovered. That's the point of the encryption. |
@@ -374,7 +374,7 @@ Skip this to leave OneDrive out. In the [Microsoft Entra admin center](https://e
 Skip this to leave Dropbox out. In [Dropbox's Developer Console](https://www.dropbox.com/developers/apps), choose **Create app**:
 
 1. **Scoped access**, then **App folder**: Secure Box then has a folder of its own in each person's Dropbox, and can't see anything else.
-2. **Name:** for example "Secure Box". No two Dropbox apps can have the same name, so if it's taken, choose another. Then set **App folder name** to "Secure Box" on the **Settings** tab, before anyone signs in: that's the folder Secure Box tells people to look in.
+2. **Name:** any name no other Dropbox app has. The app's folder gets the same name (**App folder name** on the **Settings** tab, which has to be free too). Put that name in `src/core/clouds.js`, as Dropbox's `ownFolder`, so Secure Box tells people the right folder to look in. Once someone has signed in, leave it as it is: their folder keeps the name it had.
 3. **Settings → OAuth 2 → Redirect URIs:** `https://<site>.web.app/index.html`, `https://<site>.firebaseapp.com/index.html` and `http://localhost:8080/index.html`. Leave **Allow public clients** on: Secure Box finishes signing in from the browser (PKCE).
 4. **Permissions:** tick `account_info.read`, `files.metadata.read`, `files.content.read` and `files.content.write`, then save. A permission added later takes effect only once each person signs in again.
 5. Copy the **App key** from the **Settings** tab. Secure Box never uses the App secret.
@@ -437,7 +437,7 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 <summary><b>Removing Secure Box</b></summary>
 
 1. Take the app offline: run `firebase hosting:disable --project <project-id>`, or delete the Firebase project.
-2. Each person can delete the `Secure Box` folder from their Google Drive, or `Apps/Secure Box` from their OneDrive or Dropbox, and the vault on their device from the ⋯ menu. Export anything you need first.
+2. Each person can delete the `Secure Box` folder from their Google Drive, `Apps/Secure Box` from their OneDrive or `Apps/Secure Box Vault` from their Dropbox, and the vault on their device from the ⋯ menu. Export anything you need first.
 3. Remove the app's access at myaccount.google.com → Security → Third-party connections, for OneDrive at account.live.com/consent/Manage, and for Dropbox at dropbox.com/account/connected_apps. Delete the Microsoft app registration and the Dropbox app too, if you made them.
 
 </details>
@@ -457,7 +457,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 189 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs 190 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 

@@ -134,6 +134,22 @@ test('back from Dropbox: the code in the address becomes a sign-in, and leaves t
   });
 });
 
+test('one address can have several accounts: a team’s goes by the team’s name too', async () => {
+  await withDropbox(async (dropbox) => {
+    dropbox.accounts.set('dbid:AAAteam', { email: 'you@example.com', team: 'Acme' });
+    await signIn(dropbox, {}, { account: 'dbid:AAAteam' });
+    assert.deepEqual((await takeDropboxRedirect('app')).identity, { sub: 'dbid:AAAteam', email: 'you@example.com · Acme' });
+    // In the background, only the one used last is taken, whichever of them that was.
+    await signIn(dropbox, { silent: true, loginHint: 'you@example.com' }, { account: 'dbid:AAAteam' });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'login_required', silent: true });
+    await signIn(dropbox, { silent: true, loginHint: 'you@example.com · Acme' }, { account: 'dbid:AAAteam' });
+    assert.equal((await takeDropboxRedirect('app')).identity.sub, 'dbid:AAAteam');
+    await signIn(dropbox, { silent: true, loginHint: 'you@example.com · Acme' });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'login_required', silent: true });
+  });
+  goTo(HOME);
+});
+
 test('a page that isn’t Dropbox’s answer is left to the others, and Dropbox’s is left alone by them', async () => {
   for (const href of [HOME, `${HOME}?demo`, `${HOME}#state=abc&id_token=x`, `${HOME}#code=x&state=ms.abc`]) {
     goTo(href);
@@ -231,7 +247,10 @@ test('Reconnect: a pop-up, for the account that’s open and no other', async ()
       done = reconnect();
       done.catch(() => {});
       await answer(dropbox, { account: 'dbid:AAAother' });
-      await assert.rejects(done, { code: 'wrong-account' });
+      await assert.rejects(done, {
+        code: 'wrong-account',
+        message: 'That was a different Dropbox account (other@example.com). Try again: Dropbox then asks you to sign in, so you can use the account you unlocked Secure Box with.',
+      });
       done = reconnect();
       assert.equal(await answer(dropbox), 'login');
       assert.equal((await done).identity.email, 'you@example.com');

@@ -6,8 +6,8 @@
  * reconnecting) and is exchanged here for an access token, which lasts a few hours. Nothing that
  * lasts longer is asked for (token_access_type=online): after that, one more sign-in.
  *
- * Secure Box is an "App folder" app: it can see its own folder in Dropbox ("Apps/Secure Box") and
- * nothing else. Files are named by their path in that folder.
+ * Secure Box is an "App folder" app: it can see its own folder in Dropbox ("Apps/Secure Box Vault",
+ * clouds.js) and nothing else. Files are named by their path in that folder.
  *
  * Unlike the other clouds, Dropbox
  *   - takes one change to an account at a time, so changes wait for each other here (turn), and
@@ -141,29 +141,40 @@ async function tokenRequest(clientId, code, verifier) {
 }
 
 /**
+ * What an account is called, on screen and in what this browser remembers: its email address, and
+ * the team's name if it's a team's. One address can have several accounts (Dropbox calls them
+ * workspaces: your own, and one for each team you're in), each with its own files, so its own vault.
+ */
+const accountName = ({ email, team }) => [email, team?.name].filter(Boolean).join(' · ');
+
+/**
  * Secure Box's sign-in record, from the `code` Dropbox sent back. `expectedSub`: the account it
  * must be ('wrong-account' otherwise). An account is known by its id: at Dropbox an email address
- * can change, and move to another account. The email is only shown. `chosen`: Dropbox was told to
+ * can change, and move to another account. Its name is only shown. `chosen`: Dropbox was told to
  * ask which account, so it's no surprise (vaults.js unusualAccount).
  */
 async function finishSignIn(clientId, { code, verifier, expectedSub = '', chosen = false }) {
   if (!code) throw new DropboxError('incomplete', 'Dropbox did not return a sign-in code.');
   const data = await tokenRequest(clientId, code, verifier);
-  if (expectedSub && data.account_id !== expectedSub) throw new DropboxError('wrong-account', 'That was a different Dropbox account.');
-  const account = await new Dropbox(() => data.access_token).account();
+  const dropbox = new Dropbox(() => data.access_token);
+  if (expectedSub && data.account_id !== expectedSub) {
+    const name = await dropbox.account().then(accountName, () => '');
+    throw new DropboxError('wrong-account', `That was a different Dropbox account${name ? ` (${name})` : ''}.`);
+  }
+  const account = await dropbox.account();
   const granted = typeof data.scope === 'string' ? new Set(data.scope.split(/\s+/)) : null;
   return {
     provider: 'dropbox',
     accessToken: data.access_token,
     refreshToken: '',
     expiresAt: Date.now() + (Number(data.expires_in) || 4 * 3600) * 1000,
-    identity: { sub: data.account_id, email: account.email || '' },
+    identity: { sub: data.account_id, email: accountName(account) },
     driveGranted: !granted || FILE_SCOPES.every((scope) => granted.has(scope)),
     chosen,
   };
 }
 
-const sameEmail = (a, b) => a.toLowerCase() === b.toLowerCase();
+const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
 
 /** After Dropbox's redirect: the sign-in, or null when this page load isn't one. */
 export async function takeDropboxRedirect(clientId) {
@@ -181,7 +192,7 @@ export async function takeDropboxRedirect(clientId) {
     const auth = await finishSignIn(clientId, { code: params.get('code'), verifier: pending.verifier, chosen: Boolean(pending.chosen) });
     // In the background Dropbox answers for the account signed in to it here: only the one used
     // last is taken without asking.
-    if (pending.silent && pending.email && !sameEmail(auth.identity.email, pending.email)) throw new DropboxError('login_required', OAUTH_ERRORS.login_required);
+    if (pending.silent && pending.email && !sameName(auth.identity.email, pending.email)) throw new DropboxError('login_required', OAUTH_ERRORS.login_required);
     return auth;
   } catch (err) {
     // A background (prompt=none) attempt that needs the person isn't an error to show.
@@ -228,7 +239,7 @@ export function reconnectDropboxWithPopup({ clientId, expectedSub = '', prompt =
         finish(resolve, auth);
       } catch (err) {
         cameAsAnother = err.code === 'wrong-account';
-        finish(reject, cameAsAnother ? new DropboxError('wrong-account', 'That was a different Dropbox account. Try again: Dropbox then asks you to sign in, so you can use the account you unlocked Secure Box with.') : err);
+        finish(reject, cameAsAnother ? new DropboxError('wrong-account', `${err.message} Try again: Dropbox then asks you to sign in, so you can use the account you unlocked Secure Box with.`) : err);
       }
     };
     challengeFor(verifier).then(
@@ -401,7 +412,7 @@ export class Dropbox {
     return next;
   }
 
-  /** Who signed in: { account_id, email, ... }. */
+  /** Who signed in: { account_id, email, team: { name, ... } if it's a team's, ... }. */
   account() {
     return this.json('users/get_current_account', undefined, { retry: 'safe' });
   }

@@ -6,8 +6,8 @@
  *   company      who you sign in with
  *   storage      what fills up ("Your … is full")
  *   storagePage  where its storage is seen and freed up
- *   ownFolder    Secure Box has a folder of its own there (Apps › Secure Box), rather than files
- *                anywhere in the drive
+ *   ownFolder    what the folder of its own is called that Secure Box has there, in Apps; false where
+ *                its files can be anywhere in the drive
  *   theBin       where deleted things go
  *   yourBin      the same, in a sentence about you
  *   itsBin       the same, after "this account’s"
@@ -30,7 +30,7 @@ export const CLOUDS = {
     company: 'Microsoft',
     storage: 'OneDrive',
     storagePage: 'https://onedrive.live.com/?v=managestorage',
-    ownFolder: true,
+    ownFolder: 'Secure Box',
     theBin: 'the OneDrive recycle bin',
     yourBin: 'your OneDrive recycle bin',
     itsBin: 'recycle bin',
@@ -41,7 +41,9 @@ export const CLOUDS = {
     company: 'Dropbox',
     storage: 'Dropbox',
     storagePage: 'https://www.dropbox.com/account/plan',
-    ownFolder: true,
+    // No two Dropbox apps can have a folder of the same name, and “Secure Box” was taken. Set in
+    // the Dropbox app itself (Settings → App folder name): the two have to match.
+    ownFolder: 'Secure Box Vault',
     // What dropbox.com calls its bin. Dropbox doesn't count what's in it.
     theBin: '“Deleted files” in your Dropbox',
     yourBin: '“Deleted files” in your Dropbox',

@@ -48,6 +48,7 @@ import {
   safeHref,
   uniqueName,
 } from '../src/core/vault.js';
+import { CLOUDS } from '../src/core/clouds.js';
 import { find, parseXml, textOf } from '../src/core/xml.js';
 import { readZipDirectory, readZipEntry, readZipText, zipStore } from '../src/core/zip.js';
 import { boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../src/core/localbox.js';
@@ -1209,19 +1210,33 @@ test('a vault’s folder downloaded from a cloud’s website restores like a bac
   // Only a part without the key ring: says what to do.
   await assert.rejects(readBackup([second]), { code: 'no-keyring', message: /choose all of them/ });
   // The key ring without the vault.
-  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault' });
+  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault', message: /Download the vault’s whole folder again\.$/ });
 
   // OneDrive, or a folder's contents chosen one by one: everything at the top of the ZIP.
   assert.deepEqual((await readBackup(file(zipStore(at('')), 'OneDrive.zip'))).names().length, 3);
 
   // Dropbox: the same, after an entry for the folder itself, which it names “/”.
-  const fromDropbox = await readBackup(file(zipDeflated([{ name: '/', data: '' }, ...at(''), { name: 'Encrypted files/', data: '' }], { streamed: true }), 'Secure Box.zip'));
+  const fromDropbox = await readBackup(file(zipDeflated([{ name: '/', data: '' }, ...at(''), { name: 'Encrypted files/', data: '' }], { streamed: true }), 'Secure Box Vault.zip'));
   assert.equal(fromDropbox.vault, vaultText);
   assert.deepEqual(fromDropbox.names().sort(), copies.map((c) => c.name).sort());
   const again = inFolder(new MemDir('From Dropbox'));
   await again.create({ keyringText: fromDropbox.keyring, vaultText: fromDropbox.vault, kid: masterA.kid });
   for (const name of fromDropbox.names()) assert.equal(await again.restoreBlob(fromDropbox, name), true);
   for (const c of copies) assert.ok(Buffer.from(await again.readBytes(c.name, 0, c.data.length - 1)).equals(Buffer.from(c.data)), 'the same bytes');
+
+  // Its folder has another name there, and nothing goes by that: in a ZIP with the folder in it,
+  // and unpacked on this device, where that folder is chosen itself.
+  const { ownFolder } = CLOUDS.dropbox;
+  assert.notEqual(ownFolder, CLOUDS.microsoft.ownFolder);
+  assert.equal((await readBackup(file(zipStore(at(`Apps/${ownFolder}/`)), 'Apps.zip'))).vault, vaultText);
+  await assert.rejects(readBackup(file(zipStore([...at(`${ownFolder}/`), ...at('Secure Box/')]), 'Apps.zip')), { code: 'several', message: /Download one vault’s folder at a time\.$/ });
+  const unpacked = new MemDir(ownFolder);
+  const inside = await unpacked.getDirectoryHandle('Encrypted files', { create: true });
+  for (const { name, data } of at('')) await writeText(name.includes('/') ? inside : unpacked, name.split('/').at(-1), data);
+  assert.equal(await vaultIn(unpacked), masterA.kid);
+  const opened = inFolder(unpacked);
+  assert.equal((await opened.load()).vault.text, vaultText);
+  assert.deepEqual([...(await opened.listBlobs()).keys()].sort(), copies.map((c) => c.name).sort());
 
   // A vault an earlier version made, a key ring of another vault, and anything else: each says so.
   const older = JSON.stringify({ ...JSON.parse(vaultText), version: 2 });

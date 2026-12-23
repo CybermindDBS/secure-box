@@ -681,12 +681,12 @@ function VaultMissing({ gate }) {
         ) : null}
         <p className="panel-text">
           Your vault is still in your {name}
-          {ownFolder ? ', in Apps › Secure Box' : ', in its “Secure Box” folder'}. But Secure Box now connects to {name} as a different app, and {sees}. To bring your vault back:
+          {ownFolder ? `, in Apps › ${ownFolder}` : ', in its “Secure Box” folder'}. But Secure Box now connects to {name} as a different app, and {sees}. To bring your vault back:
         </p>
         <ol className="local-steps">
           <li>
             {ownFolder
-              ? `On ${provider === 'dropbox' ? 'dropbox.com' : 'onedrive.com'}, open Apps, select the “Secure Box” folder with your vault, and choose Download.`
+              ? `On ${provider === 'dropbox' ? 'dropbox.com' : 'onedrive.com'}, open Apps, select the “${ownFolder}” folder with your vault, and choose Download.`
               : 'On drive.google.com, right-click the “Secure Box” folder and choose Download. Google may split it into several ZIP files.'}
           </li>
           <li>Choose Restore from the download below, and pick {ownFolder ? 'the ZIP file' : 'all the ZIP files'}.</li>
@@ -716,7 +716,7 @@ function VaultMissing({ gate }) {
         {head(`Your vault isn’t in your ${providerName(provider)} any more`)}
         <p className="panel-text">
           {ownFolder
-            ? `Secure Box can’t find its folder (Apps › Secure Box) in your ${name}. If it was deleted by mistake, restore it from ${theBin}, then try again. If it’s gone for good, start a new vault here.`
+            ? `Secure Box can’t find its folder (Apps › ${ownFolder}) in your ${name}. If it was deleted by mistake, restore it from ${theBin}, then try again. If it’s gone for good, start a new vault here.`
             : 'Secure Box can’t find its folder in your Google Drive, not even in the bin, so it was deleted for good. If your vault is in another Google account, use that one. Otherwise, start a new vault here.'}
         </p>
         <div className="btn-stack">

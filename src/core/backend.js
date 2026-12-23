@@ -334,7 +334,7 @@ const DROPBOX_VAULT = `/${VAULT_FILE_NAME}`;
 const DROPBOX_FILES = `/${FILES_FOLDER}`;
 
 /**
- * Dropbox: everything lives in Secure Box's own folder, which Dropbox shows as "Apps/Secure Box"
+ * Dropbox: everything lives in Secure Box's own folder, which Dropbox shows in "Apps"
  * (Secure Box can't see anything else), each file by its path there:
  *   Secure Box Key Ring.json, Secure Box Vault.json, Encrypted files/<random id>
  * The vault is only ever replaced if it's still the version this device last read. What's deleted

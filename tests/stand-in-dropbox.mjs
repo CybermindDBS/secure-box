@@ -24,7 +24,7 @@ export class StandInDropbox {
   constructor({ allocated = 2 * GB, others = 0, email = 'you@example.com', account = 'dbid:AAAyou' } = {}) {
     this.allocated = allocated; // the account's storage
     this.others = others; // what other things in the account take
-    this.accounts = new Map([[account, email]]);
+    this.accounts = new Map([[account, email]]); // id -> its address, or { email, team: 'the team it belongs to' }
     this.tokens = new Map([['token', account]]); // access token -> account
     this.codes = new Map(); // sign-in code -> { challenge, account, client, redirect }
     this.scope = 'account_info.read files.metadata.read files.content.read files.content.write';
@@ -231,7 +231,9 @@ export class StandInDropbox {
 const ROUTES = {
   'users/get_current_account'(arg, body, headers) {
     const id = this.tokens.get(headers.get('Authorization').replace(/^Bearer /, ''));
-    return { body: { account_id: id, email: this.accounts.get(id), email_verified: true } };
+    const who = this.accounts.get(id);
+    const { email, team } = typeof who === 'string' ? { email: who } : who;
+    return { body: { account_id: id, email, email_verified: true, ...(team ? { team: { id: `dbtid:${team}`, name: team } } : {}) } };
   },
   'users/get_space_usage'() {
     return { body: { used: this.used(), allocation: { '.tag': 'individual', allocated: this.allocated } } };

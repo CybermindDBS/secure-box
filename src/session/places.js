@@ -79,7 +79,7 @@ export const yourVault = (provider) => `your ${placeOfVault(provider)}`;
  */
 export function startOverWords(provider, then) {
   const { name, ownFolder } = cloud(provider);
-  return ownFolder ? `To start over, delete what’s in “Apps/Secure Box” in your ${name}, then ${then}.` : `To start over, move the “Secure Box” folder in your ${name} to the bin, then ${then}.`;
+  return ownFolder ? `To start over, delete what’s in “Apps/${ownFolder}” in your ${name}, then ${then}.` : `To start over, move the “Secure Box” folder in your ${name} to the bin, then ${then}.`;
 }
 
 const BACKENDS = { google: createCloudBackend, microsoft: createOneDriveBackend, dropbox: createDropboxBackend };

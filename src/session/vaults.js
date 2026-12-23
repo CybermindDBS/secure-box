@@ -300,6 +300,7 @@ const goToSignIn = async (provider, options) => SIGN_IN[provider]({ clientId: cl
 function unusualAccount(auth) {
   const last = memory.readHint(auth.provider);
   if (auth.provider !== 'dropbox' || auth.chosen || !last || last.toLowerCase() === auth.identity.email.toLowerCase()) return null;
+  if (memory.cloudAccountId(auth.provider, last) === auth.identity.sub) return null; // the same one, under a new name
   return { email: auth.identity.email, last };
 }
 let notTheUsual = null; // the last sign-in here was one of those
@@ -857,7 +858,7 @@ export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }
   state.masters = new Map([[master.kid, { master, keyringDoc: state.keyringDoc }]]);
   state.kids = { ...state.kids, [state.provider]: master.kid };
   if (isDevice()) memory.rememberDeviceChoice({ kid: master.kid, where: state.backend.where });
-  else memory.rememberCloudVault(state.provider, state.identity?.email, master.kid, cloudApp(state.provider));
+  else memory.rememberCloudVault(state.provider, state.identity, master.kid, cloudApp(state.provider));
   memory.rememberProvider(state.provider);
   // The tab: back to the tools if they asked for the unlock (or you were there), else the
   // vault's tab you used last.
@@ -1105,7 +1106,7 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
   state.revealed = new Set();
   memory.rememberProvider(provider);
   if (provider === 'local') memory.rememberDeviceChoice({ kid: master.kid, where: backend.where });
-  else memory.rememberCloudVault(provider, state.identity?.email, master.kid, cloudApp(provider));
+  else memory.rememberCloudVault(provider, state.identity, master.kid, cloudApp(provider));
   forgetStreams();
   files.reset();
   files.clearTransfers();

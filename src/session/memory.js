@@ -74,15 +74,19 @@ export function forgetDeviceChoice(kid) {
 
 // Cloud accounts that had a vault opened here: finding nothing there later means it was deleted,
 // or that Secure Box now connects to that cloud as another app (`app`, places.js cloudApp),
-// which sees nothing the one before it made.
+// which sees nothing the one before it made. `id`: the account's own, where its name can change
+// (at Dropbox: a new address, or a new name for the team).
 const cloudKey = (provider, email) => `${provider}:${String(email || '').toLowerCase()}`;
-export function rememberCloudVault(provider, email, kid, app = '') {
-  if (!email || provider === 'local') return;
-  write(localStorage, KEYS.cloudVaults, { ...readJson(localStorage, KEYS.cloudVaults, {}), [cloudKey(provider, email)]: { kid, app } });
+export function rememberCloudVault(provider, identity, kid, app = '') {
+  if (!identity?.email || provider === 'local') return;
+  const account = { kid, app, ...(provider === 'dropbox' ? { id: identity.sub } : {}) };
+  write(localStorage, KEYS.cloudVaults, { ...readJson(localStorage, KEYS.cloudVaults, {}), [cloudKey(provider, identity.email)]: account });
 }
 export const hadCloudVault = (provider, email) => Boolean(email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]);
 /** The app Secure Box connected to that cloud as when this browser last opened the vault there ('' if unknown). */
 export const cloudVaultApp = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.app) || '');
+/** The id of the account that was called `email` when this browser last opened its vault ('' if unknown). */
+export const cloudAccountId = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.id) || '');
 export function forgetCloudVault(provider, email) {
   const all = readJson(localStorage, KEYS.cloudVaults, {});
   delete all[cloudKey(provider, email)];

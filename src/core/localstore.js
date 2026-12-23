@@ -768,9 +768,9 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
  * Reads what a vault can be restored from: one or more ZIP files (`files`: a File, or a list).
  *   - A Secure Box backup (⋯ → Back up this vault): backup.json, then the key ring, the vault and
  *     its encrypted copies, exactly as stored.
- *   - A vault's folder as Google Drive, OneDrive or Dropbox download it from their own websites (its
- *     “Secure Box” folder, which Google Drive may split over several ZIP files). A vault is the
- *     same in every place, so that's a whole vault too: the way back when Secure Box can't see
+ *   - A vault's folder as Google Drive, OneDrive or Dropbox download it from their own websites
+ *     (whatever it's called there; Google Drive may split it over several ZIP files). A vault is
+ *     the same in every place, so that's a whole vault too: the way back when Secure Box can't see
  *     it there any more, for one because it now connects to that cloud as a different app.
  * Resolves with { from: 'backup' | 'download', manifest: { kid, … }, keyring, vault, blob(name),
  * names() }: blob(name) is the ZIP entry of that encrypted copy (with the file it's in), or null.
@@ -821,10 +821,10 @@ export async function readBackup(files) {
       }
       throw notBackup();
     }
-    if (new Set(rings.map((e) => e.path)).size > 1) throw new LocalError('several', `There’s more than one vault in ${inThose}. Download one vault’s “${VAULT_DIR}” folder at a time.`);
+    if (new Set(rings.map((e) => e.path)).size > 1) throw new LocalError('several', `There’s more than one vault in ${inThose}. Download one vault’s folder at a time.`);
     root = rings[0].path.slice(0, -KEYRING.length);
     if (!entries.some((e) => e.path === `${root}${INDEX}`)) {
-      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. Download the whole “${VAULT_DIR}” folder again.`);
+      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. Download the vault’s whole folder again.`);
     }
   }
   const vault = await readText(entries.find((e) => e.path === `${root}${INDEX}`));
