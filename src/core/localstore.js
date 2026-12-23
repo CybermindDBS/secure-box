@@ -162,9 +162,32 @@ export async function findLocalVaults({ demo = false } = {}) {
   return found;
 }
 
-/** Asks for access to a remembered folder again; needs a click. */
+/**
+ * The browser's "File editing" setting is off (for this site, for every site, or by an
+ * organization): it then refuses every folder at once, with no window and no question. The words
+ * say "turn it on", as its choices are called differently on Android. `what`: what Secure Box
+ * can't do; `then`: what to do once it's on.
+ */
+const editingOff = (what, then) =>
+  worded(new LocalError('editing-off', ''), `Your browser has “File editing” turned off for this site, so Secure Box can’t ${what}`, `turn it on in the browser’s site settings, then ${then}`);
+
+/** Why the browser's folder window didn't open (`err`, from showDirectoryPicker), in words. */
+export function folderWindowFailed(err) {
+  // For the setting, Chrome has only its general words; its other refusals say why ("File picker already active.").
+  if (err.name === 'NotAllowedError' && /not allowed by the user agent or the platform/i.test(err.message)) return editingOff('use a folder', 'choose a folder');
+  const said = String(err.message || err.name).replace(/^Failed to execute '\w+' on '\w+': /, '').trim().replace(/[.!]\s*$/, '');
+  return worded(new LocalError('folder-window', ''), `Your browser couldn’t open its folder window: “${said}”`, 'choose a folder again');
+}
+
+/**
+ * Asks for access to a remembered folder again; needs a click. Resolves false when you say no, and
+ * throws when the browser refuses without asking ("File editing" is off). It then goes on refusing
+ * that folder, even with the setting on again, until every Secure Box tab was closed.
+ */
 export async function allowFolder(handle) {
-  return (await handle.requestPermission({ mode: 'readwrite' })) === 'granted';
+  const answer = await handle.requestPermission({ mode: 'readwrite' });
+  if (answer === 'denied') throw editingOff(`open “${handle.name}”`, 'close Secure Box and open it again');
+  return answer === 'granted';
 }
 
 export async function forgetFolder(kid, { demo = false } = {}) {

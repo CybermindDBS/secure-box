@@ -403,7 +403,7 @@ export async function openAccount() {
     state.keyringDoc = state.loaded.keyring ? await readKeyring() : null;
     if (state.keyringDoc === DAMAGED) {
       state.keyringDoc = null;
-      return (await loadPart(() => import('./damaged.js'))).restoreKeyring();
+      return await (await loadPart(() => import('./damaged.js'))).restoreKeyring();
     }
     const note = state.loaded.vault && movedNote(state.loaded.vault.text);
     // The vault moved away from here (from another device, say): where it went, and the way there.
@@ -1002,6 +1002,16 @@ async function askForNewVault(provider, { backend, email, doc, note, unusual }) 
 }
 
 /**
+ * Another vault didn't open. When it's the browser that won't open a folder, there's more to read;
+ * with "File editing" off, it stays until pressed, as the way on is in the browser's settings.
+ */
+function tellNotOpened(err) {
+  if (err?.code === 'editing-off') return toast('Couldn’t open this device', 'error', { detail: err.message, button: 'Got it' });
+  if (err?.code === 'folder-window') return toast('Couldn’t open this device', 'error', { detail: err.message });
+  return toast(err?.message || 'Couldn’t open that vault.', 'error');
+}
+
+/**
  * Opens another vault without locking: the master key stays in memory, so a vault with the same
  * key opens without a password, and a place without a vault gets one, with the same password.
  */
@@ -1135,12 +1145,18 @@ export async function switchVault(provider) {
     if (provider === 'local' && err?.code === 'gone') goneHere = Object.assign(err, { kid: err.kid || backend?.kid || '', where: err.where || backend?.where || 'browser' });
     else if (err?.code === 'popup-closed') toast(`The ${companyName(provider)} sign-in window was closed. ${yourVault(state.provider).replace(/^y/, 'Y')} stays open.`);
     else if (err?.code === 'expired') toast(`${providerName(provider)} access has ended`, 'error', { detail: 'Open that vault again to sign in.' });
-    else if (err?.code !== 'cancelled') toast(err.message || 'Couldn’t open that vault.', 'error');
+    else if (err?.code !== 'cancelled') tellNotOpened(err);
   } finally {
     if (!opened) await returnToOpenVault();
   }
-  // Asked once the open vault is back in view: the ways on, then this device's vault opens.
-  if (goneHere && (await deviceVaultGone(goneHere).catch((err) => toast(err.message, 'error')))) await switchVault('local');
+  if (!goneHere) return;
+  // Asked once the open vault is back in view: the ways on, then this device's vault opens. When the
+  // way chosen fails (a folder without a vault, say), they're asked again, unless no folder can be used.
+  const again = await deviceVaultGone(goneHere).catch((err) => {
+    tellNotOpened(err);
+    return err?.code !== 'editing-off';
+  });
+  if (again) await switchVault('local');
 }
 
 /** Makes another vault the open one, without a reload. `master` is its master key. */

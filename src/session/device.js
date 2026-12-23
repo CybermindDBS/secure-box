@@ -5,7 +5,7 @@
  */
 import { parseKeyring, trustedRevision, verifyRevision } from '../core/keyring.js';
 import { BROWSER_VAULT } from '../experiments.js';
-import { allowFolder, BROWSER_GONE, createLocalBackend, findLocalVaults, forgetFolder, LocalError, localSupport, readBackup, vaultIn } from '../core/localstore.js';
+import { allowFolder, BROWSER_GONE, createLocalBackend, findLocalVaults, folderWindowFailed, forgetFolder, LocalError, localSupport, readBackup, vaultIn } from '../core/localstore.js';
 import { formatBytes } from '../core/filetypes.js';
 import { parseEnvelope } from '../core/vault.js';
 import { runTask } from '../workers/pool.js';
@@ -17,7 +17,7 @@ import * as memory from './memory.js';
 import { deviceUnavailable, folderPath, isDevice, providerName, readyClouds } from './places.js';
 import { DEMO, publish, state } from './store.js';
 import { channel } from './windows.js';
-import { handleError, openAccount, showError, showPanel, showWelcome, showWorking, spreadKeyring, streamingReady } from './vaults.js';
+import { handleError, openAccount, setGateError, showError, showPanel, showWelcome, showWorking, spreadKeyring, streamingReady } from './vaults.js';
 
 export const notifyVaultChanged = () => channel?.postMessage({ type: 'vault-changed', provider: 'local', kid: state.master?.kid });
 
@@ -51,14 +51,21 @@ export function closeOneDeviceNote() {
   setDevice({ oneDeviceOk: true });
 }
 
-/** The folder picker, opening in Documents. Resolves null when cancelled. */
+/** The folder picker, opening in Documents. Resolves null when cancelled; throws why, in words, when it didn't open. */
 export async function pickVaultFolder() {
   try {
     return await window.showDirectoryPicker({ id: 'secure-box-local', mode: 'readwrite', startIn: 'documents' });
   } catch (err) {
     if (err.name === 'AbortError') return null;
-    throw err;
+    console.error(err);
+    throw folderWindowFailed(err);
   }
+}
+
+/** The same from a card, which says itself why it didn't open (null then too). */
+async function pickFolderAtGate() {
+  setGateError('');
+  return pickVaultFolder().catch((err) => void setGateError(err.message));
 }
 
 /**
@@ -166,7 +173,7 @@ export async function createDeviceVault(where) {
   if (!inFolder && !inBrowser) return showDeviceNew(deviceUnavailable());
   let handle = null;
   if (inFolder) {
-    handle = await pickVaultFolder();
+    handle = await pickFolderAtGate();
     if (!handle) return;
     // The card says that a vault here is for one device only, so a new one needn't say it again.
     // One that's in the folder already does: another device may be using it.
@@ -181,8 +188,15 @@ export async function allowDeviceFolder() {
   const pick = state.devicePick;
   if (!pick) return showWelcome();
   // A folder that's gone can't be allowed: opening it then says what happened.
-  const allowed = await allowFolder(pick.handle).catch((err) => (err.name === 'NotFoundError' ? 'gone' : Promise.reject(err)));
-  if (!allowed) return showPanel('device-allow', { name: pick.name, error: 'Secure Box wasn’t allowed to open the folder.' });
+  setGateError('');
+  let refused = 'Secure Box wasn’t allowed to open the folder.';
+  const allowed = await allowFolder(pick.handle).catch((err) => {
+    if (err.name === 'NotFoundError') return 'gone';
+    if (err.why) refused = err.message;
+    else console.error(err);
+    return false;
+  });
+  if (!allowed) return setGateError(refused);
   await useDeviceVault(pick);
 }
 
@@ -306,9 +320,12 @@ export async function restoreDamagedDevice() {
 export async function allowDeviceAgain() {
   const backend = state.backend;
   if (!isDevice() || !backend?.allowAgain) return openDeviceVault();
-  if (!(await backend.allowAgain().catch(() => false))) {
-    return showError({ title: 'Can’t open your vault right now', message: `The browser didn’t allow Secure Box to use “${backend.name}”. Choose Allow it again to be asked again.`, action: 'device-allow-again', actionLabel: 'Allow it again' });
-  }
+  let refused = `The browser didn’t allow Secure Box to use “${backend.name}”. Choose Allow it again to be asked again.`;
+  const allowed = await backend.allowAgain().catch((err) => {
+    if (err.why) refused = err.message;
+    return false;
+  });
+  if (!allowed) return showError({ title: 'Can’t open your vault right now', message: refused, action: 'device-allow-again', actionLabel: 'Allow it again' });
   await openAccount();
 }
 
@@ -394,7 +411,7 @@ async function restoreDeviceHere(missingKid) {
 
 /** Missing-vault card → Find the folder: the vault's folder was moved or renamed outside Secure Box. */
 export async function relocateDevice() {
-  const handle = await pickVaultFolder();
+  const handle = await pickFolderAtGate();
   if (!handle) return;
   const kid = await vaultIn(handle);
   if (!kid) {

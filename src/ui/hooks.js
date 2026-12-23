@@ -1,6 +1,7 @@
 import { startTransition, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { prefs } from '../session/prefs.js';
 import { getVersion, state, subscribe } from '../session/store.js';
+import { run } from './run.js';
 
 /** Reads from the session state; re-renders when what `select` returns changes (by identity). */
 export function useSession(select) {
@@ -36,28 +37,24 @@ export const useNarrow = () => useMedia('(max-width: 760px)');
  * Runs an action from a button: tracks that it's busy, and shows what went wrong as a toast
  * when the action throws (actions that report their own errors don't throw).
  */
-export function useAction(action, { onError } = {}) {
+export function useAction(action) {
   const [busy, setBusy] = useState(false);
   const alive = useRef(true);
   useEffect(() => () => {
     alive.current = false;
   }, []);
-  const run = useCallback(
+  const go = useCallback(
     async (...args) => {
       setBusy(true);
       try {
-        return await action(...args);
-      } catch (err) {
-        console.error(err);
-        if (err?.code !== 'cancelled') onError?.(err);
-        return undefined;
+        return await run(action, ...args);
       } finally {
         if (alive.current) setBusy(false);
       }
     },
-    [action, onError],
+    [action],
   );
-  return [run, busy];
+  return [go, busy];
 }
 
 /** Calls `handler` for keydown on the whole page while mounted. */

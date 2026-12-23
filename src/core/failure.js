@@ -24,6 +24,8 @@
  *   admin         the account's admin doesn't allow Secure Box
  *   registration  Secure Box's own registration at Google, Microsoft or Dropbox doesn't work
  *   permission    the browser took back Secure Box's permission to use a folder
+ *   editing-off   the browser's "File editing" setting is off, so it refuses every folder
+ *   folder-window the browser's own folder window didn't open, for another reason
  *   unreadable    a file in a folder couldn't be read
  */
 import { CLOUDS } from './clouds.js';

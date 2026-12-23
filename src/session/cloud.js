@@ -200,8 +200,19 @@ export function allowFolderAgain(err, { saving = true } = {}) {
     });
     if (!ok) return false;
     // Straight after the click: the browser asks only then.
-    if (await backend.allowAgain().catch(() => false)) return true;
-    toast(`Secure Box still can’t use “${backend.name}”`, 'error', { detail: 'The browser didn’t allow it. Try again to be asked again.' });
+    let off = false; // "File editing" is off, so it doesn't ask at all
+    const allowed = await backend.allowAgain().catch((refusal) => {
+      off = refusal?.code === 'editing-off';
+      return false;
+    });
+    if (allowed) return true;
+    // Only closing Secure Box helps then, and what isn't saved would go with it.
+    const wayOn = `${saving ? 'Copy what isn’t saved, turn “File editing” on' : 'Turn it on'} in the browser’s site settings, then close Secure Box and open it again.`;
+    toast(
+      `Secure Box still can’t use “${backend.name}”`,
+      'error',
+      off ? { detail: `Your browser has “File editing” turned off for this site. ${wayOn}`, button: 'Got it' } : { detail: 'The browser didn’t allow it. Try again to be asked again.' },
+    );
     return false;
   })().finally(() => {
     allowing = null;

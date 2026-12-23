@@ -14,7 +14,7 @@ import { confirmDialog, toast } from './bridge.js';
 import { pickFile } from './io.js';
 import { folderPath, providerName, startOverWords } from './places.js';
 import { DEMO, state } from './store.js';
-import { openAccount, showError, showWorking } from './vaults.js';
+import { handleError, openAccount, showError, showWorking } from './vaults.js';
 
 const MOST = 40; // earlier versions read at most, newest first
 
@@ -148,9 +148,18 @@ export async function restoreKeyring() {
     cancelLabel: 'Not now',
   });
   if (!ok) return keyringDeadEnd({ declined: true });
+  await putKeyringBack(here || earlier.text, 'Your key ring is back. Unlock with your master password.');
+}
+
+/** `text` takes the damaged key ring's place, and the unlock card follows; a card says why when it can't be saved. */
+async function putKeyringBack(text, said) {
   showWorking('Restoring your key ring…');
-  await backend.saveKeyring(here || earlier.text);
-  toast('Your key ring is back. Unlock with your master password.');
+  try {
+    await state.backend.saveKeyring(text);
+  } catch (err) {
+    return handleError(err, { title: 'Couldn’t restore your key ring' });
+  }
+  toast(said);
   await openAccount();
 }
 
@@ -178,9 +187,6 @@ export async function restoreKeyringBackup() {
   if (kid && doc.kid !== kid) {
     return showError({ title: KEYRING_DAMAGED, message: `“${file.name}” is the key ring of another vault, which has its own master key, so it can’t open this one.`, action: 'keyring-restore', actionLabel: 'Restore a key ring backup' });
   }
-  showWorking('Restoring your key ring…');
-  await state.backend.saveKeyring(await file.text());
-  toast(`Your key ring is back from “${file.name}”. Unlock with the master password it had.`);
-  await openAccount();
+  await putKeyringBack(await file.text(), `Your key ring is back from “${file.name}”. Unlock with the master password it had.`);
 }
 

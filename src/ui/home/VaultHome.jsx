@@ -519,6 +519,7 @@ function Problem({ gate }) {
         <h2 className="home-title">{gate.title}</h2>
       </div>
       <p className="panel-text">{gate.message}</p>
+      <FormError error={gate.error} />
       <Go action={() => problemAction(gate.action)}>{gate.actionLabel}</Go>
       <div className="home-links">
         {gate.forgettable ? <Link onClick={forgetGoneDevice}>Forget it</Link> : null}
@@ -755,6 +756,7 @@ function VaultMissing({ gate }) {
     <>
       {head('Your vault on this device is missing')}
       <p className="panel-text">{gate.message} If it was deleted by mistake, restore it from the Recycle Bin (the Trash on a Mac), then try again. If you moved or renamed it, find it.</p>
+      <FormError error={gate.error} />
       <div className="btn-stack">
         <Go action={retry}>Try again</Go>
         <Go action={relocateDevice} kind="ghost">
