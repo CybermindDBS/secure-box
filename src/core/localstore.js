@@ -4,8 +4,10 @@
  *
  * Where it lives
  *   folder   a folder you choose (Chrome and Edge on computers, Chrome on Android): ordinary
- *            encrypted files you can see, copy or keep in a synced folder. The browser asks once
- *            per visit to allow it.
+ *            encrypted files you can see, copy and back up. The browser asks once per visit to
+ *            allow it. For one device only, and the app says so: when two devices save before
+ *            another app has synced the folder, that app keeps just one of the two vault files,
+ *            or puts the other aside, where the app never reads it.
  *   browser  an experiment, off in production (experiments.js): the browser's private storage
  *            for Secure Box (the "origin private file system"). Works in every modern browser,
  *            phones included, but isn't visible as files, goes away if someone clears this site's

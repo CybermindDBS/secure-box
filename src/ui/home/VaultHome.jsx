@@ -2,7 +2,7 @@ import { useId, useState } from 'react';
 import { cloud } from '../../core/clouds.js';
 import { localSupport } from '../../core/localstore.js';
 import { BROWSER_VAULT } from '../../experiments.js';
-import { FOLDER_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
+import { FOLDER_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, placesForSeveral, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
 import { formatDate, pickFile } from '../../session/io.js';
 import { deviceChoice } from '../../session/memory.js';
 import { setSection } from '../../session/nav.js';
@@ -455,7 +455,12 @@ function DeviceNew({ gate }) {
       {BROWSER_VAULT && gate.browserOk && gate.folderOk ? (
         <DeviceWhereChoice where={where} onChange={setWhere} />
       ) : gate.folderOk ? (
-        <p className="panel-hint">It’s kept in a folder you choose, as ordinary encrypted files you can see, copy and back up. {FOLDER_HINT}</p>
+        <>
+          <p className="panel-text">
+            <strong>Use it on one device only.</strong> To use your vault on several, choose {placesForSeveral()} instead. If another app syncs its files, changes saved on two devices can go missing.
+          </p>
+          <p className="panel-hint">It’s kept in a folder you choose, as ordinary encrypted files you can see, copy and back up. {FOLDER_HINT}</p>
+        </>
       ) : BROWSER_VAULT ? (
         <p className="panel-hint">It’s kept in this browser’s private storage. Clearing this site’s data in the browser deletes it.</p>
       ) : null}

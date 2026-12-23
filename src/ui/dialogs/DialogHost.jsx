@@ -281,7 +281,7 @@ export function DeviceWhereChoice({ where, onChange, moving = null, folderOk = t
         <input type="radio" name="device-where" value="folder" checked={where === 'folder'} disabled={!folderOk} onChange={() => onChange('folder')} />
         <span>
           <strong>{moving === 'folder' ? 'In another folder' : 'In a folder you choose'}</strong>
-          <small>Ordinary encrypted files you can see, copy and back up. A synced folder (OneDrive, Dropbox, iCloud Drive) works too.</small>
+          <small>Ordinary encrypted files you can see, copy and back up. Use it on one device only: if another app syncs its files, changes saved on two devices can go missing.</small>
           {moving === 'folder' && folderName ? <em className="local-now">Now in “{folderName}”</em> : null}
           {where === 'folder' ? <small className="local-folder-hint">{FOLDER_HINT}</small> : null}
         </span>

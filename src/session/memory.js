@@ -2,10 +2,10 @@
  * What this browser remembers between visits so it can open the right vault quickly: which vault
  * you used last, the account you signed in with (an email), where this device's vault is, when it
  * was backed up, why the last window locked, that a copied password is still on the clipboard,
- * that you were told how Secure Box uses the clipboard, that Dropbox needs you to sign in, and
- * deletes waiting for room in a full storage (sealed with the vault's own key, and naming files
- * only by their random ids). Nothing secret. The demo keeps its own copy, so trying it never
- * changes what the real app opens.
+ * that you were told how Secure Box uses the clipboard and that a vault in a folder is for one
+ * device only, that Dropbox needs you to sign in, and deletes waiting for room in a full storage
+ * (sealed with the vault's own key, and naming files only by their random ids). Nothing secret.
+ * The demo keeps its own copy, so trying it never changes what the real app opens.
  */
 import { CLOUD_IDS } from '../core/clouds.js';
 import { BROWSER_VAULT } from '../experiments.js';
@@ -21,6 +21,7 @@ const KEYS = {
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
+  oneDeviceExplained: `${ns}oneDeviceExplained`, // you were told that a vault in a folder is for one device only
   waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
   askedDropbox: `${ns}askedDropbox`, // when Secure Box last went to Dropbox by itself to sign you in, or 'ended' (below), until a sign-in there works
   hint: (provider) => `secure-box.loginHint.${CLOUD_IDS.includes(provider) ? provider : 'google'}`,
@@ -150,6 +151,10 @@ export function watchSecretOnClipboard(fn) {
 // The first secret copied in this browser says how Secure Box uses the clipboard; later ones don't.
 export const clipboardExplained = () => readText(localStorage, KEYS.clipboardExplained) === '1';
 export const noteClipboardExplained = () => write(localStorage, KEYS.clipboardExplained, '1');
+
+// A vault in a folder says that it's for one device only, until OK (device.js, oneDeviceNote).
+export const oneDeviceExplained = () => readText(localStorage, KEYS.oneDeviceExplained) === '1';
+export const noteOneDeviceExplained = () => write(localStorage, KEYS.oneDeviceExplained, '1');
 
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;

@@ -3764,8 +3764,21 @@ a.menu-item {
   flex: 1 1 220px;
 }
 
-.local-strays > .icon {
+.local-strays > .icon,
+.local-one-device .icon {
   color: #d97706;
+}
+
+/* Said once: the icon keeps to the first line of the words, however many there are. */
+.local-one-device > span {
+  position: relative;
+  padding-left: 26px;
+}
+
+.local-one-device .icon {
+  position: absolute;
+  top: 0.1em;
+  left: 0;
 }
 
 .local-setup {
@@ -4364,6 +4377,15 @@ a.menu-item {
 
   .local-status {
     margin: 0 8px 6px;
+  }
+
+  /* The buttons go under the words. */
+  .local-one-device > span {
+    flex-basis: 100%;
+  }
+
+  .local-one-device > span + .btn {
+    margin-left: 26px;
   }
 
   .local-setup {
