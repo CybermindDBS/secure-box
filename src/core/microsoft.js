@@ -323,6 +323,7 @@ export class OneDrive {
     this.granted = granted;
     this.urls = new Map(); // item id -> { url, until }: OneDrive's short-lived download links
     this.way = null; // the way of reading files that last worked for this account
+    this.refused = ''; // the access token Microsoft last said had run out, or was taken back
   }
 
   /**
@@ -341,9 +342,10 @@ export class OneDrive {
   /** One Graph call, once. */
   async send(url, init, { auth = true, okStatuses = [], timeout = SMALL_REQUEST, stream = false } = {}) {
     const label = requestLabel(init.method || 'GET', url);
+    const token = auth ? this.getToken() : '';
     const res = await fetchWithin(
       url,
-      { ...init, headers: { ...(auth ? { Authorization: `Bearer ${this.getToken()}` } : {}), ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
+      { ...init, headers: { ...(auth ? { Authorization: `Bearer ${token}` } : {}), ...(init.headers || {}) }, cache: 'no-store', credentials: 'omit' },
       {
         timeout,
         stream,
@@ -353,8 +355,10 @@ export class OneDrive {
         },
       },
     );
-    if (!res.ok && !okStatuses.includes(res.status)) throw await graphError(res, label, this.granted());
-    return res;
+    if (res.ok || okStatuses.includes(res.status)) return res;
+    const failure = await graphError(res, label, this.granted());
+    if (auth && failure.code === 'expired') this.refused = token;
+    throw failure;
   }
 
   async json(path, init, options) {

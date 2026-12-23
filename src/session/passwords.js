@@ -14,7 +14,7 @@ import { notSavedText, savesWhenOnline, storagePageFor, tellFailed } from './exp
 import { copyAndTell, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
-import { PROVIDERS, providerName } from './places.js';
+import { PROVIDERS, cloudReady, providerName } from './places.js';
 import { DEMO, publish, sessionKeys, state } from './store.js';
 import { channel } from './windows.js';
 import { freshenOpenKeyring, spreadKeyring } from './vaults.js';
@@ -487,7 +487,7 @@ export function keyringScope() {
   const shared = PROVIDERS.filter((p) => state.kids[p] === kid).map((p) => (p === 'local' ? 'this device’s' : providerName(p)));
   const own = PROVIDERS.filter((p) => state.kids[p] && state.kids[p] !== kid).map((p) => (p === 'local' ? 'This device’s' : providerName(p)));
   let text = `It changes for your ${joinNames(shared)} ${shared.length === 1 ? 'vault' : 'vaults'}`;
-  const others = PROVIDERS.filter((p) => !state.kids[p] && (p === 'local' ? memory.deviceChoice() : memory.readHint(p))).map((p) => (p === 'local' ? 'this device’s' : providerName(p)));
+  const others = PROVIDERS.filter((p) => !state.kids[p] && (p === 'local' ? memory.deviceChoice() : cloudReady(p) && memory.readHint(p))).map((p) => (p === 'local' ? 'this device’s' : providerName(p)));
   if (others.length) text += `, and your ${joinNames(others)} ${others.length === 1 ? 'vault gets' : 'vaults get'} it when you next open ${others.length === 1 ? 'it' : 'them'} here`;
   text += '.';
   if (own.length) text += ` ${joinNames(own)} ${own.length === 1 ? 'vault has' : 'vaults have'} a master password of its own and ${own.length === 1 ? 'isn’t' : 'aren’t'} changed.`;

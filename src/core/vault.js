@@ -14,7 +14,7 @@
  */
 import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64, fromUtf8, importHkdfKey, padme, randomBytes, toBase64, utf8, wipe } from './crypto.js';
 
-// One vault format for every place (Google Drive, OneDrive, this device): a vault's file can move
+// One vault format for every place (Google Drive, OneDrive, Dropbox, this device): a vault's file can move
 // from one to another exactly as it is.
 const VAULT_FORMAT = 'secure-box-vault';
 const VAULT_VERSION = 3;
@@ -59,7 +59,7 @@ const NOTE_FORMAT = 'secure-box-device-note';
 const NOTE_INFO = 'secure-box/device-note/v1';
 const noteAad = (kid, label, salt) => utf8(`${NOTE_FORMAT}:1:${kid}:${label}:${salt}`);
 
-// The same names in every place a vault lives (Google Drive, OneDrive, this device), so a vault
+// The same names in every place a vault lives (Google Drive, OneDrive, Dropbox, this device), so a vault
 // looks the same wherever you find it: the key ring, the vault, and a folder of encrypted files.
 export const VAULT_FILE_NAME = 'Secure Box Vault.json';
 export const FILES_FOLDER = 'Encrypted files';
@@ -305,7 +305,7 @@ export function mergeVaults(base, incoming) {
 // ---------------------------------------------------------------------------
 // Left in the old place when a vault moves away from a cloud (migrate.js), so another device
 // that still looks there learns where it went, rather than finding it "deleted". It holds only
-// that: the place it went to (google, microsoft, local) and when.
+// that: the place it went to (google, microsoft, dropbox, local) and when.
 const MOVED_FORMAT = 'secure-box-moved';
 
 export const movedNoteText = (to, at = new Date()) => JSON.stringify({ format: MOVED_FORMAT, version: 1, to, at: at.toISOString() });

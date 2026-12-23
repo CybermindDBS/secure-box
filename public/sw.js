@@ -2,11 +2,11 @@
  * Secure Box service worker: a private, in-browser "server" for encrypted files.
  *
  * Requests to <app>/__unibox/file/<id> are answered by fetching the encrypted bytes (straight
- * from Google Drive or OneDrive with HTTP Range requests, or a piece at a time from the Secure
- * Box page for a vault on this device) and decrypting chunk by chunk as they stream in, so
+ * from Google Drive, OneDrive or Dropbox with HTTP Range requests, or a piece at a time from the
+ * Secure Box page for a vault on this device) and decrypting chunk by chunk as they stream in, so
  * videos can seek and nothing is downloaded in full. Responses are marked no-store and
  * nothing is ever written to Cache Storage, IndexedDB or disk by this worker.
- * File keys and the Drive token are asked from the open Secure Box tab when needed and kept in
+ * File keys and the cloud's token are asked from the open Secure Box tab when needed and kept in
  * memory for a minute (or for as long as a file they're for is still being read). When Secure Box
  * locks they're dropped at once, and whatever is still being decrypted for it (playback, a
  * download, a thumbnail) stops.
@@ -349,10 +349,25 @@ async function driveProblem(res) {
 }
 
 /**
- * Encrypted bytes [start, end] fetched straight from OneDrive in one request, as with Google
- * Drive. info.links lists the addresses to try, best first: { url, token? }. One this browser
- * can't reach, or OneDrive refuses (an address or token that ran out), is dropped for the next;
- * when none is left the page is asked for new ones once, and after that hands the bytes over itself.
+ * Whether a cloud's refusal `res` says the file isn't there: OneDrive answers 404, Dropbox 409 with
+ * the reason in its answer.
+ */
+async function saysMissing(res) {
+  var said = '';
+  if (res.status === 409) {
+    said = await res.text().catch(function () {
+      return '';
+    });
+  } else if (res.body) res.body.cancel().catch(function () {});
+  return res.status === 404 || /"error_summary":\s*"path\/not_found\b/.test(said);
+}
+
+/**
+ * Encrypted bytes [start, end] fetched straight from OneDrive or Dropbox in one request, as with
+ * Google Drive. info.links lists the addresses to try, best first: { url, token?, place? (OneDrive,
+ * unless it says) }. One this browser can't reach, or the cloud refuses (an address or token that
+ * ran out), is dropped for the next; when none is left the page is asked for new ones once, and
+ * after that hands the bytes over itself.
  */
 async function linkBytes(info, start, end, signal) {
   var refreshed = false;
@@ -382,8 +397,7 @@ async function linkBytes(info, start, end, signal) {
       continue;
     }
     if (res.ok) return res.status === 200 ? window_(res.body, start, end - start + 1) : res.body;
-    if (res.body) res.body.cancel().catch(function () {});
-    if (res.status === 404) throw httpError(404, 'This file’s encrypted copy is missing from your OneDrive.');
+    if (await saysMissing(res)) throw httpError(404, 'This file’s encrypted copy is missing from your ' + (link.place || 'OneDrive') + '.');
     info.links.shift();
   }
 }

@@ -27,7 +27,7 @@ export function createStore(initial) {
 export const state = {
   // Where: the vault that's open, or the one being opened from the Vault tab.
   config: null,
-  provider: null, // 'google' | 'microsoft' | 'local'
+  provider: null, // 'google' | 'microsoft' | 'dropbox' | 'local'
   backend: null,
   auth: null,
   identity: null,

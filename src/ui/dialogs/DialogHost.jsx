@@ -8,6 +8,7 @@ import { recoverWith } from '../../session/gone.js';
 import { copyAndTell, downloadFile } from '../../session/io.js';
 import { changePassword, keyringScope } from '../../session/passwords.js';
 import { openOwnKeyring } from '../../session/vaults.js';
+import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput, StrengthMeter } from '../common/Fields.jsx';
 import { Icon } from '../common/Icon.jsx';
 import { useStore } from '../hooks.js';
@@ -29,7 +30,11 @@ function ConfirmDialog({ id, props, close }) {
     <Modal onDismiss={() => close(null)} labelledBy={titleId}>
       <div className="dialog-body">
         <h2 id={titleId}>{title}</h2>
-        {message ? <p className="panel-text">{message}</p> : null}
+        {message ? (
+          <p className="panel-text">
+            <WithAddress text={message} />
+          </p>
+        ) : null}
       </div>
       <div className="dialog-foot">
         <button type="button" className="btn btn-ghost" data-autofocus={danger || undefined} onClick={() => close(null)}>
@@ -192,6 +197,11 @@ function OwnKeyDialog({ props, close }) {
       <div className="dialog-body">
         <h2 id="own-key-title">This vault has its own master password</h2>
         <p className="panel-text">{props.text}</p>
+        {props.note ? (
+          <p className="panel-text">
+            <WithAddress text={props.note} />
+          </p>
+        ) : null}
         <PasswordInput id="own-key-password" label="Its master password" value={secret} onChange={setSecret} onEnter={submit} onCaps={setCaps} autoFocus />
         <FormError error={error} code={error ? 'wrong-password' : ''} caps={caps} value={secret} />
         <p className="panel-hint">Its Emergency Kit’s recovery key works too. Both vaults stay open until you lock, so switching back won’t ask again.</p>

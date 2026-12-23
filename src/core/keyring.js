@@ -1,7 +1,7 @@
 /**
  * The key ring protects an account's master key ("p1": 32 random bytes).
  *
- * p1 is stored (in each vault: Google Drive, OneDrive, this device) only in wrapped form, twice:
+ * p1 is stored (in each vault: Google Drive, OneDrive, Dropbox, this device) only in wrapped form, twice:
  *   password slot  AES-256-GCM key from the master password via PBKDF2-SHA-256 (600,000 rounds)
  *   recovery slot  AES-256-GCM key from the Emergency Kit's recovery key (256 random bits, HKDF)
  * Neither the master password nor the recovery key is ever stored anywhere.
@@ -270,7 +270,7 @@ export function emergencyKitText({ email, recovery }) {
     '',
     'Keep it safe',
     '  * Print it, or keep it on a USB stick, somewhere only you can reach.',
-    '  * Never store it in your cloud drive (Google Drive, OneDrive) or send it by email:',
+    '  * Never store it in your cloud drive (Google Drive, OneDrive, Dropbox) or send it by email:',
     '    together with access to your vaults it unlocks everything in them.',
     '  * It works for all your Secure Box vaults: they share one master key.',
     '  * Making a new Emergency Kit (Secure Box menu) cancels this one.',

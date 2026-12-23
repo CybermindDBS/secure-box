@@ -3,6 +3,7 @@
  * locking), the idle and session locks, and locking every Secure Box window together.
  */
 import { wipe } from '../core/crypto.js';
+import { reconnectDropboxWithPopup } from '../core/dropbox.js';
 import { forgetStreams, lockStreams, streamsBusy } from '../core/stream.js';
 import { GoogleError, reconnectWithPopup } from '../core/google.js';
 import { reconnectMicrosoftWithPopup, refreshMicrosoft } from '../core/microsoft.js';
@@ -14,7 +15,7 @@ import { answerAll, ask, confirmDialog, dismissDialogs, loadPart, toast, toasts 
 import { files } from './files.js';
 import { revokeDownloads, wipeClipboard } from './io.js';
 import { lockedAt, rememberLock, setLockReason } from './memory.js';
-import { companyName, isDevice, providerName } from './places.js';
+import { clientIdOf, companyName, isDevice, providerName } from './places.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
@@ -71,7 +72,7 @@ export function commit(change) {
             if (err.code === 'overwrote') replaced = err;
             continue;
           }
-          // Reads were tried again already (google.js, microsoft.js): only a save is tried again
+          // Reads were tried again already (the clouds' own clients): only a save is tried again
           // here. Offline, it waits for the connection instead (passwords.js, 'secure-box:online').
           if (!writing || !transient(err) || isOffline(err)) throw err;
           const ms = backoff(waits++, err.retryAfter);
@@ -259,7 +260,7 @@ export function syncLabel(status, { unsaved = false, problem = '', waiting = fal
 export const describeSaveError = (err) => failedSentence(err);
 
 // ===========================================================================
-// Cloud access: tokens last an hour; reconnect without locking
+// Cloud access: tokens last an hour (Dropbox: a few); reconnect without locking
 // ===========================================================================
 export function driveFresh(margin = 5 * 60_000) {
   return DEMO || !state.backend || state.backend.tokenExpiresAt() - Date.now() > margin;
@@ -309,15 +310,24 @@ let reconnecting = null;
 
 /** The Reconnect dialog's button: signs in again in a pop-up, for the same account. */
 export async function reconnectNow(signal) {
-  const microsoft = state.auth?.provider === 'microsoft';
-  const result = microsoft
-    ? await reconnectMicrosoftWithPopup({ clientId: state.config.microsoftClientId, loginHint: state.identity.email, previous: state.auth, signal })
-    : await reconnectWithPopup({ clientId: state.config.googleClientId, loginHint: state.identity.email, expectedSub: state.identity.sub, signal });
+  const provider = state.auth?.provider;
+  const signIn = { clientId: clientIdOf(provider), loginHint: state.identity.email, signal };
+  const result =
+    provider === 'microsoft'
+      ? await reconnectMicrosoftWithPopup({ ...signIn, previous: state.auth })
+      : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...signIn, expectedSub: state.identity.sub });
   useToken(result);
   // Every other Secure Box window of this browser can use the new token too.
   channel?.postMessage({ type: 'token', sub: state.identity.sub, accessToken: result.accessToken, expiresAt: result.expiresAt });
   toast(`Reconnected to ${providerName()}`);
 }
+
+/** Why a cloud's sign-in runs out while a vault is open. */
+const ACCESS_LASTS = {
+  google: 'For your security, Google’s access lasts one hour.',
+  microsoft: 'Microsoft asks you to sign in again once a day.',
+  dropbox: 'For your security, Dropbox’s access lasts a few hours.',
+};
 
 /** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out. */
 export async function ensureDrive() {
@@ -326,16 +336,22 @@ export async function ensureDrive() {
   reconnecting ??= ask('reconnect', {
     provider: state.provider,
     title: `Reconnect ${providerName()}`,
-    text:
-      state.auth?.provider === 'microsoft'
-        ? 'Microsoft asks you to sign in again once a day. Reconnect to keep working — your vault stays unlocked.'
-        : 'For your security, Google’s access lasts one hour. Reconnect to keep working — your vault stays unlocked.',
+    text: `${ACCESS_LASTS[state.auth?.provider] || ACCESS_LASTS.google} Reconnect to keep working — your vault stays unlocked.`,
     company: companyName(),
   }).finally(() => {
     reconnecting = null;
   });
   const ok = await reconnecting;
   if (!ok) throw new GoogleError('cancelled', `${providerName()} is disconnected. Reconnect to continue.`);
+}
+
+/**
+ * ensureDrive, after the streaming worker was refused: it reads from the cloud by itself, so this
+ * page may not know yet that the sign-in isn't taken any more. A small request of its own tells.
+ */
+export async function reconnectAfterRefusal() {
+  if (driveFresh()) await state.backend.vaultRevision().catch(() => {});
+  return ensureDrive();
 }
 
 // ===========================================================================
@@ -532,8 +548,8 @@ function busyElsewhere(expected = null, wait = 300) {
 }
 
 export const counted = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : '');
-/** "a", "a and b", "a, b and c". */
-const listOf = (parts) => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`);
+/** "a", "a and b", "a, b and c" (or with another `word` before the last). */
+export const listOf = (parts, word = 'and') => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} ${word} ${parts[parts.length - 1]}`);
 
 /**
  * What's under way, in words ("2 uploads and moving your vault"), and whether it's one thing.

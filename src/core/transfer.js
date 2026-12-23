@@ -1,5 +1,5 @@
 /**
- * Moving or copying a vault from one place to another: Google Drive, OneDrive, or this device.
+ * Moving or copying a vault from one place to another: Google Drive, OneDrive, Dropbox, or this device.
  * A vault is the same in every place (vault.js): its key ring, its vault, and one encrypted copy
  * per file, named in the vault. So a transfer copies the encrypted copies exactly as they are, by
  * name (nothing is decrypted or encrypted again), then writes the vault and key ring, then reads

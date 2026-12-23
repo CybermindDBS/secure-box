@@ -5,11 +5,14 @@
  * Uploads run a few at a time, are saved to the vault in small batches, survive a passing
  * network failure (the clouds' uploads resume piece by piece), wait while the browser is offline
  * and go on by themselves once it's back, pause when the sign-in runs out, start over once when
- * the cloud forgets one, and stop together when the storage is full. Deleting takes the files out of the vault first, then
- * deletes their encrypted copies; any copy that can't be deleted yet is remembered (inside the
- * encrypted vault) and tried again later. When the storage is too full to save a delete, the
- * copies go to the bin first and the delete finishes once there's room (waiting.js).
+ * the cloud forgets one, and stop together when the storage is full. Deleting takes the files out
+ * of the vault first, then deletes their encrypted copies; any copy that can't be deleted yet is
+ * remembered (inside the encrypted vault) and tried again later. When the storage is too full to
+ * save a delete, the copies go to the bin first and the delete finishes once there's room
+ * (waiting.js).
  */
+import { trashCopies } from '../core/backend.js';
+import { cloud } from '../core/clouds.js';
 import { MAX_FILE_SIZE, createPieceWriter, decryptFile, encryptFile, layout } from '../core/fileformat.js';
 import { canThumbnail, formatBytes, guessType, kindOf } from '../core/filetypes.js';
 import { browserOffline, isFull, isOffline, shortWhy, whyOf } from '../core/failure.js';
@@ -269,19 +272,24 @@ export async function copyGone(file) {
   return gone;
 }
 
+// Where a missing copy was, and how to get it back, in each cloud.
+const MISSING_FROM = {
+  google: ['in your Google Drive', 'take it out of the bin there'],
+  microsoft: ['in your OneDrive', 'restore it from the OneDrive recycle bin'],
+  dropbox: ['in your Dropbox', 'restore it from “Deleted files” there'],
+};
+
 /** What to say about a file whose encrypted copy is missing, for where the vault is. */
 export function missingCopyText() {
   const folder = state.backend?.where === 'folder';
   const [where, back] =
     DEMO && state.provider !== 'local'
       ? ['in the demo vault', 'put it back']
-      : state.provider === 'microsoft'
-        ? ['in your OneDrive', 'restore it from the OneDrive recycle bin']
-        : state.provider === 'local'
-          ? folder
-            ? ['in the vault’s folder', 'put it back from the Recycle Bin or Trash, or restore a backup']
-            : ['in this browser', 'restore a backup']
-          : ['in your Google Drive', 'take it out of the bin there'];
+      : state.provider === 'local'
+        ? folder
+          ? ['in the vault’s folder', 'put it back from the Recycle Bin or Trash, or restore a backup']
+          : ['in this browser', 'restore a backup']
+        : MISSING_FROM[state.provider] || MISSING_FROM.google;
   return `It isn’t ${where} any more, so it can’t be opened. If it was deleted by mistake, ${back}, then try again. Otherwise, remove the file from your vault.`;
 }
 
@@ -504,8 +512,7 @@ export async function moveEntries(folderIds, fileIds, target) {
   }
 }
 
-const trashNote = () =>
-  state.provider === 'microsoft' ? 'The encrypted copies go to your OneDrive recycle bin.' : state.provider === 'local' ? 'They’re deleted from this device for good.' : 'The encrypted copies go to your Google Drive bin.';
+const trashNote = () => (isLocal() ? 'They’re deleted from this device for good.' : `The encrypted copies go to ${cloud(state.provider).yourBin}.`);
 
 export async function deleteEntries(folderIds, fileIds) {
   const going = settled(folderIds, fileIds);
@@ -535,6 +542,7 @@ export async function deleteEntries(folderIds, fileIds) {
   const ids = [...folderIds, ...fileIds];
   setPending(ids, 'deleting');
   const copies = allFiles.map((f) => f.blob);
+  const deletedWords = gone ? 'Removed from your vault' : allFiles.length + allFolders.length === 1 ? 'Deleted' : `Deleted ${allFiles.length + allFolders.length} items`;
   try {
     await ensureDrive();
     // Out of the vault first, with a note of the encrypted copies still to delete: if deleting
@@ -544,10 +552,11 @@ export async function deleteEntries(folderIds, fileIds) {
     setPending(ids, null);
     // The storage is too full to save the delete, and deleting the usual way would free nothing
     // (the bin still counts): asked first, the copies go to the bin now, and the delete finishes
-    // once there's room.
+    // once there's room. In Dropbox (deleted files don't count) it's finished right away.
     if (isFull(err) && allFiles.length && !isLocal()) {
       const outcome = await waitForRoom({ chosen: { folders: folderIds, files: fileIds }, folders: allFolders, list: allFiles, missing: get().missing, moving: (on) => setPending(ids, on ? 'deleting' : null) });
-      if (outcome === 'waiting') clearSelection();
+      if (outcome === 'waiting' || outcome === 'deleted') clearSelection();
+      if (outcome === 'deleted') toast(deletedWords);
       if (outcome !== 'no') return undefined;
     }
     const one = ids.length === 1;
@@ -555,7 +564,7 @@ export async function deleteEntries(folderIds, fileIds) {
   }
   setPending(ids, null);
   clearSelection();
-  toast(gone ? 'Removed from your vault' : allFiles.length + allFolders.length === 1 ? 'Deleted' : `Deleted ${allFiles.length + allFolders.length} items`);
+  toast(deletedWords);
   const left = await deleteCopies(copies);
   if (left.length) toast(`Deleted from Secure Box. ${left.length === 1 ? 'Its encrypted copy' : `${left.length} encrypted copies`} couldn’t be removed yet: Secure Box tries again on the next sync.`, 'error');
 }
@@ -568,29 +577,15 @@ async function deleteCopies(names) {
   // device) is never deleted: it just comes off the list.
   const inUse = copiesInUse(vault());
   const done = names.filter((name) => inUse.has(name));
-  const left = [];
-  // A few at a time, as many as uploads (thousands of files deleted at once don't take hours).
-  const todo = names.filter((n) => !inUse.has(n));
-  let next = 0;
-  const worker = async () => {
-    while (next < todo.length) {
-      const name = todo[next++];
-      try {
-        await backend.trash(name);
-        done.push(name);
-      } catch (err) {
-        // Gone already counts as done.
-        if (err?.status === 404 || err?.code === 'not-found') done.push(name);
-        else {
-          console.warn('Delete: the encrypted copy stayed', name, err);
-          left.push(name);
-        }
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(parallel(), todo.length) }, worker));
+  // As many at a time as uploads (thousands of files deleted at once don't take hours).
+  const left = await trashCopies(
+    backend,
+    names.filter((n) => !inUse.has(n)),
+    { parallel: parallel(), onTrashed: (name) => done.push(name) },
+  );
+  for (const { name, err } of left) console.warn('Delete: the encrypted copy stayed', name, err);
   if (done.length && state.backend === backend) await commit({ op: 'trash-done', names: done }).catch((err) => console.warn('Trash list:', err));
-  return left;
+  return left.map(({ name }) => name);
 }
 
 let retrying = false;
@@ -928,7 +923,7 @@ function failed(task, err) {
     task.status = 'error';
     task.error = uploadError(err);
     task.entry = null; // its copy went (saveBatch): trying again sends it again
-    if (isFull(err) || err?.code === 'folder-limit') stopQueue(err);
+    if (isFull(err) || err?.code === 'folder-limit' || err?.code === 'upload-limit') stopQueue(err);
   }
 }
 
@@ -936,6 +931,7 @@ function failed(task, err) {
 function uploadError(err) {
   if (err?.code === 'quota') return `${shortWhy(err)}. Free up space, then retry.`;
   if (err?.code === 'folder-limit') return 'Google’s limit of 500,000 items in your vault’s folder is reached.';
+  if (err?.code === 'upload-limit') return `${shortWhy(err)}. Retry once Dropbox allows uploads again.`;
   return err?.message || String(err);
 }
 
@@ -947,8 +943,8 @@ function dropCopy(task) {
 }
 
 /**
- * The storage is full (or Google's folder limit is reached): everything still waiting stops,
- * with one message, rather than each failing the same way in turn.
+ * The storage is full (or Google's folder limit, or Dropbox's monthly upload limit, is reached):
+ * everything still waiting stops, with one message, rather than each failing the same way in turn.
  */
 function stopQueue(err) {
   if (stoppedFor) return;
@@ -966,6 +962,7 @@ function stopQueue(err) {
   const page = storagePageFor(err);
   const rest = stopped ? ` The ${stopped === 1 ? 'upload' : `${stopped} uploads`} still waiting ${stopped === 1 ? 'was' : 'were'} stopped too.` : '';
   if (err?.code === 'folder-limit') toast('Couldn’t upload', 'error', { detail: `Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items.${rest}` });
+  else if (err?.code === 'upload-limit') toast('Couldn’t upload', 'error', { detail: `${whyOf(err)}.${rest} Retry once Dropbox allows uploads again.` });
   else toast('Couldn’t upload', 'error', { detail: `${whyOf(err)}.${rest} Free up space, then retry them.`, ...(page ? { button: 'Manage storage', href: page } : {}) });
 }
 
@@ -1016,9 +1013,10 @@ async function uploadOne(task) {
   const { backend } = task;
   // Stored under the file's own id. Offline mid-way, it waits for the connection, paused (so it
   // doesn't keep the vault unlocked), and goes on from where it stopped once it's back.
-  const onWait = (offline) => {
+  // Dropbox waits there for a fresh sign-in too ('signin').
+  const onWait = (waits) => {
     if (task.status === 'cancelled') return;
-    Object.assign(task, offline ? { status: 'paused', pausedFor: 'offline', live: true } : { status: 'uploading', pausedFor: '', live: false });
+    Object.assign(task, waits ? { status: 'paused', pausedFor: waits === 'signin' ? 'signin' : 'offline', live: true } : { status: 'uploading', pausedFor: '', live: false });
     snapSoon();
   };
   const send = await backend.openUpload({ name: id, size: plan.total, signal: task.abort.signal, onWait });
@@ -1124,7 +1122,7 @@ async function saveBatch(items) {
 /**
  * A copy that won't go into the vault goes again. When the storage is full and Google refused
  * the save, it's deleted for good rather than moved to the bin, where it would take up space for
- * 30 days: nothing can depend on it, as the vault never had it.
+ * 30 days: nothing can depend on it, as the vault never had it. (Dropbox doesn't count its bin.)
  */
 function discardCopy(backend, name, err) {
   const gone = err?.code === 'quota' && backend.discard ? backend.discard(name) : backend.trash(name);

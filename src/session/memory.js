@@ -6,12 +6,13 @@
  * storage (sealed with the vault's own key, and naming files only by their random ids). Nothing
  * secret. The demo keeps its own copy, so trying it never changes what the real app opens.
  */
+import { CLOUD_IDS } from '../core/clouds.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { DEMO } from './store.js';
 
 const ns = DEMO ? 'secure-box.demo.' : 'secure-box.';
 const KEYS = {
-  provider: `${ns}provider`, // 'google' | 'microsoft' | 'local'
+  provider: `${ns}provider`, // 'google' | 'microsoft' | 'dropbox' | 'local'
   device: `${ns}deviceVault`, // { kid, where } of this device's vault
   backups: `${ns}deviceBackupAt`, // { kid: time } of the last backup of this device's vault
   lockedAt: `${ns}lockedAt`, // last lock in any window
@@ -20,13 +21,13 @@ const KEYS = {
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
   waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
-  hint: (provider) => `secure-box.loginHint.${provider === 'microsoft' ? 'microsoft' : 'google'}`,
+  hint: (provider) => `secure-box.loginHint.${CLOUD_IDS.includes(provider) ? provider : 'google'}`,
   // Per tab (sessionStorage):
   lockReason: 'secure-box.lockReason',
   silent: 'secure-box.silentSignIn',
 };
 
-const PROVIDERS = ['google', 'microsoft', 'local'];
+const PROVIDERS = [...CLOUD_IDS, 'local'];
 
 function readJson(storage, key, fallback) {
   try {

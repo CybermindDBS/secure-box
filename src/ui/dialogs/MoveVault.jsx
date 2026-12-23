@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { cloud } from '../../core/clouds.js';
 import { bytesText, clearAgain, contentsOf, describeContents, destinations, dropCopies, lookThere, openTheirs, placeOfOpen, reconnect, transfer } from '../../session/migrate.js';
 import { companyName, providerName } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
@@ -9,7 +10,7 @@ import { Icon, Spinner } from '../common/Icon.jsx';
 import { Modal } from './Modal.jsx';
 
 /** Where deleted things go at a place, in words: "the Google Drive bin", or null on this device (deleted for good). */
-const binOf = (provider) => (provider === 'microsoft' ? 'the OneDrive recycle bin' : provider === 'google' ? (DEMO ? 'the demo’s bin' : 'the Google Drive bin') : null);
+const binOf = (provider) => (!provider || provider === 'local' ? null : DEMO ? 'the demo’s bin' : cloud(provider).theBin);
 const nameOf = (provider) => (DEMO && provider === 'google' ? 'the demo vault' : providerName(provider)); // in a sentence
 const titleOf = (provider) => (provider === 'local' ? 'This device' : DEMO ? 'Demo vault' : providerName(provider)); // on its own
 
@@ -32,7 +33,7 @@ function wordsFor(origin, row, dest, moved) {
     const to = dest ? shortPlace(dest) : provider === 'local' ? 'this device' : provider ? nameOf(provider) : '';
     return { twins: false, from: origin.label, fromBin: binOf(origin.provider), to, toBin: binOf(provider), toNew: to, toDrive: to };
   }
-  const bin = provider === 'microsoft' ? 'recycle bin' : 'bin';
+  const bin = cloud(provider).itsBin;
   return {
     twins: true,
     from: moved ? 'the account it came from' : 'this account',
@@ -57,7 +58,8 @@ function originNow() {
   };
 }
 
-function PlaceCard({ icon, label, name, detail, tone }) {
+/** `other`: { label, aria, disabled, onClick } of a small link under the account, to use another one. */
+function PlaceCard({ icon, label, name, detail, tone, other }) {
   return (
     <div className={`move-place${tone ? ` is-${tone}` : ''}`}>
       <span className="move-place-icon" aria-hidden="true">
@@ -71,13 +73,18 @@ function PlaceCard({ icon, label, name, detail, tone }) {
             <WithAddress text={detail} />
           </span>
         ) : null}
+        {other ? (
+          <button type="button" className="link-btn move-place-other" aria-label={other.aria} disabled={other.disabled} onClick={other.onClick}>
+            {other.label}
+          </button>
+        ) : null}
       </span>
     </div>
   );
 }
 
-/** From where to where: the open vault's place, an arrow, the place it's going. */
-function Route({ origin, dest }) {
+/** From where to where: the open vault's place, an arrow, the place it's going (`other`: PlaceCard's, for that one). */
+function Route({ origin, dest, other = null }) {
   const toDetail = dest.provider === 'local' ? (dest.backend.where === 'folder' ? 'A folder on this device' : 'In this browser') : DEMO ? 'Sample data' : dest.auth?.identity.email;
   return (
     <div className="move-route">
@@ -85,7 +92,7 @@ function Route({ origin, dest }) {
       <span className="move-route-arrow" aria-hidden="true">
         <Icon name="chevronRight" size={18} />
       </span>
-      <PlaceCard icon={dest.provider === 'local' ? 'device' : 'cloud'} label="To" name={titleOf(dest.provider)} detail={toDetail} tone="to" />
+      <PlaceCard icon={dest.provider === 'local' ? 'device' : 'cloud'} label="To" name={titleOf(dest.provider)} detail={toDetail} tone="to" other={other} />
     </div>
   );
 }
@@ -333,7 +340,8 @@ export function MoveVaultDialog({ close }) {
   };
   useEffect(() => () => letGoOfMaster(theirs.current), []);
 
-  const look = async (row) => {
+  /** Looks at what's at `row`; `another`: in another account there than the one it just signed in to. */
+  const look = async (row, { another = false } = {}) => {
     holdTheirs(null);
     setPicked(row);
     setPlan(null); // of a place looked at before: the words below name the one looked at now
@@ -341,7 +349,7 @@ export function MoveVaultDialog({ close }) {
     setStep('looking');
     controller.current = new AbortController();
     try {
-      const found = await lookThere(row, { signal: controller.current.signal });
+      const found = await lookThere(row, { signal: controller.current.signal, another });
       if (!found) return setStep('choose');
       setPlan(found);
       setKeep(found.look.kind === 'unreadable' ? 'replace' : 'combine');
@@ -507,7 +515,15 @@ export function MoveVaultDialog({ close }) {
       title = `${verb} your vault to ${words.toNew}`;
       body = (
         <>
-          <Route origin={origin} dest={plan.dest} />
+          <Route
+            origin={origin}
+            dest={plan.dest}
+            other={
+              plan.dest.auth && !words.twins
+                ? { label: 'Use a different account', aria: `Use a different account for ${providerName(plan.dest.provider)}`, disabled: unlocking, onClick: () => look(picked, { another: true }) }
+                : null
+            }
+          />
           <ThereNow plan={plan} words={words} keep={keep} setKeep={setKeep} secret={secret} setSecret={setSecret} secretError={secretError} setSecretError={setSecretError} busy={unlocking} />
           <ModeChoice origin={origin} words={words} mode={mode} setMode={setMode} busy={unlocking} labelled={['same', 'other'].includes(plan.look.kind) && !plan.compare?.earlierCopy} />
           <SizeLine plan={plan} words={words} />
@@ -661,7 +677,7 @@ export function MoveVaultDialog({ close }) {
                 expired
                   ? `The ${company} sign-in${email ? ` for ${email}` : ''} ran out. Sign in again to go on.`
                   : err?.code === 'quota'
-                    ? `${words.toDrive[0].toUpperCase()}${words.toDrive.slice(1)} is full.`
+                    ? `There isn’t enough space left in ${words.toDrive}.`
                     : err?.message || 'Something went wrong.'
               }
             />

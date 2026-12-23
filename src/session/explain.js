@@ -4,6 +4,7 @@
  * core/failure.js and the places' clients). One set of words, so the same failure always reads
  * the same.
  */
+import { CLOUDS } from '../core/clouds.js';
 import { adviceOf, shortWhy, whyOf } from '../core/failure.js';
 import { toast } from './bridge.js';
 import { providerName } from './places.js';
@@ -21,10 +22,7 @@ const WAITING = new Set(['network', 'timeout', 'busy', 'throttled', 'in-use', 'r
 export const waitsOut = (err) => WAITING.has(err?.code) || [408, 429, 502, 503, 504].includes(Number(err?.status));
 
 /** Where each cloud's storage is seen and freed up. */
-export const STORAGE_PAGES = {
-  google: 'https://drive.google.com/drive/quota',
-  microsoft: 'https://onedrive.live.com/?v=managestorage',
-};
+export const STORAGE_PAGES = Object.fromEntries(Object.entries(CLOUDS).map(([id, { storagePage }]) => [id, storagePage]));
 
 /** The cloud's storage page, when it's the way on for `err` (the storage is full); else ''. */
 export const storagePageFor = (err, provider = state.provider) => (err?.code === 'quota' ? STORAGE_PAGES[provider] || '' : '');

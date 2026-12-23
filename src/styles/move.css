@@ -133,6 +133,14 @@
   overflow-wrap: anywhere;
 }
 
+/* Another account there: small, under the one it's instead of, with room for a finger around it. */
+.move-place .move-place-other {
+  justify-self: start;
+  margin: 1px -8px -10px;
+  padding: 4px 8px 10px;
+  font-size: 12px;
+}
+
 @media (max-width: 460px) {
   .move-route {
     grid-template-columns: minmax(0, 1fr);
@@ -140,6 +148,10 @@
 
   .move-route-arrow {
     height: 12px;
+  }
+
+  /* Only the arrow turns. Its row, turned, would lie across the dialog and take its clicks. */
+  .move-route-arrow .icon {
     transform: rotate(90deg);
   }
 }

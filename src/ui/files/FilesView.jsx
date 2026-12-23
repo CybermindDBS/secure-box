@@ -914,20 +914,22 @@ function WaitingNotice() {
       <p>
         <strong>{notice.title}</strong> {notice.text}
       </p>
-      <a
-        className="btn btn-ghost btn-sm"
-        href={notice.href}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(event) => {
-          if (!DEMO) return;
-          event.preventDefault(); // the demo's own bin
-          openBin(notice.href);
-        }}
-      >
-        <span>{notice.button}</span>
-        <Icon name="external" size={14} />
-      </a>
+      {notice.button ? (
+        <a
+          className="btn btn-ghost btn-sm"
+          href={notice.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(event) => {
+            if (!DEMO) return;
+            event.preventDefault(); // the demo's own bin
+            openBin(notice.href);
+          }}
+        >
+          <span>{notice.button}</span>
+          <Icon name="external" size={14} />
+        </a>
+      ) : null}
     </div>
   );
 }

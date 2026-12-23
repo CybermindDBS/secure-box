@@ -212,8 +212,8 @@ async function restoreCopies(backend, backup, say) {
 
 /**
  * Vault tab → This device → Restore a backup: makes this device's vault from a backup, or from a
- * vault's folder downloaded from Google Drive or OneDrive (the way back when Secure Box can't see
- * it there any more).
+ * vault's folder downloaded from Google Drive, OneDrive or Dropbox (the way back when Secure Box
+ * can't see it there any more).
  */
 export async function restoreDeviceFromGate() {
   const files = await pickRestore();
@@ -293,13 +293,15 @@ export async function allowDeviceAgain() {
   await openAccount();
 }
 
+const OTHERS_STAY = 'Your vaults in the cloud aren’t affected.';
+
 /** Recovery or problem card → Delete this vault: for a vault on this device that can't be opened any more. */
 export async function deleteDeviceAtGate() {
   if (!isDevice()) return;
   const backend = state.backend;
   const ok = await confirmDialog({
     title: 'Delete the vault on this device?',
-    message: `This deletes its passwords and files from ${placeOf(backend)} for good, without opening it.${backend.where === 'folder' ? ' Anything else in that folder stays.' : ''} Your Google Drive and OneDrive vaults aren’t affected.`,
+    message: `This deletes its passwords and files from ${placeOf(backend)} for good, without opening it.${backend.where === 'folder' ? ' Anything else in that folder stays.' : ''} ${OTHERS_STAY}`,
     confirmLabel: 'Delete vault',
     danger: true,
   });
@@ -607,7 +609,7 @@ export async function deleteDevice() {
     message: [
       what ? `This deletes its ${what} from ${placeOf(backend)} for good, then locks Secure Box.` : `It’s empty. This deletes it from ${placeOf(backend)}, then locks Secure Box.`,
       backend.where === 'folder' ? 'Anything else in that folder stays.' : what && !memory.backupAt(state.master.kid) ? 'It has never been backed up.' : '',
-      'Your Google Drive and OneDrive vaults aren’t affected.',
+      OTHERS_STAY,
     ].filter(Boolean).join(' '),
     confirmLabel: 'Delete vault',
     danger: true,

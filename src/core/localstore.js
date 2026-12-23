@@ -768,7 +768,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
  * Reads what a vault can be restored from: one or more ZIP files (`files`: a File, or a list).
  *   - A Secure Box backup (⋯ → Back up this vault): backup.json, then the key ring, the vault and
  *     its encrypted copies, exactly as stored.
- *   - A vault's folder as Google Drive or OneDrive download it from their own websites (its
+ *   - A vault's folder as Google Drive, OneDrive or Dropbox download it from their own websites (its
  *     “Secure Box” folder, which Google Drive may split over several ZIP files). A vault is the
  *     same in every place, so that's a whole vault too: the way back when Secure Box can't see
  *     it there any more, for one because it now connects to that cloud as a different app.

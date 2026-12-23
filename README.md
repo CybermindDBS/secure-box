@@ -39,15 +39,15 @@ The details are under [Security model](#security-model).
 - **Every line is open.** The whole app is in this repository, under the GNU AGPL v3. There's no hidden server code, because there is no server.
 - **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
 - **Your data stays in your storage.** A vault lives in your own Google Drive or OneDrive, or only on your device. Google and Microsoft see encrypted files: no names, no contents, no keys.
-- **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to Google's and Microsoft's sign-in and storage.
-- **Tested on every change.** 119 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to the sign-in and storage of the clouds it works with: Google's, Microsoft's and Dropbox's.
+- **Tested on every change.** 189 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
 
 You don't have to take anyone's word for this:
 
-1. **Watch the network.** Open Secure Box, press <kbd>F12</kbd> and open the **Network** tab. Apart from the app's own files, it only talks to Google's or Microsoft's sign-in and storage, and only for the cloud you chose.
+1. **Watch the network.** Open Secure Box, press <kbd>F12</kbd> and open the **Network** tab. Apart from the app's own files, it only talks to the sign-in and storage of the cloud you chose.
 2. **Read the policy.** The same list is in the page's `Content-Security-Policy` header, and your browser enforces it: the page can't load code from, or send requests to, any other address.
 3. **Read the code.** The cryptography is in a few small files: [`crypto.js`](src/core/crypto.js), [`keyring.js`](src/core/keyring.js), [`vault.js`](src/core/vault.js) and [`fileformat.js`](src/core/fileformat.js).
 4. **Run your own copy.** Deploy this repository to your own free Firebase site, with your own Google project. Then you depend on nobody's server but your own ([how](#run-your-own-copy)).
@@ -141,7 +141,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 **Saving from several devices.** A save is made on top of the newest vault, and a change carries only what it changes (a name, a folder, the fields you edited), so another device's edits to the rest stay. Google Drive can't refuse a write that comes second, so after each save Secure Box checks Drive's revision history; if another device saved at the same moment, it saves again on top of that.
 
-**Where a vault finds its files.** The vault names each encrypted file itself and never records a Google Drive or OneDrive file id. Google Drive finds a file by a private tag Secure Box puts on it; OneDrive and this device find it by its name in the `Encrypted files` folder. A vault on this device is encrypted exactly like a cloud vault, and its vault file is sealed with a key of its own purpose (HKDF), so it can never pass for a cloud vault, or the other way round.
+**Where a vault finds its files.** The vault names each encrypted file itself and never records a cloud's own file id. Google Drive finds a file by a private tag Secure Box puts on it; OneDrive, Dropbox and this device find it by its name in the `Encrypted files` folder. A vault on this device is encrypted exactly like a cloud vault, and its vault file is sealed with a key of its own purpose (HKDF), so it can never pass for a cloud vault, or the other way round.
 
 **Streaming without disk.** A service worker, a small background script your browser runs for Secure Box, decrypts each file chunk by chunk as it streams in, using byte ranges so seeking works. Decrypted data is marked `no-store`, and nothing is written to the browser's storage. Only an explicit **Download** saves a file.
 
@@ -185,7 +185,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 - A web page can't overwrite text once it's made, or memory the browser has already freed. Secure Box wipes what it can and lets go of the rest, which the browser reclaims later.
 - A hosted copy runs the code deployed to it. If you'd rather not trust the people hosting it, [run your own copy](#run-your-own-copy) from this repository.
 - Google sign-in uses Google's OpenID Connect *implicit* flow, which needs no Google script in the page. Google still documents it, and its own browser library uses it too. If Google ever retires it, only [`google.js`](src/core/google.js) needs to change.
-- What Secure Box can see in your cloud is tied to its Google Cloud project and Microsoft app registration. If either ever changes, Secure Box brings your vault over from the old one, or takes it back from your cloud's own download ([Recovery](#recovery)).
+- What Secure Box can see in your cloud is tied to the app it connects as: its Google Cloud project, Microsoft app registration or Dropbox app. If one ever changes, Secure Box brings your vault over from the old one, or takes it back from your cloud's own download ([Recovery](#recovery)).
 - OneDrive files are read first through Microsoft Graph's `contentStream`, which is still in beta, then through download links or the `/content` redirect. Those download addresses are allowed by name in the policy, so a new Microsoft download domain needs an update there.
 - No independent security audit yet. To report a problem, see [SECURITY.md](SECURITY.md).
 
@@ -324,13 +324,13 @@ Secure Box is a handful of static files, hosted on **Firebase Hosting**: it's fr
 | Service | Monthly cost |
 |---|---|
 | Firebase Hosting, free Spark plan (about 7 MB of files, most of it PDF.js, which loads only when a PDF needs it) | $0, with 10 GB of storage and 360 MB of downloads a day, and no billing account |
-| Google Drive or OneDrive | Free; uses your normal quota (15 GB on a free Google account, 5 GB on a free Microsoft account) |
-| Google Cloud OAuth client and Drive API, Microsoft app registration | Free |
+| Google Drive, OneDrive or Dropbox | Free; uses your normal quota (15 GB on a free Google account, 5 GB on a free Microsoft account, 2 GB on a free Dropbox account) |
+| Google Cloud OAuth client and Drive API, Microsoft app registration, Dropbox app | Free |
 
-**You need** a Google account (and, to offer OneDrive, a Microsoft account), Windows PowerShell 5.1 or PowerShell 7, and [Node.js](https://nodejs.org/) 22 or later.
+**You need** a Google account (and a Microsoft account to offer OneDrive, a Dropbox account to offer Dropbox), Windows PowerShell 5.1 or PowerShell 7, and [Node.js](https://nodejs.org/) 22 or later.
 
 <details>
-<summary><b>Step by step:</b> Firebase, the Google OAuth client, OneDrive, deploying</summary>
+<summary><b>Step by step:</b> Firebase, the Google OAuth client, OneDrive, Dropbox, deploying</summary>
 
 ### 1. Create a Firebase project
 
@@ -359,14 +359,26 @@ In the [Google Cloud console](https://console.cloud.google.com/):
 
 ### 3. Add OneDrive (optional)
 
-Skip this to offer Google Drive and **This device** only. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **App registrations → New registration**:
+Skip this to leave OneDrive out. In the [Microsoft Entra admin center](https://entra.microsoft.com/), open **App registrations → New registration**:
 
 1. **Name:** for example "Secure Box". **Supported account types:** accounts in any organizational directory *and* personal Microsoft accounts.
 2. **Redirect URI:** choose the **Single-page application** platform and enter `https://<site>.web.app/index.html`. Then, under **Authentication**, add `https://<site>.firebaseapp.com/index.html` and `http://localhost:8080/index.html` to the same platform. It must be *Single-page application*, not *Web*: Secure Box finishes signing in from the browser.
 3. **API permissions → Add a permission → Microsoft Graph → Delegated permissions:** `Files.ReadWrite.AppFolder`. Sign-in also asks for `openid`, `profile`, `email` and `offline_access`, which need no setup.
 4. Copy the **Application (client) ID**.
 
-### 4. Deploy
+### 4. Add Dropbox (optional)
+
+Skip this to leave Dropbox out. In [Dropbox's Developer Console](https://www.dropbox.com/developers/apps), choose **Create app**:
+
+1. **Scoped access**, then **App folder**: Secure Box then has a folder of its own in each person's Dropbox, and can't see anything else.
+2. **Name:** for example "Secure Box". No two Dropbox apps can have the same name, so if it's taken, choose another. Then set **App folder name** to "Secure Box" on the **Settings** tab, before anyone signs in: that's the folder Secure Box tells people to look in.
+3. **Settings → OAuth 2 → Redirect URIs:** `https://<site>.web.app/index.html`, `https://<site>.firebaseapp.com/index.html` and `http://localhost:8080/index.html`. Leave **Allow public clients** on: Secure Box finishes signing in from the browser (PKCE).
+4. **Permissions:** tick `account_info.read`, `files.metadata.read`, `files.content.read` and `files.content.write`, then save. A permission added later takes effect only once each person signs in again.
+5. Copy the **App key** from the **Settings** tab. Secure Box never uses the App secret.
+
+**Who can sign in.** A new app works only with your own Dropbox account, until you choose **Enable additional users** on the **Settings** tab: then up to 500 people can use it. Once 50 have, you have two weeks to get Dropbox's approval (**Apply for production**, on the same tab), or new people can't join until you have it. You can apply sooner, but Dropbox reviews an app only once 50 people use it, unless you give it a reason to look earlier. An approved app can't be renamed.
+
+### 5. Deploy
 
 Install the Firebase CLI and sign in once:
 
@@ -378,7 +390,7 @@ npm install -g firebase-tools
 firebase login
 ```
 
-Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive:
+Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive and `-DropboxAppKey <app-key>` to offer Dropbox:
 
 ```bash
 .\deploy-firebase.ps1 -Project <project-id> -GoogleClientId <client-id>
@@ -386,12 +398,12 @@ Then deploy, adding `-MicrosoftClientId <application-id>` to offer OneDrive:
 
 The script writes `public/assets/config.json`, builds the app from the locked dependencies (`npm ci`, then `npm run build` with its security check), and runs `firebase deploy`, which publishes `dist/` with the security headers from `firebase.json`. It remembers its settings in `deploy.settings.json`, so later deploys are just `.\deploy-firebase.ps1`. If Windows refuses to run scripts, use `powershell -ExecutionPolicy Bypass -File .\deploy-firebase.ps1`, which applies to that one run only.
 
-### 5. Keep the same Google project and Microsoft app
+### 6. Keep the same Google project, Microsoft app and Dropbox app
 
-What Secure Box can see in a cloud depends on the app it connects as. Google Drive shows it only the files its own Google Cloud project made, and OneDrive only its app registration's folder. If either changes, every vault already made looks gone to Secure Box, though nothing is deleted. So:
-- Keep the Google Cloud project and the Microsoft app registration once people have vaults, and give each a second owner. A new OAuth client in the same Google project is fine: Google deletes OAuth clients that go unused for six months, and a new one there sees everything the old one did.
-- If one is deleted by mistake, restore it within 30 days: a Google project or OAuth client from the Cloud console, a Microsoft app registration from **App registrations → Deleted applications**. Vaults then reappear by themselves (Google says a restored client can take a few days to work again).
-- The deploy script refuses a client ID from another Google project, or another Microsoft app registration. To switch on purpose, keep the old one working and run it with `-NewCloudApps`. The old one becomes Secure Box's previous connection: when the new one finds no vault, Secure Box offers **Bring it over**, signs in through the old one too, and copies the vault across exactly as stored. Once everyone's vault is across, run it with `-ForgetPreviousCloudApps`.
+What Secure Box can see in a cloud depends on the app it connects as. Google Drive shows it only the files its own Google Cloud project made, and OneDrive and Dropbox only the folder they gave that app. If one of them changes, every vault already made there looks gone to Secure Box, though nothing is deleted. So:
+- Keep the Google Cloud project, the Microsoft app registration and the Dropbox app once people have vaults, and give the first two a second owner. A new OAuth client in the same Google project is fine: Google deletes OAuth clients that go unused for six months, and a new one there sees everything the old one did.
+- If one is deleted by mistake, restore it within 30 days: a Google project or OAuth client from the Cloud console, a Microsoft app registration from **App registrations → Deleted applications**. Vaults then reappear by themselves (Google says a restored client can take a few days to work again). A deleted Dropbox app has no undo of its own: ask [Dropbox's developer support](https://www.dropbox.com/developers/contact) to bring it back.
+- The deploy script refuses a client ID from another Google project, another Microsoft app registration or another Dropbox app. To switch on purpose, keep the old one working and run it with `-NewCloudApps`. The old one becomes Secure Box's previous connection: when the new one finds no vault, Secure Box offers **Bring it over**, signs in through the old one too, and copies the vault across exactly as stored. Once everyone's vault is across, run it with `-ForgetPreviousCloudApps`.
 - If the old one is gone for good, people can still bring their vault back from their cloud's own download ([Recovery](#recovery)).
 
 </details>
@@ -409,6 +421,9 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 | OneDrive asks you to sign in again | Normal once a day: Microsoft lets apps in a browser renew their access for 24 hours at most. |
 | Microsoft sign-in: "Cross-origin token redemption is permitted only for the 'Single-Page Application' client-type" | Move the redirect URIs to the **Single-page application** platform (step 3), not *Web*. |
 | Microsoft sign-in: "The redirect URI … does not match" | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost. |
+| "Reconnect Dropbox" appears | Normal after 4 hours: one click, and your vault stays unlocked. |
+| Dropbox shows an error about `redirect_uri` | Add the exact address, ending in `/index.html`, for each of web.app, firebaseapp.com and localhost (step 4). |
+| Dropbox says the app has reached its user limit | It's still in development: choose **Enable additional users**, or apply for production (step 4). |
 | A video won't play | The browser doesn't support that codec. Download it, or convert it to MP4 (H.264) or WebM. |
 | `firebase.ps1 cannot be loaded` | PowerShell is blocking npm's script wrapper. Run `firebase.cmd login` instead; the deploy script already uses `firebase.cmd`. |
 | Firebase deploy fails: not signed in, or project not found | Run `firebase login`. Check the project ID under Firebase console → Project settings, and open Hosting → Get started once. |
@@ -419,8 +434,8 @@ What Secure Box can see in a cloud depends on the app it connects as. Google Dri
 <summary><b>Removing Secure Box</b></summary>
 
 1. Take the app offline: run `firebase hosting:disable --project <project-id>`, or delete the Firebase project.
-2. Each person can delete the `Secure Box` folder from their Google Drive, or `Apps/Secure Box` from their OneDrive, and the vault on their device from the ⋯ menu. Export anything you need first.
-3. Remove the app's access at myaccount.google.com → Security → Third-party connections, and for OneDrive at account.live.com/consent/Manage. Delete the Microsoft app registration too, if you made one.
+2. Each person can delete the `Secure Box` folder from their Google Drive, or `Apps/Secure Box` from their OneDrive or Dropbox, and the vault on their device from the ⋯ menu. Export anything you need first.
+3. Remove the app's access at myaccount.google.com → Security → Third-party connections, for OneDrive at account.live.com/consent/Manage, and for Dropbox at dropbox.com/account/connected_apps. Delete the Microsoft app registration and the Dropbox app too, if you made them.
 
 </details>
 
@@ -439,7 +454,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 119 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive and OneDrive), saves that cross on Google Drive, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs 189 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 
@@ -478,8 +493,11 @@ src/
     zip-core.js         streaming ZIP writer (CRC-32, ZIP64) used by the service worker
     stream.js           starts the service worker and builds its file URLs
     trusted.js          the page's one Trusted Types policy (the service worker and workers)
-    backend.js          cloud storage: Google Drive and OneDrive (key ring, vault, encrypted files)
-    google.js, microsoft.js   sign-in, pop-ups, REST calls
+    clouds.js           the clouds a vault can live in, and what each one's storage and bin are called
+    backend.js          cloud storage: Google Drive, OneDrive and Dropbox (key ring, vault, encrypted files)
+    google.js, microsoft.js, dropbox.js, popup.js   sign-in, pop-ups, REST calls
+    failure.js          what went wrong with storage or the connection, in words
+    waiting.js          deletes that wait for room in a full storage
     transfer.js         moving a vault: what a place holds, copying encrypted files, reading back
     retry.js            uploads survive a passing failure: retry, then resume where it got to
     localbox.js         .sbox format: account and password key copies, folder boxes, ZIP reading
@@ -497,12 +515,14 @@ src/
     migrate.js          Move or copy this vault: looking at a place, copying, combining
     bringover.js        a vault brought over from Secure Box's previous connection to a cloud
     gone.js             a vault deleted or moved outside Secure Box while open: the ways back
+    damaged.js          a damaged vault or key ring: earlier versions, backups
+    storage.js, waiting.js   a full storage: warnings, and deletes that finish once there's room
     textedit.js         saving a .txt file edited in the viewer, and what if it changed meanwhile
     files.js            folders, choosing, uploads (parallel, batched), downloads, deletes
     thumbs.js           thumbnails in the Files tab: loaded for what's in view, a few at a time
     tools.js            Encrypt & decrypt: .sbox files and messages, with or without a vault
     passwords.js        items, export and import, master password, Emergency Kit, key ring backup
-    windows.js, nav.js, prefs.js, memory.js, places.js, bridge.js, store.js, io.js, viewer.js
+    windows.js, nav.js, prefs.js, memory.js, places.js, bridge.js, store.js, io.js, viewer.js, explain.js, faults.js
   ui/                   React components: shell, home (the Vault tab), passwords, files, viewer,
                         tools, dialogs (Move or copy among them), common
   workers/              a small worker pool: document parsing, thumbnails, folder and backup packing

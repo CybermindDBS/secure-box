@@ -18,7 +18,7 @@ globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, 
 globalThis.sessionStorage = globalThis.localStorage;
 const { STORAGE_PAGES, failedSentence, failedWords, notSavedText, savesWhenOnline, storagePageFor, tellFailed, waitsOut } = await import('../src/session/explain.js');
 const { noteStorage, roomFor } = await import('../src/session/storage.js');
-const { answer, dialogs, toasts } = await import('../src/session/bridge.js');
+const { answer, dialogs, modalClosed, modalOpened, toast, toasts, waitsBehind } = await import('../src/session/bridge.js');
 const { state } = await import('../src/session/store.js');
 
 const MB = 1024 ** 2;
@@ -412,6 +412,44 @@ test('something that couldn’t be done says what, why, what’s still as it was
   }
 });
 
+test('a full Dropbox says what makes room there, and what being over its limit can cost', async () => {
+  const shown = () => toasts.get().map((t) => [t.message, t.tone, t.detail, t.button, t.href]);
+  const open = (sub, storage) => Object.assign(state, { provider: 'dropbox', identity: { sub }, unlocked: true, backend: { kind: 'cloud', storage: async () => storage } });
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const cant = 'Secure Box can open your vault, but can’t save changes or upload files until you free up';
+    const makesRoom = 'Deleted files don’t count, so deleting some here makes room.';
+    toasts.set([]);
+    open('full', { free: 0, total: 2 * GB, over: 0, bin: 0 });
+    await noteStorage();
+    assert.deepEqual(shown(), [['Your Dropbox is full', 'warn', `${cant} space. ${makesRoom}`, 'Manage storage', 'https://www.dropbox.com/account/plan']]);
+    toasts.set([]);
+    open('over', { free: 0, total: 2 * GB, over: 0.5 * GB, bin: 0 });
+    await noteStorage();
+    assert.deepEqual(shown(), [
+      [
+        'Your Dropbox is over its storage limit',
+        'warn',
+        `${cant} at least ${formatBytes(0.5 * GB)}. ${makesRoom} If it stays over the limit, Dropbox may delete files, those changed longest ago first, after telling you.`,
+        'Manage storage',
+        'https://www.dropbox.com/account/plan',
+      ],
+    ]);
+    // The free plan's 2 GB: a note from 200 MB, not from 1 GB.
+    toasts.set([]);
+    open('some', { free: 300 * MB, total: 2 * GB, over: 0, bin: 0 });
+    await noteStorage();
+    assert.equal(toasts.get().length, 0);
+    open('little', { free: 200 * MB, total: 2 * GB, over: 0, bin: 0 });
+    await noteStorage();
+    assert.deepEqual(shown()[0].slice(0, 3), ['Your Dropbox is almost full', 'warn', `${formatBytes(200 * MB)} left. Saving and uploading stop when it’s full.`]);
+  } finally {
+    mock.timers.reset();
+    toasts.set([]);
+    Object.assign(state, { unlocked: false, backend: null, identity: null, provider: null });
+  }
+});
+
 test('almost full: said once when a cloud vault opens; a OneDrive over its limit says it’s read-only', async () => {
   const open = (provider, sub, storage) => Object.assign(state, { provider, identity: { sub }, unlocked: true, backend: { kind: 'cloud', storage: async () => storage } });
   const shown = () => toasts.get().map((t) => [t.message, t.tone, t.detail, t.button, t.href]);
@@ -465,6 +503,30 @@ test('almost full: said once when a cloud vault opens; a OneDrive over its limit
     toasts.set([]);
     Object.assign(state, { unlocked: false, backend: null, identity: null });
   }
+});
+
+test('a note that stays until pressed never covers a dialog it wasn’t said in: it waits behind it', () => {
+  const [item, question] = [{ name: 'an open item' }, { name: 'a question on top of it' }]; // stand for <dialog>s
+  const behind = (top) => toasts.get().map((t) => waitsBehind(t, top));
+  toasts.set([]);
+  toast('Your Dropbox is full', 'warn', { button: 'Manage storage' });
+  assert.deepEqual(behind(undefined), [false], 'no dialog: it shows');
+  modalOpened(item);
+  assert.deepEqual(behind(item), [true], 'from before the dialog opened');
+  toast('Password copied', 'info', { button: 'Got it' }); // said in the dialog
+  toast('Your Google storage is almost full', 'warn', { button: 'Manage storage', unasked: true });
+  assert.deepEqual(behind(item), [true, false, true], 'what was said in it shows there; what nothing led to waits');
+  modalOpened(question);
+  assert.deepEqual(behind(question), [true, true, true], 'a dialog on top of that one isn’t covered either');
+  modalClosed(question);
+  assert.deepEqual(behind(item), [true, false, true]);
+  modalClosed(item);
+  assert.deepEqual(behind(undefined), [false, false, false], 'all of them are there again once it closed');
+  // Messages that go by themselves show on top of whatever is open.
+  toasts.set([]);
+  toast('Item deleted');
+  assert.equal(waitsBehind(toasts.get()[0], item), false);
+  toasts.set([]);
 });
 
 test('before uploading files that won’t fit, Secure Box asks first', async () => {
@@ -575,4 +637,35 @@ test('the streaming worker tries Google Drive again after a passing failure, and
   });
   await assert.rejects(harmful.encrypted(info(), 0, 4), { status: 403 });
   assert.equal(calls, 1);
+});
+
+test('the streaming worker reads from Dropbox with the token, and tells a missing file from every other refusal', async () => {
+  const link = { url: 'https://content.dropboxapi.com/2/files/download?arg=x', token: 'T', place: 'Dropbox' };
+  const info = () => ({ id: 'F', session: 'app', lock: 0, key: {}, entry: { id: 'E' }, source: 'link', links: [link] });
+  const dropboxSays = (status, error, summary) => json({ error_summary: `${summary}/..`, error }, status);
+  let asked = null;
+  const reads = async (reply, given = info()) => {
+    const worker = await loadWorker(async (url, init) => {
+      asked = { url, ...init.headers };
+      return reply();
+    });
+    // The page: no fresher address, so the bytes are read there next (with its own messages).
+    worker.ask = async () => null;
+    worker.pageBytes = () => 'the page';
+    return worker.linkBytes(given, 0, 4);
+  };
+  assert.equal(await new Response(await reads(() => new Response('bytes', { status: 206 }))).text(), 'bytes');
+  assert.deepEqual(asked, { url: link.url, Range: 'bytes=0-4', Authorization: 'Bearer T' });
+  const missing = dropboxSays(409, { '.tag': 'path', path: { '.tag': 'not_found' } }, 'path/not_found');
+  await assert.rejects(reads(() => missing), { status: 404, message: 'This file’s encrypted copy is missing from your Dropbox.' });
+  // Refused for another reason, busy, or signed out: not missing.
+  for (const refusal of [
+    dropboxSays(409, { '.tag': 'path', path: { '.tag': 'restricted_content' } }, 'path/restricted_content'),
+    dropboxSays(401, { '.tag': 'expired_access_token' }, 'expired_access_token'),
+    dropboxSays(429, { reason: { '.tag': 'too_many_requests' } }, 'too_many_requests'),
+    new Response('oops', { status: 500 }),
+  ]) assert.equal(await reads(() => refusal), 'the page');
+  // OneDrive, as before.
+  const oneDrive = { ...info(), links: [{ url: 'https://x.example/file' }] };
+  await assert.rejects(reads(() => graphSays(404, 'itemNotFound'), oneDrive), { status: 404, message: 'This file’s encrypted copy is missing from your OneDrive.' });
 });

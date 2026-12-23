@@ -7,13 +7,13 @@
   "firebase deploy --only hosting" to publish dist/ with the security
   headers from firebase.json. Settings are remembered in deploy.settings.json.
 
-  IMPORTANT: keep using the SAME Google Cloud project and the SAME Microsoft app registration once
-  people have vaults (both are remembered in deploy.settings.json). Google Drive shows Secure Box
-  only the files its own Google Cloud project made, and OneDrive only its app registration's
-  folder, so switching either hides every vault already made (nothing is deleted). A new OAuth
-  client in the same Google project is fine. This script refuses a switch unless you pass
-  -NewCloudApps. Any Firebase project can host the files; adding Firebase to that same Google
-  Cloud project keeps everything in one place.
+  IMPORTANT: keep using the SAME Google Cloud project, Microsoft app registration and Dropbox app
+  once people have vaults (all are remembered in deploy.settings.json). Google Drive shows Secure
+  Box only the files its own Google Cloud project made, and OneDrive and Dropbox only the folder
+  they gave that app, so switching any of them hides every vault already made there (nothing is
+  deleted). A new OAuth client in the same Google project is fine. This script refuses a switch
+  unless you pass -NewCloudApps. Any Firebase project can host the files; adding Firebase to that
+  same Google Cloud project keeps everything in one place.
 
 .EXAMPLE
   .\deploy-firebase.ps1 -Project my-cloud-project-id -GoogleClientId 1234-abc.apps.googleusercontent.com
@@ -28,10 +28,14 @@
   Adds Microsoft sign-in (OneDrive): the Application (client) ID of your Microsoft app registration.
 
 .EXAMPLE
+  .\deploy-firebase.ps1 -DropboxAppKey a1b2c3d4e5f6g7h
+  Adds Dropbox: the App key of your Dropbox app (never its App secret, which Secure Box doesn't use).
+
+.EXAMPLE
   .\deploy-firebase.ps1 -GoogleClientId 5678-xyz.apps.googleusercontent.com -NewCloudApps
   Switches on purpose to a client in another Google Cloud project (or -MicrosoftClientId to another
-  app registration). Keep the old one working: it becomes Secure Box's previous connection, and
-  Secure Box offers to bring each vault over from it.
+  app registration, or -DropboxAppKey to another Dropbox app). Keep the old one working: it becomes
+  Secure Box's previous connection, and Secure Box offers to bring each vault over from it.
 
 .EXAMPLE
   .\deploy-firebase.ps1 -ForgetPreviousCloudApps
@@ -48,6 +52,7 @@ param(
   [string]$Project,
   [string]$GoogleClientId,
   [string]$MicrosoftClientId,
+  [string]$DropboxAppKey,
   [int]$AutoLockMinutes,
   [int]$SessionHours,
   [string]$AndroidPackage,
@@ -87,6 +92,7 @@ function Select-Setting($Value, [string]$Name, $Default) {
 $Project         = Select-Setting $Project 'FirebaseProject' ''
 $GoogleClientId  = Select-Setting $GoogleClientId 'GoogleClientId' ''
 $MicrosoftClientId = Select-Setting $MicrosoftClientId 'MicrosoftClientId' ''
+$DropboxAppKey   = Select-Setting $DropboxAppKey 'DropboxAppKey' ''
 $AutoLockMinutes = [int](Select-Setting $AutoLockMinutes 'AutoLockMinutes' 10)
 $SessionHours    = [int](Select-Setting $SessionHours 'SessionHours' 8)
 
@@ -100,6 +106,10 @@ if ($GoogleClientId -notmatch '^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$'
 
 if ($MicrosoftClientId -and $MicrosoftClientId -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
   Stop-Deploy 'Pass -MicrosoftClientId with the Application (client) ID of your Microsoft app registration (a GUID).'
+}
+
+if ($DropboxAppKey -and $DropboxAppKey -cnotmatch '^[a-z0-9]{10,40}$') {
+  Stop-Deploy 'Pass -DropboxAppKey with the App key of your Dropbox app (small letters and digits), never its App secret.'
 }
 
 # --- The Android app the site vouches for (/.well-known/assetlinks.json) ----------------------
@@ -121,23 +131,28 @@ foreach ($given in @($AndroidFingerprint | Where-Object { $_ })) {
 }
 if ($fingerprints.Count -and -not $AndroidPackage) { Stop-Deploy 'Pass -AndroidPackage too: the package name of the Android app those keys sign.' }
 
-# --- Guard: the Google project and the Microsoft app decide what Secure Box can see ----------
+# --- Guard: the app Secure Box connects as decides what it can see in a cloud -----------------
 # Google Drive shows Secure Box only the files its own Google Cloud project made (the number a
-# client ID starts with), and OneDrive only its app registration's folder. Switching either hides
-# every vault people already have there, though nothing is deleted. Switching on purpose keeps the
-# old one as Secure Box's previous connection, from which it brings each vault over.
+# client ID starts with), and OneDrive and Dropbox only the folder they gave that app. Switching
+# any of them hides every vault people already have there, though nothing is deleted. Switching on
+# purpose keeps the old one as Secure Box's previous connection, from which it brings each vault over.
 function Get-ProjectNumber([string]$Id) { return ($Id -split '-')[0] }
 $oldGoogle = if ($saved.Contains('GoogleClientId')) { [string]$saved['GoogleClientId'] } else { '' }
 $oldMicrosoft = if ($saved.Contains('MicrosoftClientId')) { [string]$saved['MicrosoftClientId'] } else { '' }
+$oldDropbox = if ($saved.Contains('DropboxAppKey')) { [string]$saved['DropboxAppKey'] } else { '' }
 $googleSwitch = [bool]($oldGoogle -and ((Get-ProjectNumber $oldGoogle) -ne (Get-ProjectNumber $GoogleClientId)))
 $microsoftSwitch = [bool]($oldMicrosoft -and $MicrosoftClientId -and ($oldMicrosoft -ne $MicrosoftClientId))
-if (($googleSwitch -or $microsoftSwitch) -and -not $NewCloudApps) {
+$dropboxSwitch = [bool]($oldDropbox -and $DropboxAppKey -and ($oldDropbox -ne $DropboxAppKey))
+if (($googleSwitch -or $microsoftSwitch -or $dropboxSwitch) -and -not $NewCloudApps) {
   $why = @()
   if ($googleSwitch) {
     $why += "-GoogleClientId is in another Google Cloud project ($(Get-ProjectNumber $GoogleClientId)) than the one this site uses ($(Get-ProjectNumber $oldGoogle)).`n       Google Drive shows Secure Box only the files its own project made."
   }
   if ($microsoftSwitch) {
     $why += "-MicrosoftClientId is another Microsoft app registration than the one this site uses ($oldMicrosoft).`n       OneDrive gives each app registration a folder of its own."
+  }
+  if ($dropboxSwitch) {
+    $why += "-DropboxAppKey is another Dropbox app than the one this site uses ($oldDropbox).`n       Dropbox gives each app a folder of its own."
   }
   Stop-Deploy (($why -join "`n       ") +
     "`n       Every vault people already have there would look gone to Secure Box, though nothing is deleted." +
@@ -147,9 +162,11 @@ if (($googleSwitch -or $microsoftSwitch) -and -not $NewCloudApps) {
 }
 if ($googleSwitch) { $saved['PreviousGoogleClientId'] = $oldGoogle }
 if ($microsoftSwitch) { $saved['PreviousMicrosoftClientId'] = $oldMicrosoft }
+if ($dropboxSwitch) { $saved['PreviousDropboxAppKey'] = $oldDropbox }
 if ($ForgetPreviousCloudApps) {
   $saved.Remove('PreviousGoogleClientId')
   $saved.Remove('PreviousMicrosoftClientId')
+  $saved.Remove('PreviousDropboxAppKey')
 }
 
 $firebase = Get-Command firebase.cmd -ErrorAction SilentlyContinue
@@ -164,6 +181,7 @@ if (-not $firebase) {
 $saved['FirebaseProject'] = $Project
 $saved['GoogleClientId'] = $GoogleClientId
 if ($MicrosoftClientId) { $saved['MicrosoftClientId'] = $MicrosoftClientId }
+if ($DropboxAppKey) { $saved['DropboxAppKey'] = $DropboxAppKey }
 $saved['AutoLockMinutes'] = $AutoLockMinutes
 $saved['SessionHours'] = $SessionHours
 if ($AndroidPackage) { $saved['AndroidPackage'] = $AndroidPackage }
@@ -173,9 +191,11 @@ if ($fingerprints.Count) { $saved['AndroidFingerprints'] = @($fingerprints) }
 Write-Step 'Writing public/assets/config.json'
 $config = [ordered]@{ googleClientId = $GoogleClientId }
 if ($MicrosoftClientId) { $config['microsoftClientId'] = $MicrosoftClientId }
+if ($DropboxAppKey) { $config['dropboxAppKey'] = $DropboxAppKey }
 # Secure Box's previous connections, while vaults are brought over from them (see the guard above).
 if ($saved.Contains('PreviousGoogleClientId') -and $saved['PreviousGoogleClientId']) { $config['previousGoogleClientId'] = [string]$saved['PreviousGoogleClientId'] }
 if ($saved.Contains('PreviousMicrosoftClientId') -and $saved['PreviousMicrosoftClientId']) { $config['previousMicrosoftClientId'] = [string]$saved['PreviousMicrosoftClientId'] }
+if ($saved.Contains('PreviousDropboxAppKey') -and $saved['PreviousDropboxAppKey']) { $config['previousDropboxAppKey'] = [string]$saved['PreviousDropboxAppKey'] }
 $config['autoLockMinutes'] = $AutoLockMinutes
 $config['sessionHours'] = $SessionHours
 [System.IO.File]::WriteAllText($ConfigPath, ($config | ConvertTo-Json) + "`n", $Utf8NoBom)
@@ -260,7 +280,13 @@ Write-Host "    Authorized redirect URIs:       https://$Site.web.app/index.html
 Write-Host '    (If the console asks you to add the domain to the authorized domains list first, add'
 Write-Host "     $Site.web.app and $Site.firebaseapp.com under Google Auth Platform > Branding.)"
 Write-Host ''
-Write-Host '  Your data stays where it is: in each person''s Google Drive or OneDrive, or on their device.'
+if ($DropboxAppKey) {
+  Write-Host '  And these to your Dropbox app (dropbox.com/developers/apps > your app > Settings):'
+  Write-Host "    App key:                        $DropboxAppKey"
+  Write-Host "    Redirect URIs:                  https://$Site.web.app/index.html   and   https://$Site.firebaseapp.com/index.html"
+  Write-Host ''
+}
+Write-Host '  Your data stays where it is: in each person''s own cloud, or on their device.'
 Write-Host '  Use one address consistently: each address keeps its own settings and device vault in the browser.'
 Write-Host ''
 

@@ -81,9 +81,10 @@ export async function bringOver() {
     const arrived = await state.backend.listBlobs();
     const lost = new Set(missing.map((m) => m.blob));
     if (items.some((item) => !lost.has(item.blob) && arrived.get(item.blob)?.size !== item.bytes)) throw new Error('Not every encrypted file arrived whole.');
-    // The old copy stays, under a name of its own on Google Drive (OneDrive gives each app its own folder anyway).
+    // The old copy stays, under a name of its own on Google Drive (OneDrive and Dropbox give each
+    // app its own folder anyway).
     await old.renameFolder?.(OLD_COPY_NAME).catch(() => {});
-    const kept = provider === 'google' ? `The old copy stays in your Google Drive as “${OLD_COPY_NAME}” until you delete it.` : 'The old copy stays in your OneDrive until you delete it.';
+    const kept = `The old copy stays in your ${providerName(provider)}${old.renameFolder ? ` as “${OLD_COPY_NAME}”` : ''} until you delete it.`;
     const holes = missing.length ? ` ${missing.length === 1 ? 'One encrypted file' : `${missing.length} encrypted files`} couldn’t be read there, so ${missing.length === 1 ? 'it shows' : 'they show'} as missing.` : '';
     toast(`Your vault is here now. ${kept}${holes}`, holes ? 'error' : 'info');
     return openAccount();

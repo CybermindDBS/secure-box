@@ -209,6 +209,56 @@ test('the note at the top of Files while something waits, with the way to the bi
   });
 });
 
+test('Dropbox: deleted files don’t count there, so a delete only waits while the storage is still over', () => {
+  const page = 'https://www.dropbox.com/account/plan';
+  const one = { names: ['Evening clip.webm'], oneFile: true, files: 1 };
+  const waiting = 'Waiting to finish deleting “Evening clip.webm”.';
+  const moved = 'Secure Box moved it to “Deleted files” in your Dropbox';
+  const keep = 'To keep the file instead, restore it from “Deleted files”.';
+  assert.deepEqual(noticeWords('dropbox', one, { bytes: 1.2 * GB, storage: { free: 0, over: 3.4 * GB, bin: 0 } }), {
+    title: waiting,
+    text: `${moved}, which frees its space. But your Dropbox is still 3.4${NB}GB over its limit, so your vault can’t be saved yet. Free up at least that much, and Secure Box finishes by itself. ${keep}`,
+    button: 'Manage storage',
+    href: page,
+  });
+  assert.deepEqual(noticeWords('dropbox', one, { bytes: 1, storage: { free: 0, over: 0, bin: 0 }, refused: true }), {
+    title: waiting,
+    text: `${moved}, which frees its space. But your Dropbox is still full, so your vault can’t be saved yet. Free up space, and Secure Box finishes by itself. ${keep}`,
+    button: 'Manage storage',
+    href: page,
+  });
+  // There's room, and the save failed another way: it says so, with nothing to press.
+  assert.deepEqual(noticeWords('dropbox', one, { bytes: 1, storage: { free: 5 * GB, over: 0, bin: 0 } }), {
+    title: waiting,
+    text: `${moved}. Your vault couldn’t be saved without it yet, so Secure Box tries again by itself. ${keep}`,
+    button: '',
+    href: '',
+  });
+  const folder = noticeWords('dropbox', { names: ['Photos'], oneFile: false, files: 12 }, { refused: true });
+  assert.match(folder.text, /^Secure Box moved its 12 files to “Deleted files” in your Dropbox, which frees their space\./);
+  assert.match(folder.text, /To keep the files instead, restore them from “Deleted files”\.$/);
+  // Only files whose copy was missing: about making room, and what makes it.
+  assert.deepEqual(noticeWords('dropbox', { names: ['Old scan.pdf'], oneFile: true, files: 0 }), {
+    title: 'Waiting to finish removing “Old scan.pdf” from your vault.',
+    text: 'Your Dropbox is full, so Secure Box can’t save your vault yet. Free up space, and Secure Box finishes by itself. Deleted files don’t count, so deleting some here makes room.',
+    button: 'Manage storage',
+    href: page,
+  });
+  assert.deepEqual(askWords('dropbox', { names: ['Old scan.pdf'], oneFile: true, moving: 0 }), {
+    title: 'Your Dropbox is full',
+    message: 'So Secure Box can’t take “Old scan.pdf” off your vault yet.',
+    steps: ['You free up space. Deleted files don’t count, so deleting some here makes room.', 'Secure Box then finishes taking it off your vault by itself.'],
+    confirmLabel: 'Remove when there’s room',
+  });
+  assert.equal(pillWords('dropbox', 'bin'), 'In “Deleted files”');
+  assert.deepEqual(waitingItemWords('dropbox', 'bin', 'a.txt'), {
+    title: '“a.txt” is in “Deleted files” in your Dropbox',
+    detail: 'It’s deleted from your vault once there’s room to save it. To keep it instead, restore it from there.',
+  });
+  assert.equal(waitingItemWords('dropbox', 'missing', 'a.txt').detail, 'Secure Box takes it off your vault once there’s room in your Dropbox.');
+  assert.equal(backWords('dropbox', ['a.txt']), '“a.txt” is back from “Deleted files”, so it stays in your vault');
+});
+
 test('a waiting card’s label, what a click on it says, and what’s said when a check finds something', () => {
   assert.equal(pillWords('google', 'bin'), 'In the bin');
   assert.equal(pillWords('microsoft', 'bin'), 'In the recycle bin');

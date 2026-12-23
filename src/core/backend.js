@@ -1,5 +1,6 @@
 /**
- * Storage backend: everything lives in the signed-in person's own Google Drive.
+ * Storage backends: everything lives in the signed-in person's own cloud, laid out the same in
+ * each. In Google Drive:
  *
  *   My Drive / Secure Box /
  *     Secure Box Key Ring.json     master key, encrypted with the master password + Emergency Kit
@@ -7,14 +8,30 @@
  *     Encrypted files /            one encrypted copy per file, named by a random id
  *
  * Items are found by app-private properties (google.js, TAG), so renaming or moving them in
- * Drive is harmless.
+ * Drive is harmless. OneDrive and Dropbox give Secure Box a folder of its own instead.
  */
+import { Dropbox, DropboxError, createRoom } from './dropbox.js';
 import { Drive, GoogleError, TAG } from './google.js';
-import { KEYRING_FILE_NAME } from './keyring.js';
+import { KEYRING_FILE_NAME, parseKeyring } from './keyring.js';
 import { MicrosoftError, OneDrive } from './microsoft.js';
 import { FILES_FOLDER, VAULT_FILE_NAME, isBlobName, movedNote } from './vault.js';
 
 export { VAULT_FILE_NAME };
+
+/** Whether `text` is the key ring of the vault `kid`. */
+function isKeyringOf(text, kid) {
+  try {
+    return parseKeyring(text).kid === kid;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * When the access token of `auth` runs out. One the cloud has refused already (`client.refused`: the
+ * account took back Secure Box's access, say) has run out, so Reconnect is offered.
+ */
+const runsOut = (client, auth) => (client.refused && client.refused === auth.accessToken ? 0 : auth.expiresAt);
 
 /** Runs `run` while holding the browser-wide lock `name`: this site's windows take turns. */
 const withLock = (name, run) => (globalThis.navigator?.locks ? navigator.locks.request(name, run) : run());
@@ -23,8 +40,8 @@ const withLock = (name, run) => (globalThis.navigator?.locks ? navigator.locks.r
  * Where each encrypted copy is. The clouds address files by ids of their own, which the vault
  * never records: it names each copy, so a vault is the same in every place. Each name is looked
  * up here once and remembered for the session: all of them in one listing when the vault loads
- * (a request per 1,000 copies on Google Drive, per 200 on OneDrive), and a copy stored since
- * (by another device) on its own.
+ * (a request per 1,000 copies on Google Drive, per 200 on OneDrive, per 2,000 on Dropbox), and a
+ * copy stored since (by another device) on its own.
  *   listAll()      -> Map name -> { id, size }
  *   findOne(name)  -> { id, size }, or null if there's none
  *   missing()      -> the error for a copy that isn't there
@@ -121,6 +138,31 @@ export function createCopies({ listAll, findOne, missing }) {
 }
 
 /**
+ * Deletes the encrypted copies `names` at `backend` the way it does many best: all together where
+ * it can (Dropbox), else `parallel` at a time. `onTrashed(name)` hears of each one that went (one
+ * gone already counts). Resolves with the ones that stayed: [{ name, err }].
+ */
+export async function trashCopies(backend, names, { parallel = 3, onTrashed = () => {} } = {}) {
+  if (backend.trashMany) return backend.trashMany(names, onTrashed);
+  const stayed = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < names.length) {
+      const name = names[next++];
+      try {
+        await backend.trash(name);
+        onTrashed(name);
+      } catch (err) {
+        if (err?.code === 'not-found' || err?.status === 404) onTrashed(name);
+        else stayed.push({ name, err });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(parallel, names.length) }, worker));
+  return stayed;
+}
+
+/**
  * OneDrive: everything lives in Secure Box's own folder, which OneDrive shows as
  * "Apps/Secure Box" (Secure Box can't see anything else):
  *   Secure Box Key Ring.json, Secure Box Vault.json, Encrypted files/<random id>
@@ -148,7 +190,7 @@ export function createOneDriveBackend(auth) {
     get identity() {
       return auth.identity;
     },
-    tokenExpiresAt: () => auth.expiresAt,
+    tokenExpiresAt: () => runsOut(od, auth),
     // The streaming worker fetches files itself, in one request each (as with Google Drive), from
     // these addresses. Where it can't, it asks this page for the bytes.
     describe: async (entry, { fresh = false } = {}) => {
@@ -221,11 +263,17 @@ export function createOneDriveBackend(auth) {
       if (!vault) throw new MicrosoftError('gone', 'Secure Box still can’t find your vault in your OneDrive.');
     },
 
-    /** Saves an open vault again after it was deleted: its key ring and vault, from what's open. */
+    /**
+     * Saves an open vault again after it was deleted: its key ring and vault, from what's open. Its
+     * own key ring, if only the vault's file went, is written over; with another vault's there, or
+     * a vault (saved again by another device), nothing is: a MicrosoftError 'exists'.
+     */
     async recreate({ keyringText, vaultText, kid }) {
-      Object.assign(ids, { files: null, keyring: null, vault: null });
+      const { keyring } = await this.load();
       copies.reset();
-      return this.create({ keyringText, vaultText, kid });
+      if (!isKeyringOf(keyring, kid)) ids.keyring = null;
+      await this.putKeyring(keyringText);
+      return this.createVault(vaultText);
     },
 
     /** The encrypted copies stored here: name -> { size }. */
@@ -281,6 +329,178 @@ export function createOneDriveBackend(auth) {
   };
 }
 
+const DROPBOX_KEYRING = `/${KEYRING_FILE_NAME}`;
+const DROPBOX_VAULT = `/${VAULT_FILE_NAME}`;
+const DROPBOX_FILES = `/${FILES_FOLDER}`;
+
+/**
+ * Dropbox: everything lives in Secure Box's own folder, which Dropbox shows as "Apps/Secure Box"
+ * (Secure Box can't see anything else), each file by its path there:
+ *   Secure Box Key Ring.json, Secure Box Vault.json, Encrypted files/<random id>
+ * The vault is only ever replaced if it's still the version this device last read. What's deleted
+ * goes to Dropbox's "Deleted files", which doesn't count toward the storage.
+ */
+export function createDropboxBackend(auth) {
+  const dropbox = new Dropbox(() => auth.accessToken);
+  const room = createRoom(() => dropbox.storage());
+  let note = ''; // the version of a note that the vault moved away from here (vault.js, movedNote), if that's what's there
+  const missing = () => new DropboxError('not-found', 'This file’s encrypted copy is missing from your Dropbox.', 404);
+  const gone = (message = 'Your vault was deleted from Dropbox.') => new DropboxError('gone', message, 404);
+  const copies = createCopies({
+    listAll: async () => new Map([...(await dropbox.listFolder(DROPBOX_FILES))].map(([name, size]) => [name, { id: `${DROPBOX_FILES}/${name}`, size }])),
+    findOne: (name) => dropbox.fileAt(`${DROPBOX_FILES}/${name}`),
+    missing,
+  });
+  // A copy's place is its name, so reading or deleting one needs no lookup first.
+  const pathOf = (name) => `${DROPBOX_FILES}/${copies.checked(name)}`;
+  const readCopy = (name, start, end) =>
+    dropbox.readRange(pathOf(name), start, end).catch((err) => {
+      throw err?.code === 'not-found' ? missing() : err;
+    });
+
+  return {
+    kind: 'cloud',
+    provider: 'dropbox',
+    get identity() {
+      return auth.identity;
+    },
+    tokenExpiresAt: () => runsOut(dropbox, auth),
+    // The streaming worker fetches files itself, in one request each (as with Google Drive).
+    describe: async (entry) => ({ source: 'link', links: [dropbox.streamSource(pathOf(entry.blob))] }),
+
+    async load() {
+      const [keyring, vault] = await Promise.all([dropbox.readText(DROPBOX_KEYRING), dropbox.readText(DROPBOX_VAULT)]);
+      if (vault) copies.reload();
+      note = vault && movedNote(vault.text) ? vault.rev : '';
+      return { keyring: keyring?.text || null, vault };
+    },
+
+    async create({ keyringText, vaultText }) {
+      await dropbox.writeText(DROPBOX_KEYRING, keyringText);
+      return this.createVault(vaultText);
+    },
+
+    async createVault(vaultText) {
+      // A note that a vault moved away from here: a new vault takes its place.
+      const rev = await dropbox.writeText(DROPBOX_VAULT, vaultText, { over: note });
+      note = '';
+      return rev;
+    },
+
+    saveKeyring: async (text) => void (await dropbox.writeText(DROPBOX_KEYRING, text, { over: 'any' })),
+    /** Saves the key ring, making its file if this place has none yet (a vault found without one). */
+    putKeyring: async (text) => void (await dropbox.writeText(DROPBOX_KEYRING, text, { over: 'any' })),
+    freeSpace: async () => (await dropbox.storage()).free,
+    storage: () => dropbox.storage(),
+
+    async vaultRevision() {
+      const found = await dropbox.fileAt(DROPBOX_VAULT);
+      if (!found) throw gone();
+      return found.rev;
+    },
+    writeVault: (text, rev) => dropbox.writeText(DROPBOX_VAULT, text, { over: rev || 'any' }),
+
+    /**
+     * Earlier versions of the vault's file ('vault') or the key ring's ('keyring'), newest first,
+     * without the current one: [{ id, at }]. Dropbox keeps a file's versions for 30 days, or
+     * longer on some plans (damaged.js).
+     */
+    versions: (which) => dropbox.versions(which === 'vault' ? DROPBOX_VAULT : DROPBOX_KEYRING),
+    readVersion: (which, id) => dropbox.readVersion(id),
+
+    async readVault() {
+      const vault = await dropbox.readText(DROPBOX_VAULT); // Dropbox says which version it sent
+      if (!vault) throw gone();
+      return vault;
+    },
+
+    /** Looks for the vault again (it may have been restored from "Deleted files"). */
+    async findAgain() {
+      const { vault } = await this.load();
+      if (!vault) throw gone('Secure Box still can’t find your vault in your Dropbox.');
+    },
+
+    /** Saves an open vault again after it was deleted, as in OneDrive: over its own key ring only. */
+    async recreate({ keyringText, vaultText, kid }) {
+      const { keyring } = await this.load();
+      copies.reset();
+      note = '';
+      await dropbox.writeText(DROPBOX_KEYRING, keyringText, { over: isKeyringOf(keyring, kid) ? 'any' : '' });
+      return this.createVault(vaultText);
+    },
+
+    /** The encrypted copies stored here: name -> { size }. */
+    listBlobs: () => copies.list(),
+    absent: (names, options) => copies.absent(names, options),
+
+    /** Deletes the whole vault (its key ring, vault and encrypted files) to Dropbox's "Deleted files". */
+    async removeAll() {
+      await dropbox.remove(DROPBOX_VAULT);
+      await dropbox.remove(DROPBOX_KEYRING);
+      await dropbox.removeFolder(DROPBOX_FILES);
+      note = '';
+      copies.reset();
+    },
+
+    /**
+     * After the vault moved away (migrate.js): it becomes `noteText`, a note of where it went, and
+     * its key ring and encrypted files go to Dropbox's "Deleted files".
+     */
+    async retire(noteText) {
+      note = await dropbox.writeText(DROPBOX_VAULT, noteText, { over: 'any' });
+      await dropbox.remove(DROPBOX_KEYRING);
+      await dropbox.removeFolder(DROPBOX_FILES);
+      copies.reset();
+    },
+
+    /**
+     * Stores a new encrypted copy under `name`: returns send(piece, offset, total) for the piece
+     * writer. One that doesn't fit isn't sent: Dropbox would only say so at the very end.
+     */
+    async openUpload({ name, size, signal, onWait }) {
+      const path = pathOf(name);
+      const done = await room.take(size);
+      const upload = dropbox.startUpload({ path, signal, onWait });
+      const send = async (piece, offset, total) => {
+        try {
+          const id = await upload(piece, offset, total);
+          if (id) done(true);
+          return id;
+        } catch (err) {
+          done(false);
+          throw err;
+        }
+      };
+      const abort = async () => {
+        done(false);
+        await upload.abort();
+      };
+      return copies.track(name, Object.assign(send, { pieceSize: upload.pieceSize, abort }));
+    },
+
+    /** Deletes an encrypted copy to "Deleted files" (one that's gone already counts as deleted). */
+    async trash(name) {
+      await dropbox.remove(pathOf(name));
+      copies.forget(name);
+    },
+
+    /**
+     * Deletes many encrypted copies in as few requests as Dropbox needs. `onTrashed(name)` hears of
+     * each one that went. Resolves with the ones that stayed: [{ name, err }].
+     */
+    async trashMany(names, onTrashed = () => {}) {
+      const nameOf = new Map(names.map((name) => [pathOf(name), name]));
+      const stayed = await dropbox.removeMany([...nameOf.keys()], (path) => {
+        copies.forget(nameOf.get(path));
+        onTrashed(nameOf.get(path));
+      });
+      return stayed.map(({ path, err }) => ({ name: nameOf.get(path), err }));
+    },
+    readRange: async (name, start, end) => (await readCopy(name, start, end)).body,
+    readBytes: async (name, start, end) => (await readCopy(name, start, end)).arrayBuffer(),
+  };
+}
+
 export function createCloudBackend(auth) {
   const drive = new Drive(() => auth.accessToken);
   const ids = { root: null, files: null, keyring: null, vault: null, note: false }; // note: the vault moved away from here
@@ -311,7 +531,7 @@ export function createCloudBackend(auth) {
     get identity() {
       return auth.identity;
     },
-    tokenExpiresAt: () => auth.expiresAt,
+    tokenExpiresAt: () => runsOut(drive, auth),
     // The streaming worker fetches the file from Drive itself, by Drive's id for it.
     describe: async (entry) => ({ source: 'drive', token: auth.accessToken, id: await copies.locate(entry.blob) }),
 
@@ -449,11 +669,22 @@ export function createCloudBackend(auth) {
       if (!vault) throw new GoogleError('gone', 'Secure Box still can’t find your vault in your Google Drive.');
     },
 
-    /** Saves an open vault again after it was deleted for good: a new Secure Box folder, key ring and vault. */
+    /**
+     * Saves an open vault again after it was deleted for good: beside its own key ring, if only the
+     * vault's file went, else in a new Secure Box folder with its key ring. Nothing of another
+     * vault in the same Drive is touched. One saved again by another device: a GoogleError 'exists'.
+     */
     async recreate({ keyringText, vaultText, kid }) {
-      Object.assign(ids, { root: null, files: null, keyring: null, vault: null });
+      const parts = await drive.findParts();
+      const own = (kind) => parts.find((f) => f.kind === kind && f.kid === kid);
+      if (own('vault')) throw new GoogleError('exists', 'Your vault is in your Google Drive again.', 409);
+      const inside = (part, kind) => parts.find((f) => f.kind === kind && part?.parents?.includes(f.id));
+      const root = inside(own('keyring'), 'root');
+      const files = root && parts.find((f) => f.kind === 'files' && f.parents?.includes(root.id));
+      Object.assign(ids, { root: root?.id || null, files: files?.id || null, keyring: own('keyring')?.id || null, vault: null, note: false });
       copies.reset();
-      return this.create({ keyringText, vaultText, kid });
+      await this.putKeyring(keyringText, kid);
+      return this.createVault(vaultText, kid);
     },
 
     /** The encrypted copies stored here: name -> { size }. */

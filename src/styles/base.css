@@ -1125,6 +1125,10 @@ a.menu-item {
   margin-bottom: 0;
 }
 
+.dialog-sm .panel-text + .panel-text {
+  margin-top: 10px;
+}
+
 .dialog-foot {
   display: flex;
   justify-content: flex-end;

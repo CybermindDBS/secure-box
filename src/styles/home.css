@@ -59,6 +59,12 @@
   color: var(--danger);
 }
 
+.home-message .link-btn {
+  margin: 2px -4px 0;
+  color: inherit;
+  text-decoration-color: currentColor;
+}
+
 .home-note {
   margin: 14px 2px 0;
   color: var(--text-3);

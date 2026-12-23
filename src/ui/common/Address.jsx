@@ -1,5 +1,5 @@
 /**
- * Words that may have an email address in them ("Signed in · you@example.com"). The address stays
+ * Words that may have email addresses in them ("Signed in · you@example.com"). An address stays
  * in one piece when a line has room for it, and breaks before its @ when none has: never mid-word.
  */
 export function WithAddress({ text }) {
@@ -13,7 +13,7 @@ export function WithAddress({ text }) {
         <wbr />
         {domain}
       </span>
-      {after}
+      <WithAddress text={after} />
     </>
   );
 }
