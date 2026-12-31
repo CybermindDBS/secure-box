@@ -379,6 +379,7 @@ test('a lock while a video’s end is still on its way: that stops too, and noth
   await assert.rejects(async () => {
     while (!(await reader.read()).done);
   });
+  for (let i = 0; i < 100 && (await box.busy()).streams; i++) await pause(5); // the end is let go of a moment after the start
   assert.deepEqual(await box.busy(), { downloads: 0, windows: 0, streams: 0 });
   assert.equal((await box.read(film, 0)).status, 403);
 });

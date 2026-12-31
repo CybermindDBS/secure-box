@@ -488,6 +488,7 @@ test('deleting many files: what’s gone already is noted now and then, and no c
   clock.mock.restore();
   assert.deepEqual(asked.toSorted(), many.map((f) => f.blob).sort(), 'each just once');
   assert.ok(listed.at(-1) < 12 && listed.at(-1) > 0, `some were off the list before the last one went: ${listed}`);
+  for (let i = 0; i < 100 && (await cloud.there()).trash.length; i++) await pause(5); // the last note may still be on its way
   assert.deepEqual((await cloud.there()).trash, []);
   assert.deepEqual(titles(state.vault), ['Theirs']);
 });
