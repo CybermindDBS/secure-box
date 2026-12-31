@@ -8,7 +8,7 @@
  * and kept in this page's memory while the vault is open, so a folder opened again shows its
  * thumbnails at once. Opening another vault forgets them, and locking reloads the page.
  */
-import { fileUrl } from '../core/stream.js';
+import { askWorker, fileUrl } from '../core/stream.js';
 
 const AT_ONCE = 32; // thumbnails loading at the same time: a computer screen of them in one go
 const KEEP = 600; // thumbnails kept that aren't on screen (a few MB)
@@ -81,6 +81,11 @@ export function holdThumb(entry) {
   };
 }
 
+/** Encrypted copies (a Set of their names) that were missing are back: their thumbnails are asked for again, not a minute later. */
+export function copiesBack(names) {
+  for (const key of [...failedAt.keys()]) if (names.has(key.slice(key.indexOf(':') + 1))) failedAt.delete(key);
+}
+
 /** Forgets every thumbnail (another vault opened). */
 export function forgetThumbs() {
   generation++;
@@ -110,7 +115,7 @@ async function load(key, job) {
   const began = performance.now();
   let url = null;
   try {
-    const res = await fetch(fileUrl(job.entry.id, { thumb: true }));
+    const res = await askWorker(fileUrl(job.entry.id, { thumb: true }));
     if (!res.ok) throw new Error(`No thumbnail (${res.status}).`);
     const blob = await res.blob();
     if (at === generation) {

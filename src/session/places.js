@@ -3,11 +3,11 @@
  * name them: the same words on the Vault tab, in the vault switcher and in every message.
  */
 import { createCloudBackend, createDropboxBackend, createOneDriveBackend } from '../core/backend.js';
-import { CLOUD_IDS, cloud } from '../core/clouds.js';
+import { CLOUD_IDS, cloud, folderOf } from '../core/clouds.js';
 import { localSupport } from '../core/localstore.js';
 import { BROWSER_VAULT } from '../experiments.js';
 import { VaultCipher } from '../core/vault.js';
-import { deviceChoice, lastProvider, noteDropboxEnded, readHint } from './memory.js';
+import { deviceChoice, hadAnyCloudVault, lastProvider, noteDropboxEnded, readHint } from './memory.js';
 import { DEMO, state } from './store.js';
 
 export const PROVIDERS = [...CLOUD_IDS, 'local'];
@@ -32,6 +32,9 @@ export const readyClouds = () => CLOUD_IDS.filter(cloudReady);
 export const currentProvider = () => state.provider || lastProvider() || 'google';
 export const providerName = (provider = currentProvider()) => (provider === 'local' ? 'This device' : cloud(provider).name);
 export const companyName = (provider = currentProvider()) => cloud(provider).company;
+/** You signed in to `provider`, but didn't allow Secure Box to use it: what to do. (Google has a box to tick for it.) */
+export const notAllowed = (provider) =>
+  `Secure Box needs access to ${providerName(provider)}. Try again, and ${provider === 'google' ? 'tick the Google Drive permission' : 'allow it'} when ${companyName(provider)} asks.`;
 export const isDevice = () => state.backend?.kind === 'local';
 /** Where what's deleted at `provider` can be restored from. */
 export const binOf = (provider) => (provider === 'local' ? 'the Recycle Bin (the Trash on a Mac)' : cloud(provider).theBin);
@@ -81,7 +84,7 @@ export const yourVault = (provider) => `your ${placeOfVault(provider)}`;
  */
 export function startOverWords(provider, then) {
   const { name, ownFolder } = cloud(provider);
-  return ownFolder ? `To start over, delete what’s in “Apps/${ownFolder}” in your ${name}, then ${then}.` : `To start over, move the “Secure Box” folder in your ${name} to the bin, then ${then}.`;
+  return ownFolder ? `To start over, delete what’s in “Apps/${folderOf(provider)}” in your ${name}, then ${then}.` : `To start over, move the “Secure Box” folder in your ${name} to the bin, then ${then}.`;
 }
 
 const BACKENDS = { google: createCloudBackend, microsoft: createOneDriveBackend, dropbox: createDropboxBackend };
@@ -137,13 +140,17 @@ export function knownVaultsElsewhere(here) {
   return known;
 }
 
+/** Whether this browser has signed in to a cloud for Secure Box, or opened a vault, before. */
+const beenHere = () => Boolean(deviceChoice() || hadAnyCloudVault() || readyClouds().some((provider) => readHint(provider)));
+
 /**
  * What the Vault tab says about each place before you choose it: what this browser knows
  * (the account it signed in with, a vault here), or how you'd start. The place used last is
- * marked by `last`; `account`: the cloud account this browser signed in with, if any.
+ * marked by `last` (not one whose very first sign-in was given up: nothing was used yet);
+ * `account`: the cloud account this browser signed in with, if any.
  */
 export function placeRows() {
-  const last = lastProvider();
+  const last = beenHere() ? lastProvider() : null;
   const support = localSupport();
   const rows = [];
   if (DEMO) {
@@ -167,7 +174,7 @@ export function placeRows() {
     provider: 'local',
     name: 'This device',
     sub: deviceUnavailable()
-      ? 'Not available in this browser'
+      ? 'Needs Chrome or Edge on a computer, or Chrome on Android'
       : device
         ? 'Your vault is here'
         : BROWSER_VAULT && support.browser && support.ios && !support.standalone

@@ -4,7 +4,7 @@
  * core/failure.js and the places' clients). One set of words, so the same failure always reads
  * the same.
  */
-import { CLOUDS, cloud } from '../core/clouds.js';
+import { CLOUDS, cloud, folderOf } from '../core/clouds.js';
 import { adviceOf, shortWhy, whyOf } from '../core/failure.js';
 import { toast } from './bridge.js';
 import { providerName } from './places.js';
@@ -70,14 +70,20 @@ export function reconnectWords(provider, early = false, { open = true } = {}) {
 
 /** Whether `text`, what a cloud's client or the streaming worker said, is that its access is over. */
 export const saysAccessEnded = (text) => /\baccess has ended\b/.test(text);
+/** … or that a file's encrypted copy is missing. */
+export const saysMissing = (text) => /\bencrypted copy\b.*\bmissing\b/.test(text);
 
 // ---------------------------------------------------------------------------
 // A vault that isn't in its cloud any more, though this browser knows it there
 // ---------------------------------------------------------------------------
-export const VAULT_IN_BIN = {
-  title: 'Your vault is in the bin',
-  text: 'The Secure Box folder in your Google Drive was moved to the bin. Take it out to open your vault: everything in it comes back as it was.',
-};
+export const VAULT_IN_BIN = 'Your vault is in the bin';
+
+/** `savedLast`: when there's more than one in the bin, the date of the one that would come out. */
+export function vaultInBinText(savedLast, orNew) {
+  const at = new Date(savedLast || NaN);
+  const which = Number.isNaN(at.getTime()) ? '' : ` There’s more than one in there: this takes out the one changed last, on ${at.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}.`;
+  return `Your vault was moved to the bin in your Google Drive. Take it out to open it: everything in it comes back as it was.${which} ${orNew} The old one then stays in the bin, where Google Drive keeps it for 30 days.`;
+}
 
 /**
  * What happened to it, and the way back if there's one. `listed`: the cloud's bin still has it
@@ -85,8 +91,8 @@ export const VAULT_IN_BIN = {
  */
 export function missingVaultText(provider, listed, then) {
   const { name, ownFolder, theBin, itsBin } = cloud(provider);
-  if (!ownFolder) return `Secure Box can’t find its folder in your ${name}, not even in the bin, so it was deleted for good.`;
-  const its = `Secure Box’s folder there (Apps › ${ownFolder}) has no vault in it`;
+  if (!ownFolder) return 'Secure Box can’t find it there, not even in the bin, so it was deleted for good.';
+  const its = `Secure Box’s folder there (Apps › ${folderOf(provider)}) has no vault in it`;
   return listed
     ? `${its}. If your vault was deleted by mistake, restore it from ${theBin}, then ${then}.`
     : `${its}, and ${itsBin} doesn’t list one. That happens when the whole folder was deleted: ${name}’s support may still be able to bring it back.`;
@@ -121,6 +127,7 @@ export function failedWords(action, err, still = '') {
   if (err?.code === 'cancelled') return { title: `Couldn’t ${action}`, detail: `${providerName()} is disconnected. Reconnect, then try again.`, page: '' };
   if (err?.code === 'expired') return { title: `Couldn’t ${action}`, detail: `${providerName()} access has ended${still ? `, so ${still}` : ''}. Reconnect, then try again.`, page: '' };
   const advice = adviceOf(err);
+  if (err?.code === 'wrong-key') still = ''; // another vault is there now (cloud.js placeTaken)
   const detail = `${shortWhy(err)}${still ? `, so ${still}` : ''}.${advice ? ` ${capital(advice)}.` : ''}`;
   return { title: `Couldn’t ${action}`, detail, page: storagePageFor(err) };
 }

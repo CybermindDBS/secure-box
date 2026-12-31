@@ -8,6 +8,7 @@ import { createKeyring } from '../src/core/keyring.js';
 import { Drive } from '../src/core/google.js';
 import { OneDrive } from '../src/core/microsoft.js';
 import { VaultCipher, emptyVault, makeFileEntry, makeFolder, vaultIndex } from '../src/core/vault.js';
+import './like-chrome.mjs';
 import {
   BIN_PAGES,
   MOVED,

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ROOT_NAME } from '../../session/files.js';
 import { state } from '../../session/store.js';
+import { vaultIndex } from '../../core/vault.js';
 import { registerDialog } from '../dialogs/DialogHost.jsx';
 import { Modal } from '../dialogs/Modal.jsx';
 import { Icon } from '../common/Icon.jsx';
@@ -64,12 +65,13 @@ function MoveDialog({ id, props, close }) {
   const [choice, setChoice] = useState(props.from ?? null);
   const rows = useMemo(() => {
     const out = [];
+    const { foldersIn } = vaultIndex(state.vault);
     const add = (folder, depth) => {
       const fid = folder ? folder.id : null;
       const blocked = Boolean(folder && exclude.has(folder.id));
       out.push({ id: fid, name: folder ? folder.name : ROOT_NAME, depth, blocked });
       if (blocked) return;
-      for (const child of state.vault.folders.filter((f) => f.parent === fid).sort((a, b) => collator.compare(a.name, b.name))) add(child, depth + 1);
+      for (const child of [...foldersIn(fid)].sort((a, b) => collator.compare(a.name, b.name))) add(child, depth + 1);
     };
     add(null, 0);
     return out;

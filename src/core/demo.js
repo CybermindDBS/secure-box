@@ -321,6 +321,10 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
       await pause(250);
       return { keyring: keyringText, vault: current ? { ...current } : null };
     },
+    async readKeyring() {
+      await pause(120);
+      return keyringText;
+    },
     async create({ keyringText: text, vaultText }) {
       keyringText = text;
       return save(vaultText);
@@ -349,8 +353,9 @@ export async function createDemoBackend({ empty = false, photos = 0 } = {}) {
     },
     vaultRevision: async () => current.rev,
     readVault: async () => ({ ...current }),
-    async writeVault(text) {
+    async writeVault(text, rev) {
       await pause(150);
+      if (rev && rev !== current.rev) throw Object.assign(new Error('The vault changed on another device.'), { code: 'conflict' });
       return save(text);
     },
     async readRevision(rev) {

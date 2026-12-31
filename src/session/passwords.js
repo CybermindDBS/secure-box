@@ -5,19 +5,21 @@
 import { wipe } from '../core/crypto.js';
 import { DEMO_PASSWORD } from '../core/demo.js';
 import { MAX_CSV_BYTES, openExport, readExport, sealExport } from '../core/exportbox.js';
-import { KeyringError, passwordProblem, serializeKeyring, trustedRevision, unlockWithPassword, withNewPassword, withNewRecovery } from '../core/keyring.js';
+import { bytesIn } from '../core/failure.js';
+import { KeyringError, passwordProblem, serializeKeyring, unlockWithPassword, withNewPassword, withNewRecovery } from '../core/keyring.js';
 import { BOX_EXTENSION, boxAccess } from '../core/localbox.js';
-import { applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
+import { loadPart } from '../core/parts.js';
+import { ONE_TIME_KEY, applyChange, hostnameOf, itemsFromCsv, itemsToCsv, makeItem } from '../core/vault.js';
 import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, connected, describeSaveError, notSavedWords } from './cloud.js';
+import { checkVault, commit, connected, describeSaveError, inTurn, notSavedWords } from './cloud.js';
 import { notSavedText, savesWhenOnline, storagePageFor, tellFailed } from './explain.js';
 import { copyAndTell, downloadFile, pickFile } from './io.js';
 import * as memory from './memory.js';
 import { pushNav } from './nav.js';
-import { PROVIDERS, cloudReady, providerName } from './places.js';
-import { DEMO, publish, sessionKeys, state } from './store.js';
+import { cloudReady, isDevice, providerName, PROVIDERS } from './places.js';
+import { DEMO, pause, publish, sessionKeys, state } from './store.js';
 import { channel } from './windows.js';
-import { freshenOpenKeyring, spreadKeyring } from './vaults.js';
+import { freshenOpenKeyring, keepKeyring, placesInReach, spreadKeyring } from './vaults.js';
 import { doing } from './work.js';
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
@@ -181,6 +183,12 @@ export function saveItem(values, shown = null) {
   const saved = shown && state.drafts.has(shown.id) ? state.drafts.get(shown.id).saved : shown;
   // An edit sends only the fields that changed, so another device's edits to the rest stay.
   const fields = saved && Object.fromEntries(FIELDS.filter((key) => item[key] !== saved[key]).map((key) => [key, item[key]]));
+  // Nothing changed (or it was changed back before it was saved): there's nothing to save.
+  if (saved && !Object.keys(fields).length && !state.pending.get(item.id)) {
+    if (state.drafts.has(item.id)) setDraft(item.id, null);
+    selectItem(item.id);
+    return '';
+  }
   setDraft(item.id, { item, saved, change: saved ? { op: 'item-update', item, fields } : { op: 'put', item }, error: '' });
   state.revealed = new Set();
   selectItem(item.id);
@@ -274,10 +282,13 @@ export async function leaveUnsavedItems() {
   return true;
 }
 
+/** What a delete does, as a question's text: `they` are what's deleted. */
+const removedWords = (they) => `${they} will be removed from your vault${isDevice() ? '' : ' on every device'}.`;
+
 export async function deleteItem(item) {
   // Never saved: the vault has nothing to delete, only the draft here to let go.
   if (!isInVault(item.id)) return discardItem(item.id);
-  const ok = await confirmDialog({ title: `Delete “${item.title}”?`, message: 'It will be removed from your vault on every device.', confirmLabel: 'Delete', danger: true });
+  const ok = await confirmDialog({ title: `Delete “${item.title}”?`, message: removedWords('It'), confirmLabel: 'Delete', danger: true });
   if (!ok || state.pending.get(item.id)) return;
   setPending(item.id, 'deleting');
   await track(
@@ -303,7 +314,7 @@ export async function deleteChosen() {
   const ids = chosenIds();
   if (!ids.length || ids.some((id) => state.pending.get(id))) return;
   if (ids.length === 1) return deleteItem(itemById(ids[0]));
-  const ok = await confirmDialog({ title: `Delete ${ids.length} items?`, message: 'They will be removed from your vault on every device.', confirmLabel: 'Delete', danger: true });
+  const ok = await confirmDialog({ title: `Delete ${ids.length} items?`, message: removedWords('They'), confirmLabel: 'Delete', danger: true });
   if (!ok) return;
   // Ones never saved have nothing in the vault to delete: they're let go here.
   for (const id of ids) if (!isInVault(id)) forget(id);
@@ -419,7 +430,7 @@ export async function importPasswords() {
       if (!items) return; // the master password dialog was closed
     } else {
       if (file.size > MAX_CSV_BYTES) throw new Error('That file is too big to be a CSV of passwords.');
-      items = await doing('import', async () => itemsFromCsv(await file.text()));
+      items = await doing('import', () => itemsInCsv(file));
     }
   } catch (err) {
     toast(err.message, 'error');
@@ -428,11 +439,14 @@ export async function importPasswords() {
   const added = applyChange(state.vault, { op: 'import', items }).items.length - state.vault.items.length;
   if (!added) return toast('Everything in that file is already in your vault.');
   const plural = added === 1 ? '' : 's';
+  const they = added === 1 ? 'It' : 'They';
+  const withKeys = exported ? 0 : items.filter((it) => it.notes.includes(ONE_TIME_KEY)).length;
+  const keys = !withKeys ? '' : ` ${withKeys === 1 ? 'One item has' : `${withKeys} items have`} a key for one-time codes: Secure Box keeps it in the notes, but doesn’t make the codes.`;
   const ok = await confirmDialog({
     title: `Import ${added} item${plural}?`,
     message: exported
-      ? `From “${file.name}”. They will be added to your vault, encrypted.`
-      : `From “${file.name}”. They will be encrypted and added to your vault. Delete the CSV afterwards — it is not encrypted.`,
+      ? `From “${file.name}”. ${they} will be added to your vault, encrypted.`
+      : `From “${file.name}”. ${they} will be encrypted and added to your vault.${keys} Delete the CSV afterwards — it is not encrypted.`,
     confirmLabel: 'Import',
   });
   if (!ok) return;
@@ -443,6 +457,15 @@ export async function importPasswords() {
   } catch (err) {
     tellFailed(`import ${added === 1 ? 'the item' : `the ${added} items`}`, err, 'nothing was imported');
   }
+}
+
+/** The items in `file`, a CSV: in any encoding a spreadsheet or an older password manager writes. */
+async function itemsInCsv(file) {
+  const { decodeText } = await loadPart(() => import('../core/readers.js'));
+  const text = decodeText(await bytesIn(file));
+  // A picture, a PDF or an Excel file: no text has these characters.
+  if (/\0/.test(text)) throw new Error(`“${file.name}” isn’t a CSV or .sbox file. Export your passwords as a CSV from your old password manager, then choose that file.`);
+  return itemsFromCsv(text);
 }
 
 /** The exported passwords in `file`, or null when it's something else and no .sbox file (a CSV, say). */
@@ -474,53 +497,102 @@ export const openExportWith = (file, box, password) => doing('import', () => ope
 // ===========================================================================
 const joinNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 
+/** The vaults in these places, in words: "your OneDrive vault", "your Google Drive and Dropbox vaults and the one on this device". */
+function vaultsIn(places) {
+  const clouds = places.filter((p) => p !== 'local').map(providerName);
+  if (!clouds.length) return 'your vault on this device';
+  return `your ${joinNames(clouds)} ${clouds.length === 1 ? 'vault' : 'vaults'}${places.includes('local') ? ' and the one on this device' : ''}`;
+}
+
+const asStart = (text) => `${text[0].toUpperCase()}${text.slice(1)}`;
+
 /**
- * Which vaults a change to the open key ring reaches (#19): every vault that shares it, and a
- * word about the ones with a key ring of their own.
+ * Which vaults a change to the open key ring is for (#19): the ones that share it. Those it can't
+ * reach now (not opened since this window was unlocked, though this browser remembers whose key
+ * they had, or their access is over) take it once you switch to them, as both are open then. And a
+ * word about the ones with a key ring of their own. `kit`: it's a new Emergency Kit.
  */
-export function keyringScope() {
-  const kid = state.master?.kid;
-  const shared = PROVIDERS.filter((p) => state.kids[p] === kid).map((p) => (p === 'local' ? 'this device’s' : providerName(p)));
-  const own = PROVIDERS.filter((p) => state.kids[p] && state.kids[p] !== kid).map((p) => (p === 'local' ? 'This device’s' : providerName(p)));
-  let text = `It changes for your ${joinNames(shared)} ${shared.length === 1 ? 'vault' : 'vaults'}`;
-  const others = PROVIDERS.filter((p) => !state.kids[p] && (p === 'local' ? memory.deviceChoice() : cloudReady(p) && memory.readHint(p))).map((p) => (p === 'local' ? 'this device’s' : providerName(p)));
-  if (others.length) text += `, and your ${joinNames(others)} ${others.length === 1 ? 'vault gets' : 'vaults get'} it when you next open ${others.length === 1 ? 'it' : 'them'} here`;
-  text += '.';
-  if (own.length) text += ` ${joinNames(own)} ${own.length === 1 ? 'vault has' : 'vaults have'} a master password of its own and ${own.length === 1 ? 'isn’t' : 'aren’t'} changed.`;
+export async function keyringScope({ kit = false } = {}) {
+  const { kid } = state.master;
+  const kidIn = (p) => state.kids[p] || (p === 'local' ? memory.deviceChoice()?.kid : cloudReady(p) && memory.cloudVaultKid(p, memory.readHint(p)));
+  const now = await placesInReach();
+  const later = PROVIDERS.filter((p) => kidIn(p) === kid && !now.includes(p));
+  const own = PROVIDERS.filter((p) => kidIn(p) && kidIn(p) !== kid);
+  let text = `${kit ? 'The new one is' : 'It changes'} for ${vaultsIn(now)}.`;
+  if (later.length) {
+    const one = later.length === 1;
+    text += ` ${asStart(vaultsIn(later))} ${one ? 'keeps' : 'keep'} the previous one until you switch to ${one ? 'it' : 'them'}: do that before you lock Secure Box.`;
+  }
+  if (own.length) {
+    const one = own.length === 1;
+    const what = kit ? (one ? 'an Emergency Kit of its own' : 'Emergency Kits of their own') : one ? 'a master password of its own' : 'master passwords of their own';
+    text += ` ${asStart(vaultsIn(own))} ${one ? 'has' : 'have'} ${what}, which ${one ? 'stays as it is' : 'stay as they are'}.`;
+  }
   return text;
 }
 
-/** After a key ring change here: the other Secure Box windows read it too. */
-const announceKeyring = (kid) => channel?.postMessage({ type: 'keyring-changed', kid });
+/**
+ * The change just made to the open key ring goes to the other vaults of this session that share
+ * it: this device's, and the clouds signed in. Resolves with the places that couldn't take it (a
+ * cloud that can't be reached, say). One that doesn't answer isn't waited for longer than a while.
+ */
+async function passOn() {
+  const { kid } = state.master;
+  const settled = new Set();
+  await Promise.race([spreadKeyring(state.backend, settled), pause(15_000)]);
+  if (state.master?.kid !== kid) return []; // locked, or another vault is open by now
+  return PROVIDERS.filter((p) => p !== state.provider && state.kids[p] === kid && !settled.has(p));
+}
+
+/** The vaults in the places `left` (passOn) still open with the previous `what`: which, and how they get the new one. */
+function tellLeft(left, what) {
+  if (!left.length) return;
+  const one = left.length === 1;
+  toast(`${asStart(vaultsIn(left))} still ${one ? 'has' : 'have'} the previous ${what}`, 'warn', {
+    detail: `Secure Box couldn’t reach ${one ? 'it' : 'them'} just now. Switch to ${one ? 'it' : 'them'} before you lock, and ${one ? 'it takes' : 'they take'} the new one.`,
+    button: 'Got it',
+  });
+}
 
 /**
- * Changes the open key ring where the vault is kept: `make(doc, options)` resolves with the change
- * ({ doc, … }), made on top of the newest copy, so it never undoes one made in another window or
- * device. Resolves with what `make` did.
+ * Changes the open key ring where the vault is kept: `make(doc, master, options)` resolves with the
+ * change ({ doc, … }), made on top of the newest copy, so it never undoes one made in another
+ * window or device. It stays this vault's, also when another one is opened before it's done, and
+ * is only made if the vault is still there (checkVault): the key ring goes where it went. The other
+ * windows hear of it. Resolves with what `make` did.
  */
-const changeKeyring = (make) =>
+const changeKeyring = (make, { passwordChanged = false } = {}) =>
   connected(async () => {
-    const made = await make(await freshenOpenKeyring(), { after: memory.keyringMemory(state.master.kid)?.revision || 0 });
-    await state.backend.saveKeyring(serializeKeyring(made.doc));
+    const { master, backend } = state;
+    const newest = freshenOpenKeyring({ toWrite: true });
+    newest.catch(() => {}); // what the check says comes first
+    await inTurn(checkVault);
+    const made = await make(await newest, master, { after: memory.keyringMemory(master.kid)?.revision || 0 });
+    await backend.putKeyring(serializeKeyring(made.doc), master.kid); // made again, if its file was deleted
+    keepKeyring(made.doc, master, { passwordChanged });
+    channel?.postMessage({ type: 'keyring-changed', kid: master.kid });
     return made;
   });
 
-/** The Change master password dialog: resolves '' when changed, or what went wrong. */
+/** Opens the Change master password dialog. */
+export const askNewPassword = async () => ask('changePassword', { scope: await keyringScope() });
+
+/** That dialog's Change password: resolves '' when changed, or what went wrong. */
 export async function changePassword({ current, next, confirm }) {
   const problem = passwordProblem(next, confirm);
   if (!current) return 'Enter your current master password.';
   if (problem) return problem;
   try {
-    const { doc: changed } = await changeKeyring(async (doc, options) => {
-      wipe((await unlockWithPassword(doc, current)).key); // only a check: the open vault has the key
-      return { doc: await withNewPassword(doc, state.master, next, options) };
-    });
-    state.keyringDoc = changed;
-    state.masters.set(state.master.kid, { master: state.master, keyringDoc: changed });
-    memory.rememberKeyring(state.master.kid, trustedRevision(changed), { passwordChanged: true });
-    announceKeyring(state.master.kid);
-    await spreadKeyring(state.backend); // this device's vault and the clouds signed in now
+    await changeKeyring(
+      async (doc, master, options) => {
+        wipe((await unlockWithPassword(doc, current)).key); // only a check: the open vault has the key
+        return { doc: await withNewPassword(doc, master, next, options) };
+      },
+      { passwordChanged: true },
+    );
+    const left = await passOn();
     toast('Master password changed');
+    tellLeft(left, 'master password');
     return '';
   } catch (err) {
     if (err instanceof KeyringError) return 'Your current master password is not correct.';
@@ -532,19 +604,17 @@ export async function changePassword({ current, next, confirm }) {
 export async function newEmergencyKit() {
   const ok = await confirmDialog({
     title: 'Make a new Emergency Kit?',
-    message: `Your current Emergency Kit stops working. ${keyringScope()} Save the new one offline: never in your cloud drive or email.`,
+    message: `Your current Emergency Kit stops working. ${await keyringScope({ kit: true })} Save the new one offline: never in your cloud drive or email.`,
     confirmLabel: 'Make new kit',
   });
   if (!ok) return;
   try {
-    const { doc: changed, recovery } = await changeKeyring((doc, options) => withNewRecovery(doc, state.master, options));
-    state.keyringDoc = changed;
-    state.masters.set(state.master.kid, { master: state.master, keyringDoc: changed });
-    memory.rememberKeyring(state.master.kid, trustedRevision(changed));
-    announceKeyring(state.master.kid);
-    await ask('kit', { recovery, email: state.identity?.email || '', fresh: true });
-    spreadKeyring(state.backend).catch((err) => console.warn('Key ring update:', err));
+    const email = state.identity?.email || '';
+    const { recovery } = await changeKeyring(withNewRecovery);
+    const passing = passOn(); // while you save it
+    await ask('kit', { recovery, email, fresh: true });
     toast('New Emergency Kit ready: the old one no longer works');
+    tellLeft(await passing, 'Emergency Kit');
   } catch (err) {
     tellFailed('make a new Emergency Kit', err, 'your current one still works');
   }

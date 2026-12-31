@@ -22,6 +22,7 @@
 import './stream-core.js';
 import './zip-core.js';
 import { decryptAesGcm, deriveAesKey, encryptAesGcm, fromBase64Url, fromUtf8, importHkdfKey, importPasswordKey, randomBytes, toBase64Url, utf8, wipe } from './crypto.js';
+import { bytesIn, reading } from './failure.js';
 import { encryptFile, layout } from './fileformat.js';
 
 const S = globalThis.UniboxStream;
@@ -123,7 +124,7 @@ export async function zipFolder(items, { onProgress, signal } = {}) {
     const reader = it.file.stream().getReader();
     for (;;) {
       signal?.throwIfAborted();
-      const { value, done: end } = await reader.read();
+      const { value, done: end } = await reading(it.file, () => reader.read());
       if (end) break;
       crc = Z.crc32(crc, value);
       done += value.length;
@@ -150,22 +151,23 @@ export async function zipFolder(items, { onProgress, signal } = {}) {
 export async function readBox(blob) {
   const notBox = () => new BoxError('not-box', 'This isn’t a Secure Box .sbox file.');
   if (blob.size < PREFIX_BYTES) throw notBox();
-  const prefix = new Uint8Array(await blob.slice(0, PREFIX_BYTES).arrayBuffer());
+  const prefix = await bytesIn(blob, 0, PREFIX_BYTES);
   const magic = String.fromCharCode(...prefix.subarray(0, 8));
   if (magic !== MAGIC) {
-    if (/^SBOXLCL[2-9]$/.test(magic)) throw new BoxError('newer', 'This .sbox file needs a newer version of Secure Box.');
+    if (/^SBOXLCL[2-9]$/.test(magic)) throw new BoxError('newer', 'This .sbox file needs a newer version of Secure Box: reload this page to get it.');
     throw notBox();
   }
   const length = new DataView(prefix.buffer).getUint32(8);
   if (!length || length > MAX_HEADER || PREFIX_BYTES + length > blob.size) throw damaged();
+  const text = await bytesIn(blob, PREFIX_BYTES, PREFIX_BYTES + length);
   let header;
   try {
-    header = JSON.parse(fromUtf8(new Uint8Array(await blob.slice(PREFIX_BYTES, PREFIX_BYTES + length).arrayBuffer())));
+    header = JSON.parse(fromUtf8(text));
   } catch {
     throw damaged();
   }
   if (header?.format !== 'secure-box-local') throw notBox();
-  if (header.version !== 1) throw new BoxError('newer', 'This .sbox file needs a newer version of Secure Box.');
+  if (header.version !== 1) throw new BoxError('newer', 'This .sbox file needs a newer version of Secure Box: reload this page to get it.');
   const valid =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(header.id) &&
     KINDS.includes(header.kind) &&
@@ -217,7 +219,7 @@ export async function unlockBox(box, { master = null, password = '' } = {}) {
     if (failure === 'damaged') throw damaged();
     if (failure === 'wrong-password') throw new BoxError('wrong-password', exported ? 'That isn’t the master password it was exported with.' : 'That sharing password doesn’t open this file.');
     if (access.password) throw new BoxError('needs-password', exported ? 'It opens with the master password it was exported with.' : 'This file needs its sharing password.');
-    throw new BoxError('other-account', 'This file was encrypted with a different Secure Box account.');
+    throw new BoxError('other-account', 'This file was encrypted with a different Secure Box vault.');
   }
   let meta;
   try {
@@ -239,7 +241,7 @@ export async function unlockBox(box, { master = null, password = '' } = {}) {
  */
 export async function openContent(blob, box, unlocked) {
   const { payloadStart } = box;
-  const head = new Uint8Array(await blob.slice(payloadStart, payloadStart + S.HEADER).arrayBuffer());
+  const head = await bytesIn(blob, payloadStart, payloadStart + S.HEADER);
   if (head.length !== S.HEADER) throw damaged();
   const chunk = new DataView(head.buffer).getUint32(8);
   if (chunk < 4096 || chunk > 64 * 1024 * 1024) throw damaged();
@@ -257,7 +259,7 @@ export async function openContent(blob, box, unlocked) {
 
   async function chunks(first, last) {
     const sp = S.span(plan, first * plan.chunk, Math.min(plan.padded, (last + 1) * plan.chunk) - 1);
-    const sealed = new Uint8Array(await blob.slice(payloadStart + sp.start, payloadStart + sp.end + 1).arrayBuffer());
+    const sealed = await bytesIn(blob, payloadStart + sp.start, payloadStart + sp.end + 1);
     const out = [];
     let at = 0;
     for (let i = first; i <= last; i++) {
@@ -354,7 +356,8 @@ export async function zipEntries(content) {
     const extraLength = v.getUint16(at + 30, true);
     const commentLength = v.getUint16(at + 32, true);
     let offset = v.getUint32(at + 42, true);
-    const path = decoder.decode(cd.subarray(at + 46, at + 46 + nameLength));
+    // Windows PowerShell's Compress-Archive writes “Secure Box\Encrypted files\…”, not slashes.
+    const path = decoder.decode(cd.subarray(at + 46, at + 46 + nameLength)).replaceAll('\\', '/');
     for (let e = at + 46 + nameLength, end = e + extraLength; e + 4 <= end; ) {
       const id = v.getUint16(e, true);
       const fieldLength = v.getUint16(e + 2, true);

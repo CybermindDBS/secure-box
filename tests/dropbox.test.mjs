@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mock, test } from 'node:test';
+import './like-chrome.mjs';
 import {
   DROPBOX_FULL,
   DROPBOX_PIECE,
@@ -124,9 +125,15 @@ test('back from Dropbox: the code in the address becomes a sign-in, and leaves t
     assert.equal(dropboxUnanswered(), false);
     assert.equal(kept.size, 0);
 
-    // Asked which account: whichever it is, it was chosen.
+    // Asked which account: whichever it is, it was chosen. The access is handed over at once
+    // (vaults.js reads the vault with it), before Dropbox has said what the account is called.
     await signIn(dropbox, { prompt: 'select_account' });
-    assert.equal((await takeDropboxRedirect('app')).chosen, true);
+    const early = [];
+    const whole = await takeDropboxRedirect('app', { onAccess: (given) => early.push(given, { ...given.identity }) });
+    assert.equal(whole.chosen, true);
+    assert.equal(early[0], whole, 'the same sign-in, completed later');
+    assert.deepEqual(early[1], { sub: 'dbid:AAAyou', email: '' });
+    assert.equal(whole.identity.email, 'you@example.com');
 
     // A permission left out: Secure Box asks for it (as with the other clouds).
     dropbox.scope = 'account_info.read files.metadata.read files.content.read';
@@ -173,7 +180,7 @@ test('a sign-in that fails says why; one tried in the background never does', as
     // An answer meant for another tab, or made up.
     await signIn(dropbox);
     goTo(location.origin + location.pathname + location.search.replace(/state=db\.[^&]+/, 'state=db.other'));
-    await assert.rejects(takeDropboxRedirect('app'), { code: 'state' });
+    await assert.rejects(takeDropboxRedirect('app'), { code: 'state', message: 'This sign-in was already used, or was started in another tab. Please sign in again.' });
     assert.equal(dropbox.tokens.size, 1, 'and its code was never used');
 
     // Secure Box's own registration.
@@ -326,15 +333,29 @@ test('parts of a file come back exactly, also from a Dropbox that sends all of i
   });
 });
 
-test('the streaming worker’s address for a file works by itself, whatever is in its name', async () => {
+test('the streaming worker’s addresses for a file work by themselves, whatever is in its name', async () => {
   await withDropbox(async (dropbox, client) => {
     const path = '/Encrypted files/Größe 100% “a&b” 😀';
     dropbox.put(path, 'streamed');
-    const source = client.streamSource(path);
-    assert.equal(source.place, 'Dropbox');
-    const res = await fetch(source.url, { headers: { Authorization: `Bearer ${source.token}`, Range: 'bytes=2-5' } });
-    assert.deepEqual([res.status, await res.text(), res.headers.get('Content-Range')], [206, 'ream', 'bytes 2-5/8']);
+    const [named, plain] = client.streamSources(path);
+    // The file named in a header: the same address for every file, so the browser asks about it once.
+    const same = client.streamSources('/another')[0];
+    assert.deepEqual([named.url, named.place, plain.place], [same.url, 'Dropbox', 'Dropbox']);
+    const answers = await Promise.all([
+      fetch(named.url, { method: 'POST', headers: { Authorization: `Bearer ${named.token}`, 'Dropbox-API-Arg': named.arg, Range: 'bytes=2-5' } }),
+      fetch(plain.url, { headers: { Authorization: `Bearer ${plain.token}`, Range: 'bytes=2-5' } }),
+    ]);
+    for (const res of answers) assert.deepEqual([res.status, await res.text(), res.headers.get('Content-Range')], [206, 'ream', 'bytes 2-5/8']);
     assert.equal(await text((await client.readRange(path, 0, 7)).body), 'streamed');
+
+    // A quicker one for a file read in jumps: no token, asked for once, and again when it's old.
+    const link = await client.temporaryLink(path);
+    assert.equal(link.token, undefined);
+    assert.equal(await (await fetch(link.url, { headers: { Range: 'bytes=2-5' } })).text(), 'ream');
+    assert.equal((await client.temporaryLink(path)).url, link.url);
+    assert.equal(dropbox.routes('files/get_temporary_link').length, 1);
+    client.links.get(path).until = Date.now() - 1;
+    assert.notEqual((await client.temporaryLink(path)).url, link.url);
   });
   assert.equal(headerJson({ path: '/ü\u007f😀' }), '{"path":"/\\u00fc\\u007f\\ud83d\\ude00"}');
 });
@@ -588,6 +609,18 @@ test('putting an upload in its place: again when Dropbox is busy, and never twic
     await upload(client, '/b', bytes(10));
     assert.equal(dropbox.history.get('/b').length, 1);
     assert.deepEqual(dropbox.paths(), ['/a', '/b']);
+    // No answer for a whole minute, after all of the upload was sent: asked once more.
+    mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    try {
+      dropbox.next('files/upload_session/finish_batch_v2', () => {
+        mock.timers.tick(61_000);
+        throw new TypeError('Failed to fetch');
+      });
+      await upload(client, '/slow', bytes(10));
+      assert.equal(dropbox.history.get('/slow').length, 1);
+    } finally {
+      mock.timers.reset();
+    }
     // One that won't pass isn't tried again.
     const before = dropbox.routes('files/upload_session/finish_batch_v2').length;
     dropbox.next('files/upload_session/finish_batch_v2', { status: 401, error: { '.tag': 'expired_access_token' } });
@@ -622,9 +655,13 @@ test('a sign-in that runs out during an upload: it waits for Reconnect, then goe
     await upload(client, '/b', bytes(10), { onWait });
     assert.deepEqual(told, ['signin', false]);
 
-    // Nobody to tell (a transfer between places): it fails instead of waiting for nobody.
+    // Nobody to tell, or a copy of a vault being moved, whose dialog asks: it fails instead of waiting.
     dropbox.tokens.clear();
+    told.length = 0;
     await assert.rejects(upload(client, '/c', bytes(10)), { code: 'expired' });
+    await assert.rejects(upload(client, '/c', bytes(10), { onWait, keep: true }), { code: 'expired' });
+    await assert.rejects(client.startUpload({ path: '/d', size: 10, onWait, keep: true })(bytes(10), 0, 10), { code: 'expired' });
+    assert.deepEqual(told, []);
   });
 });
 
@@ -695,6 +732,150 @@ test('a stopped upload leaves nothing behind, however late it’s stopped', asyn
   });
 });
 
+// Small files go many to a request.
+const small = (client, path, file, options = {}) => client.startUpload({ path, size: file.length, coming: () => true, ...options })(file, 0, file.length);
+const sentTogether = (dropbox) => dropbox.routes('files/upload_session/append_batch').map((c) => c.arg.entries.length);
+
+test('small files go together: one request with all their bytes, one that puts them in their places', async () => {
+  await withDropbox(async (dropbox, client) => {
+    const files = Array.from({ length: 12 }, (_, i) => bytes(1000 + i, i));
+    let told = 0;
+    const done = files.map((file, i) => small(client, `/Encrypted files/${i}`, file, { onSent: () => told++ }));
+    assert.equal(told, 12, 'the next file can come at once, to go with them');
+    assert.deepEqual(await Promise.all(done), files.map((_, i) => `/Encrypted files/${i}`));
+    files.forEach((file, i) => sameBytes(dropbox.files.get(`/encrypted files/${i}`).bytes, file));
+    assert.deepEqual(dropbox.calls.map((c) => c.route), ['files/upload_session/start_batch', 'files/upload_session/append_batch', 'files/upload_session/finish_batch_v2']);
+    assert.deepEqual(sentTogether(dropbox), [12]);
+    assert.deepEqual([client.small.length, client.groups], [0, 0]);
+
+    // One on its own goes straight to its place.
+    dropbox.calls.length = 0;
+    assert.equal(await small(client, '/one', bytes(500)), '/one');
+    assert.deepEqual(dropbox.calls.map((c) => c.route), ['files/upload']);
+    assert.deepEqual(dropbox.calls[0].arg, { path: '/one', mode: 'add', autorename: false, mute: true });
+    // Not when other changes (saving the vault, say) would wait long for it.
+    dropbox.calls.length = 0;
+    client.pace = 0.1;
+    assert.equal(await small(client, '/slow', bytes(500)), '/slow');
+    assert.deepEqual(dropbox.calls.map((c) => c.route), ['files/upload_session/start', 'files/upload_session/finish_batch_v2']);
+  });
+});
+
+test('small files: nothing is waited for once no more are coming', async () => {
+  await withDropbox(async (dropbox, client) => {
+    let left = 5; // files the queue still has to send, as files.js counts them
+    const coming = () => left > 0;
+    const done = Array.from({ length: 5 }, (_, i) => {
+      assert.equal(client.groups, 0, 'the others are waited for');
+      return small(client, `/${i}`, bytes(100, i), { coming, onSent: () => left-- });
+    });
+    assert.equal(client.groups, 1, 'they go with the last one, without a timer');
+    await Promise.all(done);
+    assert.deepEqual(sentTogether(dropbox), [5]);
+    // One on its own (a text edited here, say): at once too.
+    const one = small(client, '/one', bytes(100), { coming: undefined });
+    assert.equal(client.groups, 1);
+    await one;
+  });
+});
+
+test('small files: at most fifty to a request, and no more taken in than the next one carries', async () => {
+  await withDropbox(async (dropbox, client) => {
+    const told = [];
+    const done = Array.from({ length: 220 }, (_, i) => small(client, `/${i}`, bytes(10, i), { onSent: () => told.push(i) }));
+    // Three requests under way, the next one full: the ones after it wait to be asked for.
+    assert.equal(told.length, 200);
+    assert.equal(client.groups, 3);
+    await Promise.all(done);
+    assert.equal(told.length, 220);
+    assert.deepEqual(sentTogether(dropbox), [50, 50, 50, 50, 20]);
+    assert.equal(dropbox.paths().length, 220);
+    assert.equal(dropbox.crossed, 0);
+    // And at most 16 MB.
+    dropbox.calls.length = 0;
+    await Promise.all(Array.from({ length: 6 }, (_, i) => small(client, `/big ${i}`, bytes(4 * MB, i))));
+    assert.deepEqual(sentTogether(dropbox), [4, 2]);
+  });
+});
+
+test('small files sent together: ones whose answer was lost, or that got lost, or that Dropbox was too busy for', async () => {
+  await withDropbox(async (dropbox, client) => {
+    const send = (names, size = 100) => Promise.allSettled([...names].map((name) => small(client, `/${name}`, bytes(size, name.charCodeAt(0)))));
+    const how = (results) => results.map((r) => r.reason?.code || r.value).join(' ');
+    // They arrived, but no answer came: they're not sent a third time, nor put there twice.
+    dropbox.next('files/upload_session/append_batch', 'lost');
+    assert.equal(how(await send('abc')), '/a /b /c');
+    assert.deepEqual(sentTogether(dropbox), [3, 3]);
+    assert.equal(dropbox.history.get('/a').length, 1);
+    // They never arrived.
+    dropbox.next('files/upload_session/append_batch', 'unsent').next('files/upload_session/start_batch', { status: 503, body: 'busy' });
+    assert.equal(how(await send('def')), '/d /e /f');
+    // One Dropbox was too busy for goes again, alone; one it lost starts over (files.js); the rest are there.
+    dropbox.calls.length = 0;
+    dropbox.next('files/upload_session/append_batch', { body: { entries: [{ '.tag': 'failure', failure: { '.tag': 'too_many_requests' } }, { '.tag': 'failure', failure: { '.tag': 'not_found' } }] } });
+    assert.equal(how(await send('gh')), '/g session-gone');
+    assert.deepEqual(sentTogether(dropbox), [2, 1]);
+    // An answer that says nothing about them.
+    dropbox.next('files/upload_session/append_batch', { body: {} });
+    assert.equal(how(await send('ij')), 'drive drive');
+    // One on its own, its answer lost: the same file is the same file.
+    dropbox.next('files/upload', 'lost');
+    assert.equal(how(await send('k')), '/k');
+    assert.equal(dropbox.history.get('/k').length, 1);
+    // Full: only the ones that don't fit fail.
+    dropbox.others = dropbox.allocated - dropbox.used() - 250;
+    assert.equal(how(await send('lmn')), '/l /m quota');
+    for (const name of 'abcdefgklm') sameBytes(dropbox.files.get(`/${name}`).bytes, bytes(100, name.charCodeAt(0)));
+  });
+});
+
+test('small files sent together: a sign-in that runs out, and a stopped one, change nothing for the others', async () => {
+  await withDropbox(async (dropbox, client, session) => {
+    const told = { a: [], b: [] };
+    const again = () => {
+      dropbox.tokens.set('fresh', 'dbid:AAAyou');
+      setTimeout(() => (session.token = 'fresh'), 1000);
+    };
+    const waits = (name) => (what) => {
+      told[name].push(what);
+      if (name === 'b' && what) again();
+    };
+    dropbox.tokens.clear();
+    await Promise.all(['a', 'b'].map((name) => small(client, `/${name}`, bytes(10), { onWait: waits(name) })));
+    assert.deepEqual(told, { a: ['signin', false], b: ['signin', false] });
+    assert.deepEqual(dropbox.paths(), ['/a', '/b']);
+    // Nobody to tell: they fail instead.
+    session.token = 'gone';
+    assert.deepEqual((await Promise.allSettled([small(client, '/c', bytes(10)), small(client, '/d', bytes(10))])).map((r) => r.reason?.code), ['expired', 'expired']);
+    session.token = 'fresh';
+
+    // Stopped before they go, while they're sent, and while they're put in their places.
+    for (const [when, route] of [['before', ''], ['sending', 'files/upload_session/append_batch'], ['placing', 'files/upload_session/finish_batch_v2'], ['alone', 'files/upload']]) {
+      dropbox.calls.length = 0;
+      const stop = new AbortController();
+      const stopping = small(client, `/${when} stopped`, bytes(10), { signal: stop.signal });
+      const others = when === 'alone' ? [] : [1, 2].map((n) => small(client, `/${when} ${n}`, bytes(10)));
+      dropbox.takes = 1000;
+      while (route && !dropbox.routes(route).length) await new Promise((resolve) => setImmediate(resolve));
+      stop.abort();
+      await assert.rejects(stopping, { name: 'AbortError' });
+      await Promise.all(others);
+      dropbox.takes = 0;
+      await client.turn(() => {});
+      await client.turn(() => {});
+      assert.deepEqual(dropbox.paths().filter((p) => p.startsWith(`/${when}`)), others.map((_, i) => `/${when} ${i + 1}`), when);
+    }
+    // All of them stopped: nothing goes at all.
+    dropbox.calls.length = 0;
+    const all = new AbortController();
+    const none = Promise.allSettled([1, 2].map((n) => small(client, `/none ${n}`, bytes(10), { signal: all.signal })));
+    all.abort();
+    assert.deepEqual((await none).map((r) => r.reason?.name), ['AbortError', 'AbortError']);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    assert.equal(dropbox.calls.length, 0);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // Deleting
 // ---------------------------------------------------------------------------
@@ -720,17 +901,52 @@ test('deleting: a file, a folder with all in it, and what’s gone already count
   });
 });
 
-test('deleting many: a thousand in each request, asked about until it’s done, and only what really stayed is told', async () => {
+test('deleting one file takes one request, also one that’s gone already', async () => {
   await withDropbox(async (dropbox, client) => {
-    const paths = Array.from({ length: 1500 }, (_, i) => `/Encrypted files/${i}`);
-    for (const path of paths.slice(0, 1490)) dropbox.put(path, 'x'); // ten are gone already
-    dropbox.polls = 3;
+    dropbox.put('/a', 'x');
     const gone = [];
-    assert.deepEqual(await client.removeMany(paths, (path) => gone.push(path)), []);
-    assert.equal(gone.length, 1500);
-    assert.deepEqual(dropbox.routes('files/delete_batch').map((c) => c.arg.entries.length), [1000, 500]);
-    assert.equal(dropbox.routes('files/delete_batch/check').length, 6);
-    assert.deepEqual(dropbox.paths(), []);
+    assert.deepEqual(await client.removeMany(['/a'], (path) => gone.push(path)), []);
+    assert.deepEqual(await client.removeMany(['/a'], (path) => gone.push(path)), []);
+    assert.deepEqual([gone, dropbox.calls.length, dropbox.routes('files/delete_v2').length], [['/a', '/a'], 2, 2]);
+    dropbox.put('/a', 'x');
+    dropbox.next('files/delete_v2', { status: 409, error: { '.tag': 'path_write', path_write: { '.tag': 'no_write_permission' } } });
+    const stayed = await client.removeMany(['/a'], () => assert.fail('it stayed'));
+    assert.deepEqual(stayed.map((s) => [s.path, s.err.code]), [['/a', 'refused']]);
+  });
+});
+
+test('deleting many: some at a time, asked about until it’s done, and only what really stayed is told', async () => {
+  await withDropbox(async (dropbox, client) => {
+    const paths = Array.from({ length: 60 }, (_, i) => `/Encrypted files/${i}`);
+    for (const path of paths.slice(0, 50)) dropbox.put(path, 'x'); // ten are gone already
+    dropbox.polls = 2;
+    const gone = [];
+    const all = client.removeMany(paths, (path) => gone.push(path));
+    // What's saved meanwhile isn't refused: it goes in between, not after all of them. That's so too
+    // for what waits until the changes before it are made (see changesMade).
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await client.changesMade();
+    await client.writeText('/Vault.json', 'saved');
+    assert.equal(gone.length, 10, 'the rest goes afterwards');
+    assert.deepEqual(await all, []);
+    assert.equal(gone.length, 60);
+    assert.deepEqual(dropbox.routes('files/delete_batch').map((c) => c.arg.entries.length), [10, 10, 10, 10, 10, 10]);
+    assert.equal(dropbox.routes('files/delete_batch/check').length, 12);
+    assert.equal(dropbox.crossed, 0);
+    assert.deepEqual(dropbox.paths(), ['/Vault.json']);
+    dropbox.delete('/Vault.json');
+
+    // Several folders deleted one after another: a save still waits for one request at most.
+    dropbox.calls.length = 0;
+    for (const path of paths) dropbox.put(path, 'x');
+    const folders = [0, 1, 2].map((n) => client.removeMany(paths.slice(n * 20, n * 20 + 20)));
+    while (!dropbox.routes('files/delete_batch').length) await new Promise((resolve) => setTimeout(resolve, 5));
+    await client.writeText('/Vault.json', 'saved');
+    assert.equal(dropbox.routes('files/delete_batch').length, 1, 'the other folders wait');
+    assert.deepEqual(await Promise.all(folders), [[], [], []]);
+    assert.deepEqual([dropbox.paths(), dropbox.crossed], [['/Vault.json'], 0]);
+    dropbox.delete('/Vault.json');
+    dropbox.calls.length = 0;
 
     // Dropbox was too busy for some of them: those again, on their own.
     dropbox.polls = 0;
@@ -754,9 +970,9 @@ test('deleting many: a thousand in each request, asked about until it’s done, 
     // Nothing gets through: all of them stayed, for that reason, and Dropbox isn't asked again for each.
     dropbox.calls.length = 0;
     dropbox.tokens.clear();
-    const all = await client.removeMany(paths);
-    assert.equal(all.length, 1500);
-    assert.ok(all.every((s) => s.err.code === 'expired'));
+    const none = await client.removeMany(paths);
+    assert.equal(none.length, 60);
+    assert.ok(none.every((s) => s.err.code === 'expired'));
     assert.equal(dropbox.calls.length, 1);
   });
 });
@@ -800,7 +1016,7 @@ test('room: each upload is counted while it’s under way, and one that doesn’
     const second = await room.take(30 * MB);
     assert.equal(asked, 1, 'remembered for a minute');
     // 10 MB left: asked again before saying so.
-    await assert.rejects(room.take(20 * MB), { code: 'quota', message: 'There isn’t enough space left in your Dropbox (10 MB). Free up space, then try again.' });
+    await assert.rejects(room.take(20 * MB), { code: 'quota', message: 'There isn’t enough space left in your Dropbox (10 MB free). Free up space, then try again.' });
     assert.equal(asked, 2);
     // One that's stored takes its room for good, however often it's said to be over.
     first(true);
@@ -821,6 +1037,20 @@ test('room: each upload is counted while it’s under way, and one that doesn’
     mock.timers.tick(61_000);
     await room.take(1);
     assert.equal(asked, 7);
+    // With plenty of room, it's asked again only after ten.
+    storage.free = 5 * GB;
+    mock.timers.tick(61_000);
+    await room.take(1);
+    mock.timers.tick(9 * 60_000);
+    await room.take(2 * GB);
+    assert.equal(asked, 8);
+    mock.timers.tick(61_000);
+    await room.take(1);
+    assert.equal(asked, 9);
+    // What's asked for the notes about the storage counts too.
+    storage.free = 10 * MB;
+    assert.deepEqual(await room.look(), { free: 10 * MB });
+    await assert.rejects(room.take(11 * MB), { code: 'quota' });
     await assert.rejects(createRoom(async () => ({ free: 0 })).take(1), { message: `${DROPBOX_FULL}. Free up space, then try again.` });
   } finally {
     mock.timers.reset();

@@ -7,15 +7,16 @@ import { reconnectDropboxWithPopup } from '../core/dropbox.js';
 import { forgetStreams, lockStreams, streamsBusy } from '../core/stream.js';
 import { GoogleError, reconnectWithPopup } from '../core/google.js';
 import { reconnectMicrosoftWithPopup, refreshMicrosoft } from '../core/microsoft.js';
-import { isOffline } from '../core/failure.js';
+import { isOffline, worded } from '../core/failure.js';
 import { RETRY_FOR, backoff, transient } from '../core/retry.js';
 import { VaultError, applyChange, parseEnvelope } from '../core/vault.js';
+import { loadPart } from '../core/parts.js';
 import { stopWorkers } from '../workers/pool.js';
-import { answerAll, ask, confirmDialog, dismissDialogs, loadPart, toast, toasts } from './bridge.js';
+import { answerAll, ask, confirmDialog, dismissDialogs, toast, toasts } from './bridge.js';
 import { files } from './files.js';
-import { revokeDownloads, wipeClipboard } from './io.js';
-import { dropboxSignedIn, lockedAt, rememberLock, setLockReason } from './memory.js';
-import { clientIdOf, companyName, isDevice, providerName } from './places.js';
+import { listOf, revokeDownloads, wipeClipboard } from './io.js';
+import { dropboxSignedIn, forgetWindowProvider, lockedAt, rememberLock, setLockReason } from './memory.js';
+import { clientIdOf, companyName, isDevice, notAllowed, providerName } from './places.js';
 import { DEMO, pause, publish, state } from './store.js';
 import { tools } from './tools.js';
 import { closeViewer, editingDirty, editingName } from './viewer.js';
@@ -27,72 +28,113 @@ import { failedSentence, reconnectWords, tellFailed } from './explain.js';
 // Saving & syncing
 // ===========================================================================
 export let saveChain = Promise.resolve();
+let saving = 0; // saves under way, or waiting for their turn
+export const isSaving = () => saving > 0;
+let syncing = 0; // checks for changes, likewise
 let syncLabelTimer = 0;
 
 /**
+ * Runs `run` once everything asked for before it is done: saves, checks for changes and opening
+ * another vault take turns, so none works on what another is just replacing.
+ */
+export function inTurn(run) {
+  const result = saveChain.then(run, run);
+  saveChain = result.catch(() => {});
+  return result;
+}
+
+/**
+ * What's asked for in one vault (a save, say) is never done in another that opens meanwhile: the
+ * function this returns, called after waiting for something, throws when another one is open.
+ */
+export function sameVault() {
+  const { visit } = state;
+  return () => {
+    if (state.visit !== visit) throw new VaultError('left', 'Another vault was opened before this was done.');
+  };
+}
+
+/**
  * Saves `change` on top of the newest copy of the vault (another device may have saved since).
+ * A cloud replaces the vault only if it's still the version this window has, so the first try
+ * goes straight there: when it isn't, the newest copy is read and the change goes on top of it.
  * A passing failure (offline for a moment, the cloud busy or slowing Secure Box down, no answer,
  * the vault's file in use on this computer) is tried again for about a minute, a few seconds on
- * this device. Each try first looks at the vault's revision: when the answer to a save was lost,
- * it may have gone through, and the change then goes on top of it (a change applied twice
- * changes nothing).
+ * this device; and at least once more, when the first try alone took that long. Each try after the
+ * first looks at the vault first: when the answer to a save was lost, it may have gone through, and
+ * the change then goes on top of it (a change applied twice changes nothing).
  */
 export function commit(change) {
+  const stillHere = sameVault();
   const run = async () => {
-    setSyncStatus('saving');
-    const started = Date.now();
-    const budget = isDevice() ? 8_000 : RETRY_FOR;
-    let replaced = null; // Google Drive: another device's save that this one replaced, to take back first
+    stillHere(); // it waited for its turn
     try {
-      for (let turn = 0, conflicts = 0, waits = 0; ; turn++) {
-        let writing = false;
-        try {
-          if (replaced) {
-            // Google Drive: another device saved at the same moment, and this save replaced it.
-            // Take that save back, and put this change on top of it.
-            state.vault = await openVaultText(await state.backend.readRevision(replaced.overwrote));
-            state.rev = replaced.rev;
-            replaced = null;
-          }
-          if ((await state.backend.vaultRevision()) !== state.rev) await pullLatest();
-          const next = applyChange(state.vault, change);
-          writing = true;
-          // The vault is replaced only if it's still the version we read; if not, go round again.
-          const rev = await state.backend.writeVault(await state.cipher.seal(next), state.rev);
-          state.vault = next;
-          state.rev = rev;
-          state.lastSync = Date.now();
-          state.syncProblem = '';
-          setSyncStatus('saved');
-          window.dispatchEvent(new Event('secure-box:saved')); // there's room: deletes waiting for it can finish (waiting.js)
-          return next;
-        } catch (err) {
-          if (err?.code === 'conflict' || err?.code === 'overwrote') {
-            if (++conflicts > 4) throw new Error('The vault keeps changing on another device. Try again in a moment.');
-            if (err.code === 'overwrote') replaced = err;
-            continue;
-          }
-          // Reads were tried again already (the clouds' own clients): only a save is tried again
-          // here. Offline, it waits for the connection instead (passwords.js, 'secure-box:online').
-          if (!writing || !transient(err) || isOffline(err)) throw err;
-          const ms = backoff(waits++, err.retryAfter);
-          if (Date.now() - started + ms > budget) throw err;
-          await pause(ms);
-        }
-      }
+      return await saveChanged((vault) => applyChange(vault, change));
     } catch (err) {
       // The vault was deleted outside Secure Box (or is damaged): once it's back, this change is saved after all.
       if (needsRecovery(err) && (await vaultGone(err))) return run();
       // The browser took back the permission to use the vault's folder: once it's allowed again, likewise.
       if (err?.code === 'permission' && (await allowFolderAgain(err))) return run();
       if (err?.code === 'network' && err.offline) state.syncProblem = 'offline';
-      setSyncStatus('idle'); // a change that isn't saved says so where it's shown (passwords.js)
-      throw err;
+      throw err; // a change that isn't saved says so where it's shown (passwords.js)
     }
   };
-  const result = saveChain.then(run, run);
-  saveChain = result.catch(() => {});
-  return result;
+  saving++;
+  showStatus();
+  return inTurn(run).then(
+    (vault) => {
+      saving--;
+      showStatus('saved');
+      return vault;
+    },
+    (err) => {
+      saving--;
+      showStatus();
+      throw err;
+    },
+  );
+}
+
+/** Saves the open vault as `changed(vault)` makes it from its newest copy (see commit). Resolves with it. */
+export async function saveChanged(changed) {
+  const started = Date.now();
+  const budget = isDevice() ? 8_000 : RETRY_FOR;
+  let replaced = null; // Google Drive: another device's save that this one replaced, to take back first
+  for (let turn = 0, conflicts = 0, waits = 0; ; turn++) {
+    let writing = false;
+    try {
+      if (replaced) {
+        // Google Drive: another device saved at the same moment, and this save replaced it.
+        // Take that save back, and put this change on top of it.
+        state.vault = await openVaultText(await state.backend.readRevision(replaced.overwrote));
+        state.rev = replaced.rev;
+        replaced = null;
+      }
+      if (turn || isDevice()) await pullLatest();
+      const next = changed(state.vault);
+      writing = true;
+      // The vault is replaced only if it's still the version we read; if not, go round again.
+      const rev = await state.backend.writeVault(await state.cipher.seal(next), state.rev);
+      state.vault = next;
+      state.rev = rev;
+      state.lastSync = Date.now();
+      state.syncProblem = '';
+      window.dispatchEvent(new Event('secure-box:saved')); // there's room: deletes waiting for it can finish (waiting.js)
+      return next;
+    } catch (err) {
+      if (err?.code === 'conflict' || err?.code === 'overwrote') {
+        if (++conflicts > 4) throw new Error('Your vault keeps changing on another device or in another window. Try again in a moment.');
+        if (err.code === 'overwrote') replaced = err;
+        continue;
+      }
+      // Reads were tried again already (the clouds' own clients): only a save is tried again
+      // here. Offline, it waits for the connection instead (passwords.js, 'secure-box:online').
+      if (!writing || !transient(err) || isOffline(err)) throw err;
+      const ms = backoff(waits, err.retryAfter);
+      if (waits++ && Date.now() - started + ms > budget) throw err;
+      await pause(ms);
+    }
+  }
 }
 
 /** VaultError codes for a vault file that can't be read as it is: damaged, or cut off on its way here. */
@@ -102,25 +144,32 @@ export const isDamage = (err) => err instanceof VaultError && DAMAGE.has(err.cod
 /** Where the open vault is, in words: “Vault” (a folder), or the cloud's name. */
 export const vaultPlace = (backend = state.backend) => (backend?.kind === 'local' ? (backend.where === 'folder' ? `“${backend.name}”` : 'this browser') : providerName());
 
+/** There's another vault in the open one's place now: nothing is read from there, or written there, any more. */
+export const placeTaken = () => worded(new VaultError('wrong-key'), 'Another vault has taken this one’s place', 'lock Secure Box, then unlock the new one with its master password');
+
 /** The open vault's text as a vault, with the open vault's key. */
 async function openVaultText(text) {
   const envelope = parseEnvelope(text);
-  if (envelope.kid !== state.cipher.kid) throw new VaultError('wrong-key', 'The vault was re-keyed on another device. Lock and unlock again.');
+  if (envelope.kid !== state.cipher.kid) throw placeTaken();
   return state.cipher.open(envelope);
 }
 
 /**
- * Reads the newest copy of the vault. Resolves true when it changed. One that can't be read is
- * read twice more (a download cut off part-way, say) before it counts as damaged: VaultError
+ * Brings the open vault up to its newest copy. Resolves true when it changed. Usually it hasn't,
+ * so its revision is asked for first, and only a new one is downloaded. A copy that can't be read
+ * is read twice more (a download cut off part-way, say) before it counts as damaged: VaultError
  * 'damaged'.
  */
 export async function pullLatest() {
+  const same = () => {
+    state.lastSync = Date.now();
+    return false;
+  };
+  const seen = await state.backend.vaultRevision();
+  if (seen === state.rev) return same();
   for (let attempt = 0; ; attempt++) {
-    const { text, rev } = await state.backend.readVault();
-    if (rev === state.rev) {
-      state.lastSync = Date.now();
-      return false;
-    }
+    const { text, rev } = await state.backend.readVault(attempt ? '' : seen);
+    if (rev === state.rev) return same();
     try {
       state.vault = await openVaultText(text);
     } catch (err) {
@@ -136,34 +185,66 @@ export async function pullLatest() {
   }
 }
 
+/**
+ * Whether the open vault is still where it's kept, before something else is written there (its key
+ * ring): one deleted or moved away meanwhile asks what to do, as a save would (commit). Throws
+ * unless it's there, or back.
+ */
+export async function checkVault() {
+  try {
+    await pullLatest();
+  } catch (err) {
+    if (!needsRecovery(err) || !(await vaultGone(err))) throw err;
+  }
+}
+
+/** `run`, a check for changes. Nothing is saved by it, so the list doesn't say “Saved” afterwards. */
+async function checking(run) {
+  syncing++;
+  showStatus();
+  try {
+    return await run();
+  } finally {
+    syncing--;
+    if (state.sync !== 'saved') showStatus();
+  }
+}
+
+/** What you saved here that couldn't be: a check for changes doesn't save it either, and says so. */
+function stillNotSaved() {
+  const failed = [...state.drafts.values()].filter((draft) => draft.error);
+  const titles = (list) => list.map((draft) => draft.item.title);
+  const { text, one } = notSavedWords(titles(failed.filter((draft) => !draft.saved)), titles(failed.filter((draft) => draft.saved)));
+  return text && `${text} still ${one ? 'isn’t' : 'aren’t'} saved: open ${failed.length === 1 ? 'it' : 'them'} to try again.`;
+}
+
 export async function syncNow({ quiet = false } = {}) {
   if (!state.unlocked || state.switching) return;
   if (!quiet) await ensureDrive();
   else if (!driveFresh(60_000)) return;
-  setSyncStatus('syncing');
   try {
-    await saveChain;
-    const changed = await (quiet ? pullLatest() : connected(pullLatest));
+    const pull = () => inTurn(pullLatest);
+    const changed = await checking(() => (quiet ? pull() : connected(pull)));
     // The open item stays open unless it's gone (one still being saved here, or not saved, isn't).
     if (changed && !state.vault.items.some((it) => it.id === state.selectedId) && !state.drafts.has(state.selectedId)) state.selectedId = null;
     state.syncProblem = '';
-    setSyncStatus('saved');
+    publish();
     files.vaultChanged();
-    if (!quiet) toast(changed ? 'Updated with changes from another device' : 'Already up to date');
+    files.checkMissing();
+    if (!quiet) toast(changed ? 'Updated with changes made elsewhere' : 'Already up to date', 'info', { detail: stillNotSaved() });
   } catch (err) {
     if (needsRecovery(err)) {
-      setSyncStatus('idle');
-      if (await vaultGone(err)) setSyncStatus('saved');
-      return;
+      state.syncProblem = 'stale'; // until it's back
+      publish();
+      return void (await vaultGone(err));
     }
     if (err?.code === 'permission') {
-      setSyncStatus('idle');
       if (await allowFolderAgain(err, { saving: false })) syncNow({ quiet });
       return;
     }
     // Nothing was being saved: the list says the vault may not be the newest, until a check works.
     state.syncProblem = err?.code === 'network' && err.offline ? 'offline' : 'stale';
-    setSyncStatus('idle');
+    publish();
     if (quiet) return;
     if (state.syncProblem === 'offline') toast('Couldn’t check for changes', 'error', { detail: 'You’re offline. Secure Box checks again when you’re back online.' });
     else tellFailed('check for changes', err);
@@ -194,7 +275,7 @@ export function allowFolderAgain(err, { saving = true } = {}) {
   allowing ??= (async () => {
     const ok = await confirmDialog({
       title: `Allow Secure Box to use “${backend.name}” again`,
-      message: `The browser took back Secure Box’s permission to use this folder, so nothing can be saved there.${saving ? ' Your change is kept here.' : ''}`,
+      message: `The browser took back Secure Box’s permission to use this folder, so nothing ${saving ? 'can be saved there. Your change is saved once you allow it.' : 'there can be opened or saved.'}`,
       confirmLabel: 'Allow',
       cancelLabel: 'Not now',
     });
@@ -220,7 +301,6 @@ export function allowFolderAgain(err, { saving = true } = {}) {
   return allowing;
 }
 
-// Back online: what failed because of it goes again by itself.
 // Back online: what waited for the connection goes on (changes that failed offline, in
 // passwords.js; uploads, in files.js), on 'secure-box:online'. An event rather than a call: those
 // modules listen as they load, which can be before this one has finished loading.
@@ -231,6 +311,10 @@ window.addEventListener('online', () => {
   if (!document.querySelector('dialog[open]')) syncNow({ quiet: true });
 });
 
+const gonePart = () => import('./gone.js');
+/** Has the part for a vault that's gone at hand, as it can be needed when the site can't give it: enterApp. */
+export const readyForTrouble = () => void gonePart().catch(() => {});
+
 let goneAsking = null;
 
 /**
@@ -240,19 +324,25 @@ let goneAsking = null;
  */
 export function vaultGone(err) {
   if (!state.unlocked) return Promise.resolve(false);
-  goneAsking ??= loadPart(() => import('./gone.js'))
+  goneAsking ??= loadPart(gonePart)
     .then(({ recoverVault }) => recoverVault(err))
     .finally(() => {
       goneAsking = null;
     });
   return goneAsking;
 }
+/** Resolves once that dialog, if it's open, is answered: the vault it's about stays open until then. */
+export const goneAnswered = async () => void (await goneAsking);
 
-export function setSyncStatus(status) {
+/**
+ * Shows what's under way in the list's header (syncLabel): a save, else a check for changes, else
+ * nothing, or for a moment that the last save is `done` ('saved').
+ */
+export function showStatus(done = 'idle') {
   clearTimeout(syncLabelTimer);
-  state.sync = status;
+  state.sync = saving ? 'saving' : syncing ? 'syncing' : done;
   publish();
-  if (status === 'saved') syncLabelTimer = setTimeout(() => setSyncStatus('idle'), 2200);
+  if (state.sync === 'saved') syncLabelTimer = setTimeout(showStatus, 2200);
 }
 
 /**
@@ -283,12 +373,12 @@ export function driveFresh(margin = 5 * 60_000) {
   return DEMO || !state.backend || state.backend.tokenExpiresAt() - Date.now() > margin;
 }
 
-/** Takes a fresher token for the same account (from this or another window). */
-export function useToken({ accessToken, expiresAt, refreshToken }) {
-  if (!state.auth || !(expiresAt > state.auth.expiresAt)) return false;
-  state.auth.accessToken = accessToken;
-  state.auth.expiresAt = expiresAt;
-  if (refreshToken) state.auth.refreshToken = refreshToken;
+/** Takes a fresher token for the account signed in as `auth` (from this or another window). */
+export function useToken({ accessToken, expiresAt, refreshToken }, auth = state.auth) {
+  if (!auth || !(expiresAt > auth.expiresAt)) return false;
+  auth.accessToken = accessToken;
+  auth.expiresAt = expiresAt;
+  if (refreshToken) auth.refreshToken = refreshToken;
   forgetStreams();
   return true;
 }
@@ -306,11 +396,12 @@ let refreshing = null;
 
 /** Microsoft: renews the access token in the background with the refresh token, and shares it. */
 export function refreshQuietly() {
-  if (state.auth?.provider !== 'microsoft' || !state.auth.refreshToken) return Promise.resolve(false);
-  refreshing ??= refreshMicrosoft(state.config.microsoftClientId, state.auth)
+  const { auth, identity } = state; // (another cloud's vault can be open before the answer's here)
+  if (auth?.provider !== 'microsoft' || !auth.refreshToken) return Promise.resolve(false);
+  refreshing ??= refreshMicrosoft(state.config.microsoftClientId, auth)
     .then((next) => {
-      useToken(next);
-      channel?.postMessage({ type: 'token', sub: state.identity.sub, accessToken: next.accessToken, expiresAt: next.expiresAt });
+      useToken(next, auth);
+      channel?.postMessage({ type: 'token', sub: identity.sub, accessToken: next.accessToken, expiresAt: next.expiresAt });
       return true;
     })
     .catch((err) => {
@@ -323,6 +414,31 @@ export function refreshQuietly() {
   return refreshing;
 }
 
+/** Renews Microsoft's access `auth` without a window, if less than `left` ms of it are left. Resolves true once it did. */
+export async function renewMicrosoft(auth, left = Infinity) {
+  if (!auth?.refreshToken || auth.expiresAt - Date.now() > left) return false;
+  const fresh = await refreshMicrosoft(clientIdOf('microsoft'), auth).catch(() => null);
+  if (fresh) Object.assign(auth, fresh);
+  return Boolean(fresh);
+}
+
+// Clouds whose last sign-in in a pop-up didn't allow Secure Box to use them: the next one asks for that again.
+const unallowed = new Set();
+export const promptFor = (provider) => (unallowed.has(provider) ? 'consent' : '');
+
+/**
+ * `auth`, from a sign-in in a pop-up, if it allows Secure Box to use `provider`: its access can't do
+ * anything otherwise, so whoever asked says what to do, and offers to try again.
+ */
+export function allowed(provider, auth) {
+  if (auth.driveGranted === false) {
+    unallowed.add(provider);
+    throw new Error(notAllowed(provider));
+  }
+  unallowed.delete(provider);
+  return auth;
+}
+
 let reconnecting = null;
 
 /**
@@ -330,25 +446,26 @@ let reconnecting = null;
  * done in the pop-up, and the rest is up to Secure Box (a few seconds, with Dropbox).
  */
 export async function reconnectNow(signal, onAnswer) {
-  const provider = state.auth?.provider;
-  const signIn = { clientId: clientIdOf(provider), loginHint: state.identity.email, signal, onAnswer };
+  const { auth, identity } = state;
+  const provider = auth?.provider;
+  const signIn = { clientId: clientIdOf(provider), loginHint: identity.email, prompt: promptFor(provider), signal, onAnswer };
   const result =
     provider === 'microsoft'
-      ? await reconnectMicrosoftWithPopup({ ...signIn, previous: state.auth })
-      : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...signIn, expectedSub: state.identity.sub });
+      ? await reconnectMicrosoftWithPopup({ ...signIn, previous: auth })
+      : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...signIn, expectedSub: identity.sub });
   if (provider === 'dropbox') dropboxSignedIn();
-  useToken(result);
+  useToken(allowed(provider, result), auth);
   // Every other Secure Box window of this browser can use the new token too.
-  channel?.postMessage({ type: 'token', sub: state.identity.sub, accessToken: result.accessToken, expiresAt: result.expiresAt });
-  toast(`Reconnected to ${providerName()}`);
+  channel?.postMessage({ type: 'token', sub: identity.sub, accessToken: result.accessToken, expiresAt: result.expiresAt });
+  toast(`Reconnected to ${providerName(provider)}`);
 }
 
 /** Whether the cloud ended the access before its time was up, and didn't just let it run out. */
 export const accessEndedEarly = () => Boolean(state.backend?.endedEarly?.());
 
-/** Resolves when the cloud can be used. Asks to Reconnect (one click) when the sign-in ran out, or the cloud ended it. */
+/** Resolves when the vault's place can be used. Asks to Reconnect (one click) when a cloud's sign-in ran out, or the cloud ended it. */
 export async function ensureDrive() {
-  if (driveFresh()) return;
+  if (driveFresh()) return folderAllowed();
   if (await refreshQuietly()) return;
   reconnecting ??= ask('reconnect', {
     provider: state.provider,
@@ -361,6 +478,12 @@ export async function ensureDrive() {
   if (!ok) throw new GoogleError('cancelled', `${providerName()} is disconnected. Reconnect to continue.`);
 }
 
+/** A vault in a folder needs no sign-in, but the browser can take back its permission to use it: asks to allow it again. */
+async function folderAllowed() {
+  const refusal = await state.backend?.refused?.();
+  if (refusal && !(await allowFolderAgain(refusal, { saving: false }))) throw refusal;
+}
+
 /**
  * Runs `work` once the cloud can be used (ensureDrive). Its access can also turn out to be over only
  * then, when the cloud ended it before its time: that too asks to Reconnect, and `work` runs again
@@ -368,12 +491,15 @@ export async function ensureDrive() {
  * panel instead, and a check in the background says nothing.
  */
 export async function connected(work) {
+  const stillHere = sameVault();
   await ensureDrive();
+  stillHere();
   try {
     return await work();
   } catch (err) {
     if (err?.code !== 'expired') throw err;
     await reconnectAfterRefusal();
+    stillHere();
     return work();
   }
 }
@@ -492,13 +618,14 @@ export async function checkAutoLock() {
 }
 
 const DEVICE_WORK = { backup: 'backing up your vault on this device', restore: 'restoring a backup on this device', delete: 'deleting your vault on this device' };
-const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [], unsaved: [], unsavedNew: [] });
+const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [], tasksPaused: [], unsaved: [], unsavedNew: [] });
 
 /**
  * What this window has under way that a lock would cut short: { uploads, paused, downloads,
- * tasks, unsaved, unsavedNew }. `tasks` says in words what else is under way ("moving your
- * vault", "encrypting 3 files", "saving “GitHub”"). Paused uploads (they wait for Reconnect) and
- * what isn't saved wait for you: Lock asks about them, but Auto-lock doesn't wait for them.
+ * tasks, tasksPaused, unsaved, unsavedNew }. `tasks` says in words what else is under way ("moving
+ * your vault", "encrypting 3 files", "saving “GitHub”"). Paused uploads and tasks (they wait for the
+ * connection, or for Reconnect) and what isn't saved don't finish by themselves: Lock asks about
+ * them, but Auto-lock doesn't wait for them.
  * `unsaved` names what has changes that aren't saved (a text file, an item); `unsavedNew`, new
  * items that aren't saved, including ones about to be (waiting for Reconnect, say). The other
  * windows hear it too (windows.js), since a lock locks them all.
@@ -506,12 +633,14 @@ const nothingUnderWay = () => ({ uploads: 0, paused: 0, downloads: 0, tasks: [],
 export function workHere() {
   if (!state.unlocked) return nothingUnderWay();
   const tasks = [];
-  if (state.moving) tasks.push(state.moving === 'copy' ? 'copying your vault' : 'moving your vault');
+  const tasksPaused = [];
+  if (state.moving) (state.movingWaits ? tasksPaused : tasks).push(state.moving === 'copy' ? 'copying your vault' : 'moving your vault');
   if (DEVICE_WORK[state.device.doing]) tasks.push(DEVICE_WORK[state.device.doing]);
   const tool = tools.underWay();
   if (tool) tasks.push(tool);
   if (workCount('export')) tasks.push('exporting your passwords');
   if (workCount('import')) tasks.push('importing passwords');
+  if (files.adding()) tasks.push('adding files');
   // Items (passwords.js): the ones being written to the vault are under way; the rest of the ones
   // saved here that the vault doesn't have yet aren't saved.
   const writing = new Set(workWhat('save')); // their ids
@@ -526,12 +655,13 @@ export function workHere() {
     paused: files.pausedCount(),
     downloads: workCount('download'),
     tasks,
+    tasksPaused,
     unsaved: [...(editingDirty() ? [editingName()] : []), ...waiting.filter((draft) => draft.saved).map((draft) => draft.item.title)],
     unsavedNew: waiting.filter((draft) => !draft.saved).map((draft) => draft.item.title),
   };
 }
 
-/** How much under way keeps Secure Box unlocked: everything but paused uploads and unsaved changes. */
+/** How much under way keeps Secure Box unlocked: everything but what's paused and unsaved changes. */
 const holding = (work) => work.uploads + work.downloads + work.tasks.length;
 
 /**
@@ -547,6 +677,7 @@ export async function workUnderWay() {
     paused: sum('paused'),
     downloads: downloads + sum('downloads'),
     tasks: [...new Set(all.flatMap((work) => work.tasks))],
+    tasksPaused: [...new Set(all.flatMap((work) => work.tasksPaused))],
     unsaved: [...new Set(all.flatMap((work) => work.unsaved))],
     unsavedNew: [...new Set(all.flatMap((work) => work.unsavedNew))],
   };
@@ -571,7 +702,7 @@ function busyElsewhere(expected = null, wait = 300) {
     };
     const onMessage = ({ data }) => {
       if (data?.type !== 'busy' || data.id !== id) return;
-      found.push({ uploads: Number(data.uploads) || 0, paused: Number(data.paused) || 0, downloads: Number(data.downloads) || 0, tasks: strings(data.tasks), unsaved: strings(data.unsaved), unsavedNew: strings(data.unsavedNew) });
+      found.push({ uploads: Number(data.uploads) || 0, paused: Number(data.paused) || 0, downloads: Number(data.downloads) || 0, tasks: strings(data.tasks), tasksPaused: strings(data.tasksPaused), unsaved: strings(data.unsaved), unsavedNew: strings(data.unsavedNew) });
       if (found.length === expected) done();
     };
     const timer = setTimeout(done, wait);
@@ -581,16 +712,14 @@ function busyElsewhere(expected = null, wait = 300) {
 }
 
 export const counted = (n, one, many) => (n ? `${n} ${n === 1 ? one : many}` : '');
-/** "a", "a and b", "a, b and c" (or with another `word` before the last). */
-export const listOf = (parts, word = 'and') => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} ${word} ${parts[parts.length - 1]}`);
 
 /**
  * What's under way, in words ("2 uploads and moving your vault"), and whether it's one thing.
- * `paused`: paused uploads are named too (Lock stops them; Auto-lock doesn't wait for them).
+ * `paused`: what's paused is named too (Lock stops it; Auto-lock doesn't wait for it).
  */
 function underWayText(work, { paused = false } = {}) {
   const uploads = work.uploads + (paused ? work.paused : 0);
-  const parts = [counted(uploads, 'upload', 'uploads'), counted(work.downloads, 'download', 'downloads'), ...work.tasks].filter(Boolean);
+  const parts = [counted(uploads, 'upload', 'uploads'), counted(work.downloads, 'download', 'downloads'), ...work.tasks, ...(paused ? work.tasksPaused : [])].filter(Boolean);
   return { list: listOf(parts), one: parts.length === 1 && uploads + work.downloads <= 1 };
 }
 
@@ -648,12 +777,13 @@ export async function lock(reason = 'manual', { fromOtherWindow = false } = {}) 
   letGoOfDecrypted();
   // Uploads whose encrypted copies are stored go into the vault first, so none is left behind.
   const waiting = files.saveWaiting().catch(() => {});
-  if (reason === 'manual' || fromOtherWindow) await Promise.race([Promise.all([saveChain, waiting]), pause(4000)]);
+  if (reason === 'manual' || fromOtherWindow) await Promise.race([Promise.all([saving && saveChain, waiting]), pause(4000)]);
   await Promise.race([told, pause(1000)]);
   // Uploads that hadn't finished stop with the page: the unlock card says so ("idle:2").
   const kind = reason === 'manual' && fromOtherWindow ? 'other' : reason;
   const stopped = files.unfinishedCount();
   setLockReason(stopped ? `${kind}:${stopped}` : kind);
+  if (reason === 'moved') forgetWindowProvider(); // the vault opens where the other window moved it
   letGoOfKeys();
   location.replace(appAddress());
 }

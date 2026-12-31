@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createCloudBackend, createOneDriveBackend } from '../src/core/backend.js';
 import { createKeyring, serializeKeyring } from '../src/core/keyring.js';
+import './like-chrome.mjs';
 
 const auth = { accessToken: 'token', expiresAt: Date.now() + 3_600_000, identity: { email: 'you@example.com', sub: 'you' } };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -54,6 +55,11 @@ test('Google Drive: a vault put in the bin while open is "trashed", one deleted 
     drive.head = () => json({ headRevisionId: 'r1', trashed: true });
     await assert.rejects(backend.vaultRevision(), { code: 'trashed' });
     await assert.rejects(backend.readVault(), { code: 'trashed' });
+    // Its revision just asked for: that says it, and isn't asked for once more to read the vault.
+    drive.head = () => {
+      throw new Error('asked again');
+    };
+    assert.equal((await backend.readVault('r1')).rev, 'r1');
     drive.head = () => notFound();
     await assert.rejects(backend.vaultRevision(), { code: 'gone' });
   });
@@ -78,6 +84,86 @@ test('Google Drive: opening finds a vault put in the bin, and takes it out, its 
     await backend.restoreFromBin();
   });
   assert.deepEqual(drive.patches, ['f0:false', 'k1:false', 'v1:false']);
+});
+
+/** A Google Drive with these items ({ id, kind, kid, parents, at: when it was saved last, bin }); what's asked of it goes into `asked`. */
+function driveOf(items, asked) {
+  return (url, init) => {
+    const method = init.method || 'GET';
+    if (url.includes('/files?')) {
+      const inBin = new URL(url).searchParams.get('q').includes('trashed = true');
+      const seen = items.filter((f) => Boolean(f.bin) === inBin && f.kind !== 'blob');
+      return json({ files: seen.map((f) => ({ id: f.id, parents: f.parents || [], appProperties: { secureBox: f.kind, kid: f.kid }, headRevisionId: `${f.id}-r`, modifiedTime: f.at })) });
+    }
+    const id = url.match(/files\/([^?]+)/)[1];
+    const item = items.find((f) => f.id === id);
+    if (method === 'GET') return !item ? notFound() : url.includes('alt=media') ? new Response(`the text of ${id}`) : json({ headRevisionId: `${id}-r`, trashed: Boolean(item.bin) });
+    asked.push(`${method} ${id}`);
+    if (method === 'PATCH' && !url.includes('/upload/')) item.bin = JSON.parse(init.body).trashed;
+    return json({ id, headRevisionId: `${id}-r2` });
+  };
+}
+/** A vault's folder, key ring, vault file and encrypted files' folder, saved last `at`. */
+const vaultParts = (n, kid, at, bin = false) => [
+  { id: `root${n}`, kind: 'root', bin },
+  { id: `ring${n}`, kind: 'keyring', kid, parents: [`root${n}`], at: '2026-01-01', bin },
+  { id: `vault${n}`, kind: 'vault', kid, parents: [`root${n}`], at, bin },
+  { id: `files${n}`, kind: 'files', parents: [`root${n}`], bin },
+];
+
+test('Google Drive: two vaults in the bin: the one saved last comes out, or the one that was open; the other stays', async () => {
+  const drive = [...vaultParts(1, 'mine', '2026-05-01', true), ...vaultParts(2, 'mine', '2026-06-01', true), ...vaultParts(3, 'other', '2026-04-01', true)];
+  const asked = [];
+  await withFetch(driveOf(drive, asked), async () => {
+    const backend = createCloudBackend(auth);
+    assert.deepEqual(await backend.load(), { keyring: null, vault: null, inBin: true, savedLast: '2026-06-01' });
+    await backend.restoreFromBin();
+    assert.deepEqual(asked.splice(0), ['PATCH root2', 'PATCH ring2', 'PATCH vault2', 'PATCH files2']);
+    const loaded = await backend.load();
+    assert.deepEqual([loaded.keyring, loaded.vault.text], ['the text of ring2', 'the text of vault2']);
+    // Put in the bin again while it's open, when another one was saved later.
+    Object.assign(drive.find((f) => f.id === 'vault3'), { at: '2026-07-01' });
+    for (const part of drive) part.bin = true;
+    await assert.rejects(backend.vaultRevision(), { code: 'trashed' });
+    await backend.restoreFromBin();
+    assert.deepEqual(asked.splice(0), ['PATCH root2', 'PATCH ring2', 'PATCH vault2', 'PATCH files2']);
+    // Only the vault's own files there, and its folder still in Drive.
+    for (const part of drive) part.bin = part.id !== 'root2';
+    Object.assign(drive.find((f) => f.id === 'vault2'), { at: '2026-08-01' });
+    const another = createCloudBackend(auth);
+    assert.equal((await another.load()).savedLast, '2026-08-01');
+    await another.restoreFromBin();
+    assert.deepEqual(asked, ['PATCH ring2', 'PATCH vault2', 'PATCH files2']);
+  });
+});
+
+test('Google Drive: an older vault taken out of the bin by hand, beside the one in use: the one in use stays the one that opens', async () => {
+  const drive = [...vaultParts(1, 'old', '2026-05-01'), ...vaultParts(2, 'mine', '2026-06-01')];
+  const asked = [];
+  await withFetch(driveOf(drive, asked), async () => {
+    const backend = createCloudBackend(auth);
+    const loaded = await backend.load();
+    assert.deepEqual([loaded.keyring, loaded.vault.text], ['the text of ring2', 'the text of vault2']);
+    // The other one is saved later, on another device: what's open keeps to its own files.
+    Object.assign(drive.find((f) => f.id === 'vault1'), { at: '2026-07-01' });
+    assert.deepEqual([await backend.readKeyring('mine'), await backend.readKeyring('old'), await backend.readKeyring()], ['the text of ring2', 'the text of ring1', 'the text of ring1']);
+    await backend.readKeyring('mine');
+    await backend.putKeyring('{}', 'mine');
+    assert.deepEqual(asked.splice(0), ['PATCH ring2']);
+    // The other one moved to another place, and left a note with the same key: that isn't it.
+    const both = [{ ...drive[2], kid: 'mine', at: '2026-08-01' }, ...drive.slice(4)];
+    await withFetch(driveOf(both, asked), async () => assert.equal((await createCloudBackend(auth).load()).vault.text, 'the text of vault2'));
+    // Its files deleted for good: the other vault isn't taken for it, and its key ring stays as it is.
+    drive.splice(4);
+    await assert.rejects(backend.findAgain('mine'), { code: 'gone' });
+    assert.equal(await backend.readKeyring('mine'), null);
+    // Saved again by another device: new files, which are found by its key.
+    drive.push(...vaultParts(4, 'mine', '2026-06-02'));
+    await backend.findAgain('mine');
+    assert.deepEqual([await backend.vaultRevision(), (await backend.readVault()).text], ['vault4-r', 'the text of vault4']);
+    await backend.putKeyring('{}', 'mine');
+    assert.deepEqual(asked, ['PATCH ring4']);
+  });
 });
 
 test('Google Drive: nothing there and nothing in the bin is simply no vault yet', async () => {

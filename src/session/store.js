@@ -53,7 +53,9 @@ export const state = {
   rev: null,
   lastSync: 0,
   switching: null, // the vault opening instead, while it opens: { provider, step, since }
+  visit: 0, // goes up as another vault opens: what's asked for in one isn't done in the next (cloud.js sameVault)
   moving: '', // 'move' | 'copy' while the open vault is being moved or copied to another place (migrate.js)
+  movingWaits: false, // it waits for the connection
   // What the screen shows.
   section: 'vault', // locked: 'vault' | 'tools'; unlocked: 'passwords' | 'files' | 'tools'
   gate: { panel: 'loading' }, // the Vault tab's card while locked
@@ -69,8 +71,8 @@ export const state = {
   revealed: new Set(), // "itemId:field" shown in the clear
   pending: new Map(), // itemId -> what's happening to it ('saving', 'deleting')
   drafts: new Map(), // itemId -> an item saved here that the vault doesn't have yet: being saved, or not saved (passwords.js)
-  // This device's vault: the bar under the tabs. doing: 'backup' | 'restore' | 'delete'; oneDeviceOk: its one-device note was closed.
-  device: { busy: '', doing: '', strays: [], protection: '', oneDeviceOk: false },
+  // This device's vault: the bar under the tabs. doing: 'backup' | 'restore' | 'delete'; syncNoteOk: its note on folders that sync was closed.
+  device: { busy: '', doing: '', strays: [], protection: '', syncNoteOk: false },
   arriving: 0, // when a vault last appeared (it rises in)
   returnTo: null, // 'tools': unlocking was asked for by the tools, so go back there
 };

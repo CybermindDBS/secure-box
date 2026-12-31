@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { cloud } from '../../core/clouds.js';
-import { bytesText, clearAgain, contentsOf, describeContents, destinations, dropCopies, lookThere, openTheirs, placeOfOpen, reconnect, transfer } from '../../session/migrate.js';
+import { bytesText, clearAgain, contentsOf, describeContents, destinations, dropCopies, lookThere, openCopy, openTheirs, placeOfOpen, reconnect, spaceFor, transfer } from '../../session/migrate.js';
 import { companyName, providerName } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
-import { letGoOfMaster, switchVault } from '../../session/vaults.js';
+import { letGoOfMaster } from '../../session/vaults.js';
 import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput } from '../common/Fields.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
@@ -135,11 +135,19 @@ function ThereNow({ plan, words, keep, setKeep, secret, setSecret, secretError, 
     );
   }
   if (look.kind === 'unreadable') {
+    const newer = look.code === 'newer-version';
+    const device = dest.provider === 'local';
+    // Opened on its own, it may be put right (damaged.js). (Another folder on this device can't be: it isn't known there.)
+    const first = newer
+      ? 'Reload this page to get that version, then try again. '
+      : device && state.provider === 'local'
+        ? ''
+        : `If you still need it, lock Secure Box and open ${device ? 'This device' : where} first: it may be possible to repair it. `;
     return (
       <div className="move-there is-warn" role="alert">
         <Icon name="alert" size={16} />
         <p>
-          Something is in {where} that Secure Box can’t open: {look.reason.replace(/\.$/, '')}. To {where === 'this browser' ? 'keep your vault here' : 'go on'}, it has to be replaced. {replaceText}
+          There’s a vault in {where} that Secure Box can’t open: {look.reason}. {first}To {where === 'this browser' ? 'keep your vault here' : 'go on'}{newer ? ' without it' : ''}, it has to be replaced. {replaceText}
         </p>
       </div>
     );
@@ -234,16 +242,16 @@ function ModeChoice({ origin, words, mode, setMode, busy, labelled }) {
 }
 
 /** How much goes, and whether it fits. */
-function SizeLine({ plan, words }) {
+function SizeLine({ plan, words, space: { need, frees, short } }) {
   const c = contentsOf(state.vault);
-  const short = plan.free != null && plan.need > plan.free;
+  const free = plan.free !== null && `${bytesText(plan.free)} free`;
   return (
     <p className={`move-size${short ? ' is-short' : ''}`}>
       <span>
         {describeContents(c)}
-        {plan.need ? ` · ${bytesText(plan.need)} to copy` : c.files ? ' · already there' : ''}
+        {need ? ` · ${bytesText(need)} to copy` : c.files ? ' · already there' : ''}
       </span>
-      {plan.free != null ? <span>{short ? `Not enough space: ${bytesText(plan.free)} free in ${words.to}` : `${bytesText(plan.free)} free`}</span> : null}
+      {free ? <span>{short ? `Not enough space: ${free} in ${words.to}` : need > plan.free ? `${free}, ${bytesText(plan.free + frees)} once that vault is gone` : free}</span> : null}
     </p>
   );
 }
@@ -283,9 +291,9 @@ function Progress({ phase, progress, mode }) {
                     {status === 'done'
                       ? progress.total
                         ? `${bytesText(progress.total)} copied`
-                        : 'All there already'
+                        : state.vault.files.length ? 'All there already' : 'No files to copy'
                       : progress.total
-                        ? `${bytesText(progress.done)} of ${bytesText(progress.total)}`
+                        ? `${bytesText(progress.done)} of ${bytesText(progress.total)}${progress.waiting ? ' · waiting for the connection' : ''}`
                         : 'Getting ready…'}
                   </small>
                 </>
@@ -445,12 +453,19 @@ export function MoveVaultDialog({ close }) {
     if (plan) dropCopies(plan);
     close(null);
   };
+  /** Esc, or a click beside the dialog: as its Close, Done or Cancel. */
+  const dismiss = () => {
+    if (working) return;
+    if (step === 'stopped' || (step === 'failed' && problem?.at === 'transfer')) return giveUp();
+    close(step === 'done' ? true : null);
+  };
   const words = wordsFor(origin, picked, plan?.dest, step === 'done' && mode === 'move');
   const { from, to } = words;
   // With "Replace it", what was there went first: say so, rather than "nothing changed".
+  const written = Boolean(plan?.dest.written); // it stopped after that: the vault there stays
   const clearedNote = plan?.dest.cleared ? ` The vault that was in ${to} is gone already, as you chose${words.toBin ? `: it’s in ${words.toBin}` : ''}.` : '';
-  const short = plan && plan.free != null && plan.need > plan.free;
   const replacing = plan && keep === 'replace' && plan.look.kind !== 'empty' && !(plan.look.kind === 'same' && plan.compare?.earlierCopy);
+  const space = plan && spaceFor(plan, replacing);
   const verb = mode === 'move' ? 'Move' : 'Copy';
 
   let title;
@@ -526,7 +541,7 @@ export function MoveVaultDialog({ close }) {
           />
           <ThereNow plan={plan} words={words} keep={keep} setKeep={setKeep} secret={secret} setSecret={setSecret} secretError={secretError} setSecretError={setSecretError} busy={unlocking} />
           <ModeChoice origin={origin} words={words} mode={mode} setMode={setMode} busy={unlocking} labelled={['same', 'other'].includes(plan.look.kind) && !plan.compare?.earlierCopy} />
-          <SizeLine plan={plan} words={words} />
+          <SizeLine plan={plan} words={words} space={space} />
         </>
       );
       foot = (
@@ -534,7 +549,7 @@ export function MoveVaultDialog({ close }) {
           <button type="button" className="btn btn-ghost" disabled={unlocking} onClick={() => setStep('choose')}>
             Back
           </button>
-          <button type="button" className={`btn ${replacing ? 'btn-danger' : 'btn-primary'}${unlocking ? ' is-busy' : ''}`} disabled={unlocking || short} onClick={() => go()}>
+          <button type="button" className={`btn ${replacing ? 'btn-danger' : 'btn-primary'}${unlocking ? ' is-busy' : ''}`} disabled={unlocking || space.short} onClick={() => go()}>
             <span className="btn-spinner" aria-hidden="true" />
             <span>{replacing ? `Replace it and ${verb.toLowerCase()}` : `${verb} to ${to}`}</span>
           </button>
@@ -554,7 +569,7 @@ export function MoveVaultDialog({ close }) {
         </>
       );
       foot = (
-        <button type="button" className="btn btn-ghost" disabled={['open', 'tidy'].includes(phase)} onClick={() => controller.current?.abort()}>
+        <button type="button" className="btn btn-ghost" disabled={!['prepare', 'clear', 'copy'].includes(phase)} onClick={() => controller.current?.abort()}>
           Stop
         </button>
       );
@@ -597,8 +612,8 @@ export function MoveVaultDialog({ close }) {
               <Icon name="alert" size={16} />
               <p>
                 {result.missing.length === 1
-                  ? `“${result.missing[0]}” didn’t come along: its encrypted copy was already missing`
-                  : `${result.missing.length} files didn’t come along: their encrypted copies were already missing`}{' '}
+                  ? `“${result.missing[0]}” didn’t come along: its encrypted copy was already missing or damaged`
+                  : `${result.missing.length} files didn’t come along: their encrypted copies were already missing or damaged`}{' '}
                 in {from}. {result.missing.length === 1 ? 'It’s still listed, but it won’t open.' : 'They’re still listed, but won’t open.'}
               </p>
             </div>
@@ -627,7 +642,7 @@ export function MoveVaultDialog({ close }) {
               className="btn btn-ghost"
               onClick={() => {
                 close(true);
-                switchVault(plan.dest.provider);
+                openCopy(plan);
               }}
             >
               Open the copy
@@ -664,18 +679,19 @@ export function MoveVaultDialog({ close }) {
     default: {
       const err = problem?.err;
       const expired = err?.code === 'expired';
+      const again = expired ? 'Sign in again' : 'Try again';
       const here = err?.side === 'from';
       const company = companyName(here ? origin.provider : plan?.dest.provider || picked?.provider);
       // Of two accounts of one cloud, which one to sign in to again.
       const email = words.twins ? (here ? origin.detail : plan?.dest.auth?.identity.email) : '';
-      title = problem?.at === 'look' ? `Couldn’t open ${to}` : `The ${mode === 'move' ? 'move' : 'copy'} stopped`;
+      title = err?.code === 'same-folder' ? 'Choose another folder' : problem?.at === 'look' ? `Couldn’t open ${to}` : `The ${mode === 'move' ? 'move' : 'copy'} stopped`;
       body = (
         <>
           <p className="panel-text">
             <WithAddress
               text={
                 expired
-                  ? `The ${company} sign-in${email ? ` for ${email}` : ''} has ended. Sign in again to go on.`
+                  ? `The ${company} sign-in${email ? ` for ${email}` : ''} has ended.${problem.at === 'look' ? ' Sign in again to go on.' : ''}`
                   : err?.code === 'quota'
                     ? `There isn’t enough space left in ${words.toDrive}.`
                     : err?.message || 'Something went wrong.'
@@ -684,7 +700,9 @@ export function MoveVaultDialog({ close }) {
           </p>
           {problem?.at === 'transfer' ? (
             <p className="panel-hint">
-              Nothing in {from} changed.{clearedNote} Try again to pick up where it stopped. Close removes what was copied to {to} so far.
+              {written
+                ? `Your vault is in ${to} already, but Secure Box couldn’t check it there. Nothing in ${from} changed. ${again} to check it. Close leaves both as they are.`
+                : `Nothing in ${from} changed.${clearedNote} ${again} to pick up where it stopped. Close removes what was copied to ${to} so far.`}
             </p>
           ) : null}
         </>
@@ -696,16 +714,16 @@ export function MoveVaultDialog({ close }) {
           </button>
           {problem?.at === 'look' ? (
             <button type="button" className="btn btn-primary" onClick={() => look(picked)}>
-              Try again
+              {again}
             </button>
           ) : expired ? (
             <button type="button" className={`btn btn-primary${retrying ? ' is-busy' : ''}`} disabled={retrying} onClick={signInAgain}>
               <span className="btn-spinner" aria-hidden="true" />
-              <span>Sign in again</span>
+              <span>{again}</span>
             </button>
           ) : (
             <button type="button" className="btn btn-primary" onClick={() => go()}>
-              Try again
+              {again}
             </button>
           )}
         </>
@@ -714,7 +732,7 @@ export function MoveVaultDialog({ close }) {
   }
 
   return (
-    <Modal onDismiss={() => (working ? null : close(step === 'done' ? true : null))} className="dialog move-dialog" labelledBy="move-title" busy={working}>
+    <Modal onDismiss={dismiss} className="dialog move-dialog" labelledBy="move-title" busy={working}>
       <div className="dialog-body">
         <h2 id="move-title" ref={heading} tabIndex={-1}>
           <WithAddress text={title} />

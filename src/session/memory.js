@@ -21,7 +21,7 @@ const KEYS = {
   cloudVaults: `${ns}cloudVaults`, // { 'google:you@example.com': { kid, app } }: cloud accounts that had a vault
   clipboard: `${ns}clipboardSecret`, // when a password copied to the clipboard is wiped (0: at once), not the password
   clipboardExplained: `${ns}clipboardExplained`, // you were told how Secure Box uses the clipboard (the first copy of a secret)
-  oneDeviceExplained: `${ns}oneDeviceExplained`, // you were told that a vault in a folder is for one device only
+  syncNote: `${ns}oneDeviceExplained`, // you were told what to mind when the folder of a vault on this device syncs
   waiting: `${ns}waitingDeletes`, // { 'google:sub:kid': sealed note }: deletes waiting for room in the storage (session/waiting.js)
   askedDropbox: `${ns}askedDropbox`, // when Secure Box last went to Dropbox by itself to sign you in, or 'ended' (below), until a sign-in there works
   hint: (provider) => `secure-box.loginHint.${CLOUD_IDS.includes(provider) ? provider : 'google'}`,
@@ -57,12 +57,22 @@ function readText(storage, key) {
   }
 }
 
-// The vault used last.
-export function lastProvider() {
-  const saved = readText(localStorage, KEYS.provider);
-  return PROVIDERS.includes(saved) ? saved : null;
+// Where the vault used last is: the one this window had open, or (in a new window) this browser. So
+// with two windows on two vaults, each comes back to its own after a reload or a lock.
+const placeIn = (saved) => (PROVIDERS.includes(saved) ? saved : null);
+export const windowProvider = () => placeIn(readText(sessionStorage, KEYS.provider));
+export const lastProvider = () => windowProvider() || placeIn(readText(localStorage, KEYS.provider));
+export function rememberProvider(provider) {
+  write(localStorage, KEYS.provider, provider);
+  write(sessionStorage, KEYS.provider, provider);
 }
-export const rememberProvider = (provider) => write(localStorage, KEYS.provider, provider);
+/** The vault this window had open was moved: it comes back to it where the other window has it now. */
+export const forgetWindowProvider = () => write(sessionStorage, KEYS.provider, null);
+/** No place counts as the one used last any more: Secure Box was told to forget it. */
+export function forgetProvider() {
+  write(localStorage, KEYS.provider, null);
+  forgetWindowProvider();
+}
 
 // This device's vault: its key id and where it lives.
 /** This device's vault used last: { kid, where }. One in the browser's storage only counts where that experiment is on. */
@@ -85,7 +95,13 @@ export function rememberCloudVault(provider, identity, kid, app = '') {
   const account = { kid, app, ...(provider === 'dropbox' ? { id: identity.sub } : {}) };
   write(localStorage, KEYS.cloudVaults, { ...readJson(localStorage, KEYS.cloudVaults, {}), [cloudKey(provider, identity.email)]: account });
 }
+/** Whether a vault in any cloud was opened here before. */
+export const hadAnyCloudVault = () => Object.keys(readJson(localStorage, KEYS.cloudVaults, {})).length > 0;
 export const hadCloudVault = (provider, email) => Boolean(email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]);
+/** The key id of the vault this browser last opened there ('' if unknown). */
+export const cloudVaultKid = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.kid) || '');
+/** Whether this browser knows a vault with another master key than `kid`, so with a master password and Emergency Kit of its own. */
+export const knowsOtherKeys = (kid) => [deviceChoice()?.kid, ...Object.values(readJson(localStorage, KEYS.cloudVaults, {})).map((v) => v?.kid)].some((k) => k && k !== kid);
 /** The app Secure Box connected to that cloud as when this browser last opened the vault there ('' if unknown). */
 export const cloudVaultApp = (provider, email) => String((email && readJson(localStorage, KEYS.cloudVaults, {})[cloudKey(provider, email)]?.app) || '');
 /** The id of the account that was called `email` when this browser last opened its vault ('' if unknown). */
@@ -114,7 +130,6 @@ export const readHint = (provider) => readText(localStorage, KEYS.hint(provider)
 export function saveHint(email, provider) {
   if (email) write(localStorage, KEYS.hint(provider), email);
 }
-export const clearHint = (provider) => write(localStorage, KEYS.hint(provider), null);
 
 // Locks: when the last one happened (any window), and why this tab locked.
 export function lockedAt() {
@@ -152,9 +167,9 @@ export function watchSecretOnClipboard(fn) {
 export const clipboardExplained = () => readText(localStorage, KEYS.clipboardExplained) === '1';
 export const noteClipboardExplained = () => write(localStorage, KEYS.clipboardExplained, '1');
 
-// A vault in a folder says that it's for one device only, until OK (device.js, oneDeviceNote).
-export const oneDeviceExplained = () => readText(localStorage, KEYS.oneDeviceExplained) === '1';
-export const noteOneDeviceExplained = () => write(localStorage, KEYS.oneDeviceExplained, '1');
+// A vault in a folder says what to mind when that folder syncs, until OK (device.js, syncNote).
+export const syncNoteSeen = () => readText(localStorage, KEYS.syncNote) === '1';
+export const noteSyncNoteSeen = () => write(localStorage, KEYS.syncNote, '1');
 
 // Background sign-ins: at most one every 20 seconds per tab, so a problem can never loop.
 export const lastSilentSignIn = () => Number(readText(sessionStorage, KEYS.silent)) || 0;

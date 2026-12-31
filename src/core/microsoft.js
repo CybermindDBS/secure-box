@@ -10,18 +10,20 @@
  * The only permission asked for is Files.ReadWrite.AppFolder: Secure Box can see its own folder
  * in OneDrive ("Apps/Secure Box") and nothing else.
  */
+import { noteFolder } from './clouds.js';
 import { fromBase64Url, fromUtf8, randomBytes, toBase64Url, utf8 } from './crypto.js';
 import { browserOffline, cloudWords, registrationWords, worded } from './failure.js';
 import { redirectUri } from './google.js';
 import { watchPopup } from './popup.js';
-import { MAX_PIECE_ATTEMPTS, SMALL_REQUEST, backoff, fetchWithin, retryAfterOf, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
+import { MAX_PIECE_ATTEMPTS, SMALL_REQUEST, backoff, clearLate, fetchWithin, nothingThere, readAll, retryAfterOf, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
 
 const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const GRAPH_BETA = 'https://graph.microsoft.com/beta'; // contentStream is only in beta so far
 const APP_ROOT = '/me/drive/special/approot';
-// The ways to read a file's bytes, best first (see OneDrive.content).
-const READ_WAYS = ['stream', 'link', 'redirect'];
+// The ways to read a file's bytes, best first: all of them, or a part (see OneDrive.content).
+const READ_WAYS = { whole: ['stream', 'link', 'redirect'], part: ['link', 'redirect', 'stream'] };
+const WITH_LINK = 'content.downloadUrl'; // what a file's download link is called in $select
 const WHOLE_FILE_LIMIT = 256 * 1024 * 1024; // the most of one file kept in memory, when ranges don't work
 export const ONEDRIVE_SCOPE = 'Files.ReadWrite.AppFolder';
 const SCOPES = `openid profile email offline_access ${ONEDRIVE_SCOPE}`;
@@ -29,8 +31,11 @@ const PENDING_KEY = 'unibox.msoauth';
 const STATE_PREFIX = 'ms.';
 const POPUP_PREFIX = 'popup.'; // the pop-up relay in google.js passes these on
 const CHANNEL = 'unibox-auth';
-// Upload pieces must be multiples of 320 KiB; 10 MiB keeps requests few and memory low.
-export const ONEDRIVE_PIECE = 32 * 320 * 1024;
+// Upload pieces must be multiples of 320 KiB. They start at 10 MiB, and grow on a fast connection
+// (fileformat.js, createPieceWriter); a file that fits in the first goes in one request.
+const PIECE_UNIT = 320 * 1024;
+export const ONEDRIVE_PIECE = 32 * PIECE_UNIT;
+const LINK_LASTS = 20 * 60_000; // how long a download link is used: OneDrive's own last about an hour
 
 export class MicrosoftError extends Error {
   constructor(code, message, status = 0) {
@@ -180,7 +185,7 @@ export async function takeMicrosoftRedirect(clientId) {
   sessionStorage.removeItem(PENDING_KEY);
   try {
     if (!clientId) throw new MicrosoftError('setup', 'This copy of Secure Box isn’t set up for Microsoft sign-in.');
-    if (!pending || params.get('state') !== pending.state) throw new MicrosoftError('state', 'The sign-in response did not match this browser tab. Please try again.');
+    if (!pending || params.get('state') !== pending.state) throw new MicrosoftError('state', 'This sign-in was already used, or was started in another tab. Please sign in again.');
     const error = params.get('error');
     if (error) throw signInError(error, params.get('error_description') || '');
     const code = params.get('code');
@@ -300,7 +305,8 @@ async function graphError(res, label, granted = true) {
   }
   const { status } = res;
   const detail = `${status}${codes.length ? ` ${codes.join('/')}` : ''}`;
-  console.warn(`OneDrive: ${label} failed (${detail}).`, message);
+  // 412 (another device saved the vault first) is asked for with If-Match, and gone on from.
+  if (status !== 412) console.warn(`OneDrive: ${label} failed (${detail}).`, message);
   const has = (...names) => names.some((name) => codes.includes(name));
   const retryAfter = retryAfterOf(res);
   if (status === 401) return new MicrosoftError('expired', 'Your Microsoft access has ended. Reconnect to continue.', 401);
@@ -324,6 +330,23 @@ async function graphError(res, label, granted = true) {
   return oneDriveFailure('drive', status, said ? `OneDrive answered with an error: “${said}”` : `OneDrive answered with an error (${status})`, 'try again');
 }
 
+/** The first `length` bytes of a stream, as a stream. */
+function firstOf(stream, length) {
+  const reader = stream.getReader();
+  let left = length;
+  return new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (!done) controller.enqueue(value.length > left ? value.subarray(0, left) : value);
+      left -= done ? left : value.length;
+      if (left > 0) return;
+      controller.close();
+      reader.cancel().catch(() => {});
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+}
+
 export class OneDrive {
   /**
    * `granted()`: whether the sign-in has Secure Box's permission to use its folder.
@@ -334,7 +357,7 @@ export class OneDrive {
     this.granted = granted;
     this.onRefused = onRefused;
     this.urls = new Map(); // item id -> { url, until }: OneDrive's short-lived download links
-    this.way = null; // the way of reading files that last worked for this account
+    this.ways = {}; // the ways that last worked for this account: of reading a whole file, and a part
   }
 
   /**
@@ -376,38 +399,51 @@ export class OneDrive {
     return (await this.call(path, init, options)).json();
   }
 
-  /** What's in Secure Box's folder (its top level). */
+  /** What's in Secure Box's folder (its top level), with the files' download links (readText), and what the folder is called. */
   async listRoot() {
     const items = [];
-    for (let next = `${APP_ROOT}/children?$select=id,name,eTag,size,file,folder&$top=200`; next; ) {
+    for (let next = `${APP_ROOT}/children?$select=id,name,eTag,size,file,folder,parentReference,${WITH_LINK}&$top=200`; next; ) {
       const page = await this.json(next);
-      items.push(...(page.value || []));
+      for (const item of page.value || []) {
+        if (item.file) this.keepLink(item);
+        items.push(item);
+      }
       next = page['@odata.nextLink'] || '';
     }
+    this.noteRoot(items[0]);
     return items;
+  }
+
+  /** What `item`, one in Secure Box's folder, tells of that folder: its id, and what it's called there. */
+  noteRoot(item) {
+    const { id, name } = item?.parentReference || {};
+    if (id) this.root = id;
+    noteFolder('microsoft', name);
   }
 
   /**
    * A file's bytes, all of them or [start, end], as a Response: 206 for a range, or 200 with the
-   * whole file if OneDrive ignores the range. Three ways, best first; the one that works is
-   * remembered and tried first from then on:
+   * whole file if OneDrive ignores the range. Three ways; the one that works is remembered and
+   * tried first from then on:
    *   stream    Graph sends the bytes itself, to a request carrying the access token (contentStream).
+   *             One request, whatever is known of the file, but it always sends the whole file: a
+   *             part is read this way only when the others don't work.
    *   link      the file's short-lived download link, which needs no token. Microsoft is retiring
    *             these links, and asked for by name ($select) they're often left out already.
    *   redirect  /content, which redirects to that same link.
-   */
-  /**
    * Tried once each way here: whoever reads tries all of it again after a passing failure
    * (readText, readRange), so an outage isn't waited out once for each way.
    */
   async content(id, range) {
     const headers = range ? { Range: `bytes=${range[0]}-${range[1]}` } : {};
-    const ways = this.way ? [this.way, ...READ_WAYS.filter((w) => w !== this.way)] : READ_WAYS;
+    const what = range ? 'part' : 'whole';
+    const best = this.ways[what];
+    const ways = best ? [best, ...READ_WAYS[what].filter((w) => w !== best)] : READ_WAYS[what];
     let failure;
     for (const way of ways) {
       try {
         const res = await this.readVia(way, id, headers);
-        this.way = way;
+        this.ways[what] = way;
         return res;
       } catch (err) {
         if (err?.name === 'AbortError' || err?.code === 'expired' || err?.code === 'harmful') throw err; // no other way does better
@@ -441,10 +477,15 @@ export class OneDrive {
     const hit = this.urls.get(id);
     if (hit && hit.until > Date.now()) return hit.url;
     // The whole item: asked for by name ($select), the link is often left out.
-    const item = await this.json(`/me/drive/items/${encodeURIComponent(id)}`, {}, options);
-    const url = item['@microsoft.graph.downloadUrl'] || item['@content.downloadUrl'];
+    const url = this.keepLink(await this.json(`/me/drive/items/${encodeURIComponent(id)}`, {}, options));
     if (!url) throw new MicrosoftError('no-link', 'OneDrive didn’t offer a download link for that file.');
-    this.urls.set(id, { url, until: Date.now() + 20 * 60_000 });
+    return url;
+  }
+
+  /** The download link in OneDrive's details of a file, if it's there: kept, so reading that file needs no request for it. */
+  keepLink(item) {
+    const url = item['@microsoft.graph.downloadUrl'] || item['@content.downloadUrl'] || '';
+    if (url) this.urls.set(item.id, { url, until: Date.now() + LINK_LASTS });
     return url;
   }
 
@@ -452,14 +493,14 @@ export class OneDrive {
    * Where the streaming worker can fetch this file itself, with byte ranges, in one request (as
    * with Google Drive), best first: the file's download address, which needs no token (when
    * OneDrive doesn't list it, following /content finds it), then Graph's contentStream with the
-   * access token.
+   * access token (`whole`: it always sends the whole file).
    */
   async streamSources(id, { fresh = false } = {}) {
     if (fresh) this.urls.delete(id);
     const direct = await this.downloadUrl(id, { retry: 'never' })
       .catch(() => this.followContent(id))
       .catch(() => null);
-    const stream = { url: `${GRAPH_BETA}/me/drive/items/${encodeURIComponent(id)}/contentStream`, token: this.getToken() };
+    const stream = { url: `${GRAPH_BETA}/me/drive/items/${encodeURIComponent(id)}/contentStream`, token: this.getToken(), whole: true };
     return direct ? [{ url: direct }, stream] : [stream];
   }
 
@@ -468,7 +509,7 @@ export class OneDrive {
     const res = await this.call(`/me/drive/items/${encodeURIComponent(id)}/content`, { headers: { Range: 'bytes=0-0' } }, { retry: 'never', stream: true });
     Promise.resolve(res.body?.cancel()).catch(() => {}); // the whole file, if the range was ignored
     if (!res.url || new URL(res.url).hostname === 'graph.microsoft.com') return null; // not a download address
-    this.urls.set(id, { url: res.url, until: Date.now() + 20 * 60_000 });
+    this.urls.set(id, { url: res.url, until: Date.now() + LINK_LASTS });
     return res.url;
   }
 
@@ -495,37 +536,61 @@ export class OneDrive {
     }
   }
 
-  /** A text file, read again after a passing failure. */
+  /**
+   * A text file, read again after a passing failure. By its download link first, when a listing or
+   * a save has just brought it: OneDrive answers that in a third of the time. (A link always gives
+   * the file as it is now, not as it was when the link was made.)
+   */
   async readText(id) {
-    return retrying(async () => (await this.content(id)).text());
+    const link = this.urls.get(id);
+    if (link && link.until > Date.now()) {
+      try {
+        return await (await this.call(link.url, {}, { retry: 'never', auth: false })).text();
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        this.urls.delete(id);
+      }
+    }
+    return retrying(async () => new TextDecoder().decode(await readAll((await this.content(id)).body)));
   }
 
   /** Encrypted bytes [start, end], as a Response; read again after a passing failure. */
   async readRange(id, start, end) {
-    return retrying(() => this.readRangeOnce(id, start, end));
+    return retrying(() => this.readRangeOnce(id, start, end)).catch(nothingThere);
   }
 
   async readRangeOnce(id, start, end) {
     if (this.whole?.id === id) return new Response(this.whole.bytes.subarray(start, end + 1));
     if (!this.wholeOnly) {
       try {
-        const res = await this.content(id, [start, end]);
-        if (res.status === 206) return res;
-        // 200: OneDrive ignored the range and sent the whole file. Keep it (if it isn't huge), so
-        // the next pieces don't download all of it again.
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        if (bytes.length <= WHOLE_FILE_LIMIT) this.whole = { id, bytes };
-        return new Response(bytes.subarray(start, end + 1));
+        return await this.readPart(id, start, end);
       } catch (err) {
         if (err.code !== 'network') throw err;
-        // If a plain read works, this browser just can't ask for a range: read whole files from now on.
-        const bytes = new Uint8Array(await (await this.content(id)).arrayBuffer());
-        this.wholeOnly = true;
-        this.whole = { id, bytes };
+        // Perhaps this browser can't ask for a part. It's so if a plain request works, and one for
+        // the part still doesn't: whole files are read from then on.
+        const plain = await this.content(id);
+        plain.body?.cancel().catch(() => {});
+        try {
+          return await this.readPart(id, start, end);
+        } catch (again) {
+          if (again.code !== 'network') throw again;
+          this.wholeOnly = true;
+        }
       }
     }
-    if (this.whole?.id !== id) this.whole = { id, bytes: new Uint8Array(await (await this.content(id)).arrayBuffer()) };
+    if (this.whole?.id !== id) this.whole = { id, bytes: await readAll((await this.content(id)).body) };
     return new Response(this.whole.bytes.subarray(start, end + 1));
+  }
+
+  async readPart(id, start, end) {
+    const res = await this.content(id, [start, end]);
+    if (res.status === 206) return res;
+    // 200: the whole file, as if no range was asked for. From its start, it's passed on as it comes.
+    if (!start) return new Response(firstOf(res.body, end + 1));
+    // Kept (if it isn't huge), so the next pieces don't download all of it again.
+    const bytes = await readAll(res.body);
+    if (bytes.length <= WHOLE_FILE_LIMIT) this.whole = { id, bytes };
+    return new Response(bytes.subarray(start, end + 1));
   }
 
   async revision(id) {
@@ -539,6 +604,7 @@ export class OneDrive {
       { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: text },
       { timeout: timeFor(text.length) },
     );
+    this.noteRoot(item);
     return { id: item.id, eTag: item.eTag };
   }
 
@@ -553,22 +619,23 @@ export class OneDrive {
       { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(ifMatch ? { 'If-Match': ifMatch } : {}) }, body: text },
       { retry, timeout: timeFor(text.length) },
     );
-    this.urls.delete(id);
+    this.keepLink({ ...item, id });
     if (this.whole?.id === id) this.whole = null;
     return item.eTag;
   }
 
   /** The id of Secure Box's own folder. Some OneDrives don't make anything inside it by its alias. */
   async rootId() {
-    if (!this.root) this.root = (await this.json(APP_ROOT)).id;
+    if (!this.root) {
+      const { id, name } = await this.json(`${APP_ROOT}?$select=id,name`);
+      noteFolder('microsoft', name);
+      this.root = id;
+    }
     return this.root;
   }
 
-  /** A folder at the top of Secure Box's folder (made if it isn't there yet): its id. */
+  /** A folder at the top of Secure Box's folder, one that wasn't there when it was listed: made, or found by now. Its id. */
   async folder(name) {
-    const find = async () => (await this.listRoot()).find((i) => i.name === name && i.folder)?.id;
-    const found = await find();
-    if (found) return found;
     try {
       // No conflictBehavior: the default fails if the name is taken. Never 'replace', which
       // would throw away the files in the folder.
@@ -580,7 +647,7 @@ export class OneDrive {
       return item.id;
     } catch (err) {
       if (err.code !== 'exists') throw err;
-      const made = await find(); // another device made it a moment ago
+      const made = (await this.listRoot()).find((i) => i.name === name && i.folder)?.id; // another device made it meanwhile
       if (made) return made;
       throw err;
     }
@@ -611,34 +678,85 @@ export class OneDrive {
 
   /** A file by its path inside Secure Box's folder ("Encrypted files/<name>"): { id, size }, or null if there's none. */
   async fileAt(path) {
-    const res = await this.call(`${APP_ROOT}:/${path.split('/').map(encodeURIComponent).join('/')}?$select=id,size,file`, {}, { okStatuses: [404] });
+    const res = await this.call(`${APP_ROOT}:/${path.split('/').map(encodeURIComponent).join('/')}?$select=id,size,file,${WITH_LINK}`, {}, { okStatuses: [404] });
     if (res.status === 404) return null;
     const item = await res.json();
-    return item.file ? { id: item.id, size: Number(item.size) || 0 } : null;
+    if (!item.file) return null;
+    this.keepLink(item);
+    return { id: item.id, size: Number(item.size) || 0 };
   }
 
-  /** The files in a folder (by its id): [{ id, name, size }], every page of them. */
-  async listFolder(id) {
+  /**
+   * The files in a folder (by its id): [{ id, name, size }], every page of them; `onPage(files)` has
+   * each as it comes. The first one brings its files' download links too, so in a vault of up to 200
+   * files, reading one needs no request for its link. They make a page four times as long, and don't
+   * last, so the pages after it come without.
+   */
+  async listFolder(id, onPage = () => {}) {
     const out = [];
-    for (let next = `/me/drive/items/${encodeURIComponent(id)}/children?$select=id,name,size,file&$top=200`; next; ) {
+    for (let next = `/me/drive/items/${encodeURIComponent(id)}/children?$select=id,name,size,file,${WITH_LINK}&$top=200`; next; ) {
       const page = await this.json(next);
-      out.push(...(page.value || []).filter((i) => i.file).map((i) => ({ id: i.id, name: i.name, size: Number(i.size) || 0 })));
-      next = page['@odata.nextLink'] || '';
+      const files = (page.value || []).filter((i) => i.file);
+      if (!out.length) for (const item of files) this.keepLink(item);
+      const found = files.map((i) => ({ id: i.id, name: i.name, size: Number(i.size) || 0 }));
+      out.push(...found);
+      onPage(found);
+      next = (page['@odata.nextLink'] || '').replace(`%2c${WITH_LINK}`, '').replace(`,${WITH_LINK}`, '');
     }
     return out;
   }
 
   /**
-   * Starts a resumable upload into `parentId`. Returns send(piece, offset, total) for the piece
-   * writer: null until the last piece, then the new file's id. Starting one makes no file yet, so
-   * it's tried again freely. An upload OneDrive no longer knows (it ran out) is a MicrosoftError
-   * 'session-gone': that file starts over (files.js).
+   * Starts an upload into `parentId` (or into the folder `folderName` of Secure Box's own, which
+   * OneDrive then makes if needed). Returns send(piece, offset, total) for the piece writer: null
+   * until the last piece, then the new file's id. One that fits in a piece goes in one request.
    */
-  async startUpload({ parentId, folderName, name, signal, onWait }) {
-    // Into a folder by its id, or by its name inside Secure Box's folder (OneDrive makes it if needed).
-    const where = parentId ? `/me/drive/items/${encodeURIComponent(parentId)}` : `${APP_ROOT}:/${encodeURIComponent(folderName)}/`;
+  async startUpload({ parentId, folderName, name, size = Infinity, signal, onWait, keep }) {
+    const at = parentId ? `/me/drive/items/${encodeURIComponent(parentId)}:/${encodeURIComponent(name)}` : `${APP_ROOT}:/${encodeURIComponent(folderName)}/${encodeURIComponent(name)}`;
+    return size <= ONEDRIVE_PIECE ? this.startSmall({ at, signal, onWait, keep }) : this.startResumable({ at, name, signal, onWait, keep });
+  }
+
+  /** Deletes the file at the path `at`; fails if there's none. */
+  async removeAt(at) {
+    await this.remove((await this.json(`${at}?$select=id`)).id);
+  }
+
+  startSmall({ at, signal, onWait, keep }) {
+    let maybe = false; // it may have arrived, though no answer said so
+    const send = async (bytes) => {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const init = { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes, signal };
+          const item = await (await this.send(`${GRAPH}${at}:/content?@microsoft.graph.conflictBehavior=fail`, init, { timeout: timeFor(bytes.length) })).json();
+          this.keepLink(item);
+          return item.id;
+        } catch (err) {
+          if ((maybe || keep) && err.code === 'exists') {
+            // It did arrive, and only the answer was lost.
+            const there = await this.json(`${at}?$select=id,size`);
+            if (Number(there.size) === bytes.length) return there.id;
+          }
+          maybe ||= transient(err) || Boolean(signal?.aborted);
+          if (await waitForConnection(err, signal, onWait)) attempt = 0;
+          else if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
+          else await wait(backoff(attempt - 1, err.retryAfter), signal);
+        }
+      }
+    };
+    send.abort = async () => {
+      if (maybe && !keep) clearLate(() => this.removeAt(at));
+    };
+    send.pieceSize = ONEDRIVE_PIECE;
+    return send;
+  }
+
+  /**
+   * Starting a resumable upload makes no file yet, so it's tried again freely. One OneDrive no longer
+   * knows (it ran out) is a MicrosoftError 'session-gone': that file starts over (files.js).
+   */
+  async startResumable({ at, name, signal, onWait, keep }) {
     const session = await this.json(
-      `${where}${parentId ? ':/' : ''}${encodeURIComponent(name)}:/createUploadSession`,
+      `${at}:/createUploadSession`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -655,7 +773,9 @@ export class OneDrive {
         if (err?.status === 404 || err?.status === 410) err.code = 'session-gone';
         throw err;
       });
+    let ending = false; // its last piece is on its way: that makes the file, with or without an answer
     const send = async (piece, offset, total) => {
+      ending = offset + piece.length >= total;
       let from = offset;
       let bytes = piece;
       for (let attempt = 1; ; attempt++) {
@@ -685,7 +805,11 @@ export class OneDrive {
       }
     };
     send.pieceSize = ONEDRIVE_PIECE;
-    send.abort = () => this.call(uploadUrl, { method: 'DELETE' }, { auth: false, okStatuses: [404], retry: 'never' }).catch(() => {}); // it runs out by itself anyway
+    send.pieceUnit = PIECE_UNIT;
+    send.abort = async () => {
+      await this.call(uploadUrl, { method: 'DELETE' }, { auth: false, okStatuses: [404], retry: 'never' }).catch(() => {}); // it runs out by itself anyway
+      if (ending && !keep) clearLate(() => this.removeAt(at));
+    };
     return send;
   }
 }

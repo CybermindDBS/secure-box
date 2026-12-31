@@ -799,7 +799,8 @@ export function safeHref(value) {
 // ---------------------------------------------------------------------------
 // CSV import / export (Chrome, Firefox, Bitwarden, 1Password, LastPass, ...)
 // ---------------------------------------------------------------------------
-export function parseCsv(input) {
+/** The rows of a CSV; `mark` is what separates their values. */
+export function parseCsv(input, mark = ',') {
   const src = input.replace(/^﻿/, '');
   const rows = [];
   let row = [];
@@ -820,7 +821,7 @@ export function parseCsv(input) {
       }
     } else if (c === '"') {
       quoted = true;
-    } else if (c === ',') {
+    } else if (c === mark) {
       row.push(field);
       field = '';
     } else if (c === '\n' || c === '\r') {
@@ -844,36 +845,51 @@ const CSV_COLUMNS = {
   title: ['name', 'title', 'account', 'item name', 'entry'],
   url: ['url', 'login_uri', 'uri', 'website', 'web site', 'login url', 'site'],
   username: ['username', 'login_username', 'user name', 'login name', 'login', 'user', 'email', 'e-mail'],
-  password: ['password', 'login_password', 'pass'],
+  password: ['password', 'login_password', 'pass', 'pwd'],
   notes: ['note', 'notes', 'extra', 'comments', 'comment'],
   type: ['type'],
 };
+// What other password managers have a place for and Secure Box hasn't: kept in the item's notes, so
+// nothing is lost once the CSV is deleted. A key for one-time codes may be the only one there is.
+const ONE_TIME_KEYS = ['totp', 'login_totp', 'otpauth', 'otpsecret', 'otpurl', 'otp'];
+const MORE_USERNAMES = ['username2', 'username3', ...CSV_COLUMNS.username];
+const CUSTOM_FIELDS = ['fields'];
+export const ONE_TIME_KEY = 'Key for one-time codes: ';
 
+/** What separates the values: a comma, or what a spreadsheet saved instead (";", a tab), by the first line. */
+function markOf(input) {
+  const [line] = input.replace(/^\uFEFF/, '').split(/[\r\n]/, 1);
+  const columns = (mark) => parseCsv(line, mark)[0]?.length || 0;
+  return [';', '\t'].reduce((best, mark) => (columns(mark) > columns(best) ? mark : best), ',');
+}
+
+/** The items in a CSV that a browser or a password manager exported (or Secure Box: itemsToCsv). */
 export function itemsFromCsv(input) {
-  const rows = parseCsv(input);
+  const rows = parseCsv(input, markOf(input));
   if (rows.length < 2) throw new VaultError('bad-csv', 'The CSV file has no rows to import.');
   const header = rows[0].map((h) => h.trim().toLowerCase());
+  const columnsOf = (names) => [...new Set(names.map((name) => header.indexOf(name)).filter((index) => index >= 0))];
   const col = {};
-  for (const [field, names] of Object.entries(CSV_COLUMNS)) {
-    for (const name of names) {
-      const index = header.indexOf(name);
-      if (index >= 0) {
-        col[field] = index;
-        break;
-      }
-    }
-  }
+  for (const [field, names] of Object.entries(CSV_COLUMNS)) [col[field]] = columnsOf(names);
+  const [usernames, codeKeys, customFields] = [MORE_USERNAMES, ONE_TIME_KEYS, CUSTOM_FIELDS].map(columnsOf);
   if (col.password === undefined && col.username === undefined && col.notes === undefined) {
     throw new VaultError('bad-csv', 'No username, password or notes column found. Export a CSV from your old password manager and try again.');
   }
   const items = [];
   for (const row of rows.slice(1)) {
     const get = (field) => (col[field] === undefined ? '' : row[col[field]] ?? '');
+    const filled = (columns) => [...new Set(columns.map((index) => String(row[index] ?? '').trim()).filter(Boolean))];
     let url = get('url').trim();
     if (url === 'http://sn') url = ''; // LastPass marks secure notes this way
-    const username = get('username');
+    const known = filled(usernames);
+    const username = get('username').trim() ? get('username') : known[0] || '';
     const password = get('password');
-    const notes = get('notes');
+    const more = [
+      ...known.filter((name) => name !== username.trim()).map((name) => `${name.includes('@') ? 'Email' : 'Username'}: ${name}`),
+      ...filled(codeKeys).map((key) => ONE_TIME_KEY + key),
+      ...filled(customFields),
+    ];
+    const notes = [get('notes'), ...more].filter(Boolean).join('\n');
     const declared = get('type').trim().toLowerCase();
     const isNote =
       ['note', 'securenote', 'secure note', 'secure_note'].includes(declared) || (!username && !password && !url && !!notes);

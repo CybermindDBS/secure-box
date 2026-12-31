@@ -2,8 +2,12 @@ import { useState } from 'react';
 import { passwordStrength } from '../../core/keyring.js';
 import { Icon } from './Icon.jsx';
 
-// Password managers shouldn't offer to save (or fill) the master password and secrets typed here.
-const NO_AUTOFILL = { autoComplete: 'off', autoCapitalize: 'off', spellCheck: false, 'data-1p-ignore': true, 'data-lpignore': 'true', 'data-bwignore': true };
+/**
+ * For every field that can hold something secret. Password managers shouldn't offer to save (or fill) it, and
+ * the browser shouldn't keep it: to bring a page back as you left it, it writes what's in the page's fields to
+ * its session file on the disk, unless autocomplete is off (tests/source.test.mjs checks that no field forgets).
+ */
+export const NO_AUTOFILL = { autoComplete: 'off', autoCapitalize: 'off', spellCheck: false, 'data-1p-ignore': true, 'data-lpignore': 'true', 'data-bwignore': true };
 
 /**
  * A password field with a Show button, and a subtle "Caps Lock is on" while it is (#18).

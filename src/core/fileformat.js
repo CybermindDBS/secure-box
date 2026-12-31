@@ -18,6 +18,7 @@
  * and huge files never have to fit in memory.
  */
 import { decryptAesGcm, encryptAesGcm, fromBase64Url, importAesKey, padme, randomBytes, toBase64Url, wipe } from './crypto.js';
+import { bytesIn } from './failure.js';
 
 export const CHUNK_SIZE = 1024 * 1024;
 export const HEADER_BYTES = 35;
@@ -39,6 +40,9 @@ export class FileCryptoError extends Error {
     this.name = 'FileCryptoError';
   }
 }
+
+/** What's stored for a file isn't the copy that was made of it (the streaming worker says it in the same words: stream-core.js). */
+const REPLACED = 'This file’s encrypted copy was replaced by something else, so it can’t be opened.';
 
 export function uuidToBytes(id) {
   const hex = String(id).replace(/-/g, '');
@@ -117,7 +121,7 @@ export async function encryptFile({ file, fileId, thumbnail = null, rawKey = nul
     const start = i * chunk;
     const end = Math.min(plan.padded, start + chunk);
     const plain = new Uint8Array(end - start); // zero-filled: anything past the real size is padding
-    if (start < file.size) plain.set(new Uint8Array(await file.slice(start, Math.min(end, file.size)).arrayBuffer()));
+    if (start < file.size) plain.set(await bytesIn(file, start, Math.min(end, file.size)));
     const last = i === plan.contentChunks - 1;
     const { ciphertext } = await encryptAesGcm(key, plain, header, nonceFor(prefix, i, last ? FLAG.contentLast : FLAG.content));
     await write(ciphertext);
@@ -144,7 +148,7 @@ class StreamReader {
         this.length += value.length;
       }
     }
-    if (this.length < n) throw new FileCryptoError('The encrypted file is incomplete — it may be damaged.');
+    if (this.length < n) throw new FileCryptoError('This file’s encrypted copy is incomplete: it was cut short.');
   }
 
   async read(n) {
@@ -209,10 +213,10 @@ export async function decryptFile(stream, entry, { part = 'content', onProgress,
     const chunk = entry.chunk || CHUNK_SIZE;
     const plan = layout({ size: entry.size, thumbBytes: entry.thumbBytes || 0, chunk });
     const header = await reader.read(HEADER_BYTES);
-    if (!MAGIC.every((byte, i) => header[i] === byte)) throw new FileCryptoError('This is not a Secure Box encrypted file.');
-    if (new DataView(header.buffer).getUint32(8) !== chunk) throw new FileCryptoError('The encrypted file does not match its record.');
+    if (!MAGIC.every((byte, i) => header[i] === byte)) throw new FileCryptoError(REPLACED);
+    if (new DataView(header.buffer).getUint32(8) !== chunk) throw new FileCryptoError(REPLACED);
     const idBytes = uuidToBytes(entry.id);
-    if (!idBytes.every((byte, i) => header[19 + i] === byte)) throw new FileCryptoError('The encrypted file belongs to a different record.');
+    if (!idBytes.every((byte, i) => header[19 + i] === byte)) throw new FileCryptoError(REPLACED);
     const prefix = header.slice(12, 19);
 
     const thumb = part === 'thumb';
@@ -234,7 +238,7 @@ export async function decryptFile(stream, entry, { part = 'content', onProgress,
       try {
         plain = await decryptAesGcm(key, nonceFor(prefix, i, flag), sealed, header);
       } catch {
-        throw new FileCryptoError('This file failed its integrity check — it is damaged or was tampered with.');
+        throw new FileCryptoError('This file failed its integrity check: its encrypted copy is damaged or was tampered with.');
       }
       const usable = Math.max(0, Math.min(plain.length, keep - produced));
       if (usable) parts.push(plain.subarray(0, usable));
@@ -242,7 +246,7 @@ export async function decryptFile(stream, entry, { part = 'content', onProgress,
       onProgress?.((i + 1) / chunks);
     }
     if (!thumb && !(await reader.atEnd())) {
-      throw new FileCryptoError('The encrypted file has unexpected extra data — it may have been tampered with.');
+      throw new FileCryptoError('This file’s encrypted copy has extra data at its end: it was changed after it was made.');
     }
     return parts;
   } finally {
@@ -250,12 +254,25 @@ export async function decryptFile(stream, entry, { part = 'content', onProgress,
   }
 }
 
+// A piece sent this fast (ms) makes the next one twice as big; one that took this long, half as big.
+const QUICK_PIECE = 2_500;
+const SLOW_PIECE = 10_000;
+
+/** Whether the browser says this device has little memory (Chrome does; others don't tell). */
+export const littleMemory = () => (globalThis.navigator?.deviceMemory ?? 8) <= 4;
+
 /**
- * Collects ciphertext and hands it to `send(piece, offset, total)` in pieces of `pieceSize`
- * (Google Drive's resumable uploads need multiples of 256 KiB, except the last piece).
+ * Collects ciphertext and hands it to `send(piece, offset, total)` in pieces, the first of
+ * `pieceSize` (or `send.pieceSize`). Where `send.pieceUnit` says what every piece but the last must
+ * be a multiple of (256 KiB in Google Drive, say), they follow the connection: each request costs
+ * the same time however much it carries, so on a fast one small pieces leave it idle for most of
+ * it, and on a slow one a small piece loses less when it breaks off.
  */
-export function createPieceWriter({ total, send, pieceSize = 8 * 1024 * 1024, onProgress }) {
+export function createPieceWriter({ total, send, pieceSize = send.pieceSize || 8 * 1024 * 1024, onProgress }) {
   const pending = [];
+  const unit = send.pieceUnit || 0;
+  const [least, most] = unit ? [Math.max(unit, pieceSize / 4), pieceSize * (littleMemory() ? 2 : 4)] : [pieceSize, pieceSize];
+  let size = pieceSize;
   let pendingLength = 0;
   let offset = 0;
   let result = null;
@@ -280,10 +297,14 @@ export function createPieceWriter({ total, send, pieceSize = 8 * 1024 * 1024, on
       pending.push(bytes);
       pendingLength += bytes.length;
       const final = offset + pendingLength === total;
-      while (pendingLength >= pieceSize || (final && pendingLength > 0)) {
-        const size = final && pendingLength <= pieceSize ? pendingLength : pieceSize;
-        result = await send(take(size), offset, total);
-        offset += size;
+      while (pendingLength >= size || (final && pendingLength > 0)) {
+        const length = Math.min(pendingLength, size);
+        const started = performance.now();
+        result = await send(take(length), offset, total);
+        offset += length;
+        const took = performance.now() - started;
+        if (length === size && took < QUICK_PIECE) size = Math.min(most, size * 2);
+        else if (took > SLOW_PIECE) size = Math.max(least, size / 2);
         onProgress?.(offset / total);
       }
       if (offset + pendingLength > total) throw new FileCryptoError('Encrypted size mismatch.');

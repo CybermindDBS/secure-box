@@ -14,6 +14,7 @@ import {
   unlockWithPassword,
   unlockWithRecovery,
   verifyRevision,
+  whyNotBackup,
   withNewPassword,
   withNewRecovery,
 } from '../src/core/keyring.js';
@@ -109,6 +110,26 @@ test('files picked in the wrong place are recognised', async () => {
   assert.equal(keyFileKind(recovery.text), 'kit');
   assert.equal(keyFileKind('name,username,password\nGitHub,me,secret'), 'other');
   assert.equal(keyFileKind('{"format":"secure-box-vault"}'), 'other');
+  assert.equal(keyFileKind(serializeKeyring(doc).slice(0, 300)), 'keyring', 'cut off, but plainly one');
+
+  // Chosen as a key ring backup: what's said about one that can't be used.
+  const why = (name, text) => {
+    try {
+      parseKeyring(text);
+    } catch (err) {
+      return whyNotBackup(name, text, err);
+    }
+    return 'fine';
+  };
+  assert.equal(why('a.json', serializeKeyring(doc)), 'fine');
+  assert.equal(why('Kit.txt', emergencyKitText({ email: 'you@example.com', recovery })), '“Kit.txt” is an Emergency Kit, not a key ring backup. A key ring backup is the .json file saved with ⋯ → Key ring backup.');
+  assert.equal(why('a.csv', 'name,username,password'), '“a.csv” isn’t a Secure Box key ring backup. It’s the .json file saved with ⋯ → Key ring backup.');
+  const damaged = '“a.json” is a key ring backup, but it’s damaged, so it can’t be read. Choose another copy of it, if you have one.';
+  assert.equal(why('a.json', serializeKeyring(doc).slice(0, 300)), damaged);
+  assert.equal(why('a.json', JSON.stringify({ ...doc, recovery: {} })), damaged);
+  // Newer ones may look different inside: they're never called damaged.
+  assert.equal(why('a.json', JSON.stringify({ format: doc.format, version: 2, slots: [] })), '“a.json” was saved by a newer version of Secure Box. Reload this page to get the newest Secure Box, then try again.');
+  assert.equal(why('a.json', JSON.stringify({ format: 'other-keyring', version: 1 })), 'This key ring was made by another version of Secure Box (“other-keyring”), so this one can’t open it.');
 });
 
 test('an old key ring backup keeps opening with the password of its day, and gives the same master key', async () => {

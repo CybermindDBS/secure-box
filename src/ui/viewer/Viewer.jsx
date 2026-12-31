@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { canThumbnail, extOf, formatBytes, kindOf, typeLabel, viewerFor, TEXT_SNIFF_LIMIT } from '../../core/filetypes.js';
 import { looksLikeText } from '../../core/readers.js';
-import { modalClosed, modalOpened, toast } from '../../session/bridge.js';
+import { askWorker, whenStopped, whyStopped } from '../../core/stream.js';
+import { modalClosed, modalOpened, modals, toast } from '../../session/bridge.js';
 import { connected, driveFresh, ensureDrive, reconnectAfterRefusal } from '../../session/cloud.js';
-import { waitsOut } from '../../session/explain.js';
+import { tellFailed, waitsOut } from '../../session/explain.js';
 import { KIND_ICON, copyGone, deleteEntries, download, fetchBytes, fetchRange, fileForSharing, files, folderPath, isMissingCopy, missingCopyText, moveEntries, noteCopy, releaseUrls, renameEntry, sourceUrl } from '../../session/files.js';
 import { formatDate } from '../../session/io.js';
 import { companyName } from '../../session/places.js';
@@ -28,11 +29,11 @@ const canShareFiles = () => typeof navigator.share === 'function' && typeof navi
 // ---------------------------------------------------------------------------
 // Photos: fit, zoom, rotate, pan; on touch, pinch, double-tap and swipe
 // ---------------------------------------------------------------------------
-function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
+/** `onZoom('Fit' | '120%')`: what the photo is shown at now, for the figure in the bar. */
+function ImageStage({ file, url, control, onZoom, onSwipe, onMissing, onFailed, onRetry }) {
   const wrapRef = useRef(null);
   const imgRef = useRef(null);
   const view = useRef({ zoom: 1, rotate: 0, fit: true, fitZoom: 1, touchZoomAt: -Infinity });
-  const [label, setLabel] = useState('Fit');
 
   const apply = useCallback(() => {
     const img = imgRef.current;
@@ -48,8 +49,8 @@ function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
       if (img.clientWidth && img.naturalWidth) v.fitZoom = img.clientWidth / img.naturalWidth;
     } else img.style.width = `${Math.round(img.naturalWidth * v.zoom)}px`;
     img.style.transform = `rotate(${v.rotate}deg)`;
-    setLabel(v.fit ? 'Fit' : `${Math.round(v.zoom * 100)}%`);
-  }, []);
+    onZoom(v.fit ? 'Fit' : `${Math.round(v.zoom * 100)}%`);
+  }, [onZoom]);
 
   const currentZoom = () => (view.current.fit ? imgRef.current.clientWidth / (imgRef.current.naturalWidth || 1) : view.current.zoom);
   const zoomAt = (zoom, x, y, anchor = null) => {
@@ -89,7 +90,6 @@ function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
         view.current.rotate = (view.current.rotate + 90) % 360;
         apply();
       },
-      label: () => label,
     };
     return () => {
       control.current = null;
@@ -220,10 +220,12 @@ function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
         onError={async (e) => {
           // Not a broken picture: its encrypted copy went missing since the vault opened, it
           // couldn't be read (the cloud failing, say), or this browser can't show its kind.
-          const { text, missing, status } = await readProblem(e.currentTarget.currentSrc || url);
+          const { text, missing, status, again } = await readProblem(e.currentTarget.currentSrc || url);
+          if (again) return onRetry();
           if (missing) return onMissing();
           const ext = extOf(file.name);
-          onFailed(Object.assign(new Error(text || `This browser can’t show ${ext ? `.${ext}` : 'this kind of'} pictures. Download it to see it in another app.`), { status: text ? status : 0 }));
+          const why = SHOWN.has(ext) ? 'It seems to be damaged. Download it to try another app.' : `This browser can’t show ${ext ? `.${ext}` : 'this kind of'} pictures. Download it to see it in another app.`;
+          onFailed(Object.assign(new Error(text || why), { status: text ? status : 0 }));
         }}
         onDoubleClick={() => {
           // Touch double-taps are handled above; skip the dblclick some browsers add.
@@ -231,7 +233,6 @@ function ImageStage({ file, url, control, onSwipe, onMissing, onFailed }) {
           control.current?.toggleFit();
         }}
       />
-      <span hidden>{label}</span>
     </div>
   );
 }
@@ -279,7 +280,7 @@ function ShareButton({ file, primary = false }) {
   if (!canShareFiles() || file.size > 300 * 1024 * 1024) return null;
   const share = async () => {
     if (ready) {
-      await navigator.share({ files: [ready], title: file.name }).catch((err) => err.name === 'AbortError' || toast(err.message, 'error'));
+      await navigator.share({ files: [ready], title: file.name }).catch((err) => err.name === 'AbortError' || toast(`Couldn’t open “${file.name}” in another app`, 'error', { detail: 'Try again, or download it and open it there.' }));
       return;
     }
     setBusy(true);
@@ -289,7 +290,7 @@ function ShareButton({ file, primary = false }) {
       // Decrypting took a moment: sharing needs a fresh tap.
       setReady(prepared);
     } catch (err) {
-      if (err?.code !== 'cancelled') toast(err.message, 'error');
+      if (err?.code !== 'cancelled') tellFailed(`open “${file.name}” in another app`, err);
     } finally {
       setBusy(false);
     }
@@ -332,7 +333,7 @@ function Failed({ file, err, onRetry, title = '' }) {
       </Message>
     );
   }
-  const passing = waitsOut(err);
+  const passing = waitsOut(err) || err?.code === 'permission'; // Try again asks for the folder again (ensureDrive)
   return (
     <Message file={file} title={title || `Can’t show this ${nounOf(file)}${passing ? ' right now' : ''}`} text={err?.message || 'Something went wrong while decrypting it.'}>
       {passing && onRetry ? <TryAgainButton onClick={onRetry} /> : null}
@@ -355,13 +356,19 @@ const DownloadButton = ({ file, primary = true }) => (
 async function readProblem(src) {
   if (!src || src.startsWith('blob:')) return { text: '' };
   try {
-    const res = await fetch(src, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' });
+    let again = false; // the worker is back: it can be opened now
+    const res = await askWorker(src, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' }, () => (again = true));
     const text = await res.text();
-    return res.ok ? { text: '' } : { text: text.slice(0, 300) || `The file couldn’t be read (${res.status}).`, missing: res.status === 404, status: res.status };
+    if (!res.ok) return { text: text.slice(0, 300) || `The file couldn’t be read (${res.status}).`, missing: res.status === 404, status: res.status };
+    const stop = await whyStopped(src); // its start can be read, but not all of it
+    return stop ? { text: stop.why, missing: stop.status === 404, status: stop.status } : { text: '', again };
   } catch (err) {
     return { text: err?.message || 'The file couldn’t be read.', status: 503 };
   }
 }
+
+// Pictures every browser Secure Box runs in can show.
+const SHOWN = new Set(['jpg', 'jpeg', 'jfif', 'png', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico']);
 
 // Containers whose sound is often in a format browsers don't play (AC-3, DTS…).
 const ODD_SOUND = new Set(['mkv', 'avi', 'mov', 'wmv', 'ts', 'm2ts', 'mpg', 'mpeg']);
@@ -371,6 +378,20 @@ function MediaStage({ file, url, tag, stoppedAt, onMissing, onFailed, onRetry })
   const ref = useRef(null);
   const [problem, setProblem] = useState(null); // { title, text }
   const [silent, setSilent] = useState(false);
+  // It plays as soon as it can. With `autoplay` alone, a browser on a computer first waits until it
+  // expects to get through without a pause: a big video then stays on its loading ring until you
+  // press Play. Where it may only play after a click (Safari), its Play button is there.
+  useEffect(() => {
+    const media = ref.current;
+    if (!media) return undefined;
+    media.play().catch(() => {});
+    return () => {
+      media.pause();
+      media.removeAttribute('src');
+      media.load();
+    };
+  }, [url, tag]);
+  // Apart from the above: a sync gives the same file a new record, and the video plays on.
   useEffect(() => {
     const media = ref.current;
     if (!media) return undefined;
@@ -381,15 +402,19 @@ function MediaStage({ file, url, tag, stoppedAt, onMissing, onFailed, onRetry })
     };
     const onError = async () => {
       stoppedAt.current = media.currentTime;
-      const { text: read, missing, status } = await readProblem(media.currentSrc || media.src);
+      const broke = media.error?.code === 2; // MEDIA_ERR_NETWORK: it couldn't be read on, so it isn't its format
+      const { text: read, missing, status, again } = await readProblem(media.currentSrc || media.src);
+      if (again) return onRetry();
       if (missing) return onMissing();
       if (status === 401 || (!read && !driveFresh(30_000))) return onFailed(Object.assign(new Error(read), { status: 401 }));
       const ext = extOf(file.name);
-      const passing = waitsOut({ status });
+      const passing = waitsOut({ status }) || (broke && !read);
+      // Of a kind it plays, it may still not know the format inside (a phone's HEVC video, say).
+      const why = media.canPlayType(file.type || '') ? 'It’s in a format this browser doesn’t play, or it’s damaged.' : `This browser doesn’t play ${ext ? `.${ext}` : 'this kind of'} ${tag} files.`;
       setProblem(
-        read
-          ? { title: `Can’t play this file${passing ? ' right now' : ''}`, text: read, passing }
-          : { title: `Can’t play this ${tag}`, text: `This browser doesn’t play ${ext ? `.${ext}` : 'this kind of'} ${tag} files. Download it${canShareFiles() ? ', or open it in another app,' : ''} to play it there.` },
+        read || broke
+          ? { title: `Can’t play this file${passing ? ' right now' : ''}`, text: read || 'It couldn’t be read any further. Try again.', passing }
+          : { title: `Can’t play this ${tag}`, text: `${why} Download it${canShareFiles() ? ', or open it in another app,' : ''} to play it there.` },
       );
     };
     // Plays, but no sound comes out: the sound may be in a format the browser can't play.
@@ -409,9 +434,6 @@ function MediaStage({ file, url, tag, stoppedAt, onMissing, onFailed, onRetry })
       media.removeEventListener('loadedmetadata', goOn);
       media.removeEventListener('error', onError);
       media.removeEventListener('playing', onPlaying);
-      media.pause();
-      media.removeAttribute('src');
-      media.load();
     };
   }, [file, url, tag]);
   if (problem) {
@@ -468,14 +490,7 @@ function DocStage({ file, kind, note, onMissing, onRetry }) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file, kind]);
-  if (!doc) {
-    return (
-      <div className="viewer-loading">
-        <Spinner />
-        <span>Decrypting…</span>
-      </div>
-    );
-  }
+  if (!doc) return <Decrypting />;
   if (doc.error) return <Failed file={file} err={doc.failure || { message: doc.error }} onRetry={onRetry} />;
   const office = ['docx', 'xlsx', 'pptx', 'odt', 'ods', 'odp', 'rtf', 'epub'].includes(kind);
   return (
@@ -511,7 +526,65 @@ function DocStage({ file, kind, note, onMissing, onRetry }) {
   );
 }
 
-function PdfStage({ file, url, onMissing, onRetry }) {
+/** What a frame has to show by now: '' while nothing has come, else its type. */
+function typeIn(frame) {
+  try {
+    const page = frame.contentDocument;
+    if (page) return page.URL === 'about:blank' ? '' : page.contentType;
+  } catch {
+    /* as below */
+  }
+  return 'application/pdf'; // the browser's own viewer, where a page can't look into that
+}
+
+/**
+ * A PDF in the browser's own viewer. A frame shows whatever comes, so what it can't say is said
+ * here, as for any other file: that the file is on its way, and why it can't be read.
+ */
+function NativePdf({ file, url, onMissing, onFailed, onRetry }) {
+  const frame = useRef(null);
+  const [there, setThere] = useState(false);
+  useEffect(() => {
+    let over = false;
+    const failed = (why, status) => {
+      if (over) return;
+      over = true;
+      if (status === 404) onMissing();
+      else onFailed(Object.assign(new Error(why), { status }));
+    };
+    const forget = whenStopped(url, failed);
+    const timer = setInterval(async () => {
+      const type = typeIn(frame.current);
+      if (!type) return;
+      clearInterval(timer);
+      if (type === 'application/pdf') return setThere(true);
+      // The worker's words, or a page of the site's host: this window had lost its worker, and has it back now.
+      const { text, status, again } = await readProblem(url);
+      if (!again || text) failed(text || 'The file couldn’t be read. Try again.', status || 503);
+      else if (!over) onRetry();
+    }, 100);
+    return () => {
+      over = true;
+      forget();
+      clearInterval(timer);
+    };
+  }, [url]);
+  return (
+    <>
+      <iframe ref={frame} className={`viewer-pdf ${there ? '' : 'is-waiting'}`} title={file.name} src={url} />
+      {there ? null : <Decrypting />}
+    </>
+  );
+}
+
+const Decrypting = () => (
+  <div className="viewer-loading">
+    <Spinner />
+    <span>Decrypting…</span>
+  </div>
+);
+
+function PdfStage({ file, url, onMissing, onFailed, onRetry }) {
   const [bytes, setBytes] = useState(null);
   const [error, setError] = useState(null);
   const native = nativePdf();
@@ -525,21 +598,14 @@ function PdfStage({ file, url, onMissing, onRetry }) {
       alive = false;
     };
   }, [file, native]);
-  if (native) return <iframe className="viewer-pdf" title={file.name} src={url} />;
+  if (native) return <NativePdf file={file} url={url} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
   if (error) return <Failed file={file} err={error} onRetry={onRetry} />;
-  if (!bytes) {
-    return (
-      <div className="viewer-loading">
-        <Spinner />
-        <span>Decrypting…</span>
-      </div>
-    );
-  }
-  return <PdfView bytes={bytes} name={file.name} />;
+  if (!bytes) return <Decrypting />;
+  return <PdfView bytes={bytes} name={file.name} onFailed={setError} />;
 }
 
 /** Chooses what to show, after decrypting the start of the file if its type is unknown. */
-function Stage({ file, control, onSwipe }) {
+function Stage({ file, control, onZoom, onSwipe }) {
   const [what, setWhat] = useState({ kind: 'loading' }); // `attempt`: the one it's from
   const [attempt, setAttempt] = useState(0); // Try again: the file is looked for anew
   const stoppedAt = useRef(0); // where a sound or video stopped when it couldn't be read any further
@@ -583,21 +649,16 @@ function Stage({ file, control, onSwipe }) {
   // Each attempt gets a view of its own (the key): one that failed would go on saying so.
   switch (what.kind) {
     case 'loading':
-      return (
-        <div className="viewer-loading">
-          <Spinner />
-          <span>Decrypting…</span>
-        </div>
-      );
+      return <Decrypting />;
     case 'missing':
       return <MissingCopy file={file} onRetry={onRetry} />;
     case 'image':
-      return <ImageStage key={what.attempt} file={file} url={what.url} control={control} onSwipe={onSwipe} onMissing={onMissing} onFailed={onFailed} />;
+      return <ImageStage key={what.attempt} file={file} url={what.url} control={control} onZoom={onZoom} onSwipe={onSwipe} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
     case 'video':
     case 'audio':
       return <MediaStage key={what.attempt} file={file} url={what.url} tag={what.kind} stoppedAt={stoppedAt} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
     case 'pdf':
-      return <PdfStage key={what.attempt} file={file} url={what.url} onMissing={onMissing} onRetry={onRetry} />;
+      return <PdfStage key={what.attempt} file={file} url={what.url} onMissing={onMissing} onFailed={onFailed} onRetry={onRetry} />;
     case 'doc':
       return <DocStage key={what.attempt} file={file} kind={what.doc} note={what.note} onMissing={onMissing} onRetry={onRetry} />;
     case 'failed':
@@ -687,8 +748,10 @@ export function Viewer() {
 
   // Swipe left/right on documents and messages to change file (photos do their own).
   const swipe = useRef(null);
+  // Keys are heard on the whole page: when the button that had the focus goes (a photo's zoom
+  // buttons, once the next file is a text), the browser leaves the focus outside the viewer.
   const onKeyDown = (event) => {
-    if (event.target.closest('input, textarea, select')) return;
+    if (!open || event.defaultPrevented || modals.get().at(-1) !== ref.current || event.target.closest?.('input, textarea, select')) return;
     const c = control.current;
     if (event.key === 'ArrowLeft') go(-1);
     else if (event.key === 'ArrowRight') go(1);
@@ -698,8 +761,11 @@ export function Viewer() {
     else if (c && event.key.toLowerCase() === 'r') c.rotate();
     else return;
     event.preventDefault();
-    if (c) requestAnimationFrame(() => setZoomLabel(c.label()));
   };
+  useEffect(() => {
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  });
 
   const act = (fn) => () => run(fn);
   const actions = file
@@ -728,7 +794,6 @@ export function Viewer() {
         if (viewerStore.get().editing) leaveEditing();
         else closeViewer();
       }}
-      onKeyDown={onKeyDown}
     >
       {open && file ? (
         <>
@@ -750,13 +815,13 @@ export function Viewer() {
             <div className="viewer-actions">
               {isImage && !narrow ? (
                 <div className="viewer-zoom">
-                  <button type="button" className="icon-btn" aria-label="Zoom out" title="Zoom out (−)" onClick={() => { control.current?.zoomBy(0.8); setZoomLabel(control.current?.label()); }}>
+                  <button type="button" className="icon-btn" aria-label="Zoom out" title="Zoom out (−)" onClick={() => control.current?.zoomBy(0.8)}>
                     <Icon name="zoomOut" />
                   </button>
-                  <button type="button" className="zoom-label" title="Fit / actual size (0)" onClick={() => { control.current?.toggleFit(); setZoomLabel(control.current?.label()); }}>
+                  <button type="button" className="zoom-label" title="Fit / actual size (0)" onClick={() => control.current?.toggleFit()}>
                     {zoomLabel}
                   </button>
-                  <button type="button" className="icon-btn" aria-label="Zoom in" title="Zoom in (+)" onClick={() => { control.current?.zoomBy(1.25); setZoomLabel(control.current?.label()); }}>
+                  <button type="button" className="icon-btn" aria-label="Zoom in" title="Zoom in (+)" onClick={() => control.current?.zoomBy(1.25)}>
                     <Icon name="zoomIn" />
                   </button>
                   <button type="button" className="icon-btn" aria-label="Rotate" title="Rotate (R)" onClick={() => control.current?.rotate()}>
@@ -845,7 +910,7 @@ export function Viewer() {
                 go(dx < 0 ? 1 : -1);
               }}
             >
-              {editingThis ? <TextEditor file={file} deleted={!live} /> : <Stage key={file.id} file={file} control={control} onSwipe={go} />}
+              {editingThis ? <TextEditor file={file} deleted={!live} /> : <Stage key={file.id} file={file} control={control} onZoom={setZoomLabel} onSwipe={go} />}
             </div>
             {index < ids.length - 1 && !editingThis ? (
               <button type="button" className="viewer-nav viewer-next" aria-label="Next" title="Next (→)" onClick={() => go(1)}>

@@ -8,10 +8,22 @@
  */
 import { createPieceWriter, layout } from './fileformat.js';
 import { parseKeyring } from './keyring.js';
+import { MAX_PIECE_ATTEMPTS, transient, waitForConnection } from './retry.js';
 import { movedNote, parseEnvelope } from './vault.js';
+import './zip-core.js';
+
+const { fetchAhead } = globalThis.UniboxZip;
+// Small copies are read ahead of their turn, as a ZIP's are: a cloud takes up to a second to begin
+// with each, however small. Those read and not yet sent hold at most `budget` bytes in memory.
+const READ_AHEAD = { count: 12, budget: 32 * 1024 * 1024, small: 4 * 1024 * 1024 };
 
 /** How big a file's encrypted copy is. */
 export const encryptedSize = (file) => layout({ size: file.size, thumbBytes: file.thumbBytes, chunk: file.chunk }).total;
+
+/** A vault that can't be opened. `reason` goes on a sentence: "… that Secure Box can’t open: its vault file is damaged". */
+export const unreadable = (reason, code = '') => ({ kind: 'unreadable', code, reason });
+const whyNot = ({ code }, file) =>
+  code === 'newer-version' ? 'a newer version of Secure Box wrote it' : code === 'other-version' ? 'another version of Secure Box wrote it' : `its ${file} is damaged`;
 
 /**
  * What's at a place (its backend's load()), for a vault arriving with master key id `kid`:
@@ -31,57 +43,132 @@ export function lookAt(loaded, kid) {
   try {
     doc = loaded.keyring ? parseKeyring(loaded.keyring) : null;
   } catch (err) {
-    return { kind: 'unreadable', code: err.code || '', reason: err.message };
+    return unreadable(whyNot(err, 'key ring file'), err.code);
   }
   try {
     env = loaded.vault ? parseEnvelope(loaded.vault.text) : null;
   } catch (err) {
-    return { kind: 'unreadable', code: err.code || '', reason: err.message };
+    return unreadable(whyNot(err, 'vault file'), err.code);
   }
   if (!doc && !env) return { kind: 'empty', inBin: Boolean(loaded.inBin) };
-  if (doc && env && doc.kid !== env.kid) return { kind: 'unreadable', reason: 'Its key ring and its vault belong to different master keys.' };
+  if (doc && env && doc.kid !== env.kid) return unreadable('the key ring beside it is another vault’s');
   const rev = loaded.vault?.rev ?? null;
   if ((doc || env).kid === kid) return { kind: 'same', doc, env, rev };
   // A vault of another master key, without its key ring: nothing can open it.
-  if (!doc) return { kind: 'unreadable', reason: 'Its key ring is missing, and it was made with another master key.' };
+  if (!doc) return unreadable('its key ring is missing, and it was made with another master key');
   return { kind: 'other', doc, env, rev };
 }
 
 const isMissing = (err) => err?.code === 'not-found' || err?.status === 404;
 
+/** A small copy, read whole ahead of its turn: a stream of what was read, ending where it ended. */
+async function readWhole(from, { file, size }, signal) {
+  const reader = (await from.readRange(file.blob, 0, size - 1)).getReader();
+  const cancel = () => reader.cancel().catch(() => {});
+  signal.addEventListener('abort', cancel, { once: true });
+  const pieces = [];
+  let read = 0;
+  try {
+    for (let next = await reader.read(); !next.done && read <= size; next = await reader.read()) {
+      read += next.value.length;
+      pieces.push(next.value);
+    }
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+  }
+  signal.throwIfAborted();
+  return new ReadableStream({
+    pull(controller) {
+      if (pieces.length) controller.enqueue(pieces.shift());
+      else controller.close();
+    },
+  });
+}
+
+/**
+ * Reads the copy `name` at `from`, and reads on from where it was when the connection breaks off
+ * (offline, it waits for it: `onWait`, as an upload does). `next()`: its next piece, or null at its
+ * end. `ahead`: a promise of its stream, when it was read ahead of its turn.
+ */
+function readerOf(from, name, size, { signal, onWait, ahead }) {
+  let reader = null;
+  let read = 0;
+  let broke = 0; // times in a row it broke off with nothing new
+  const cancel = () => {
+    reader?.cancel().catch(() => {});
+    reader = null;
+  };
+  signal.addEventListener('abort', cancel);
+  const next = async () => {
+    for (;;) {
+      signal.throwIfAborted();
+      if (!reader && read >= size) return null; // it broke off after its last byte
+      const again = Boolean(reader || ahead); // (opening it is tried for a while there: readRange)
+      try {
+        reader ||= (await (ahead || from.readRange(name, read, size - 1))).getReader();
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        if (done) return null;
+        read += value.length;
+        broke = 0;
+        return value;
+      } catch (err) {
+        cancel();
+        if (signal.aborted) throw err;
+        if (await waitForConnection(err, signal, onWait)) broke = 0;
+        else if (!again || !transient(err) || ++broke >= MAX_PIECE_ATTEMPTS) throw err;
+      } finally {
+        ahead = null;
+      }
+    }
+  };
+  const close = () => {
+    signal.removeEventListener('abort', cancel);
+    cancel();
+  };
+  return { next, close };
+}
+
 /**
  * Copies one encrypted copy from `from` to `to`, by name. Resolves true once it's there whole,
- * false if it isn't at `from` (or isn't whole there). `onBytes(n)`: bytes of it sent so far.
- * `onSent()`: all of it was sent, and the next one can go (backend.js, openUpload for Dropbox).
+ * false if it isn't at `from` (or isn't whole there). `ahead`: a promise of its stream, when it was
+ * read ahead of its turn. `onBegin()`: it's about to be sent, so it may be there from now on, though
+ * nothing says so (`keep`: stopped on its way, it stays if it arrives, for the next try).
+ * `onWait(waits)`: it waits for the connection, or goes on. `onBytes(n)`: bytes of it sent so far.
+ * `onSent()`: all of it was sent, and the next one can go; `coming()`: whether others are about to
+ * be sent (backend.js, openUpload for Dropbox).
  */
-async function copyOne({ from, to }, file, size, signal, { onBytes, onSent }) {
-  let stream;
-  try {
-    stream = await from.readRange(file.blob, 0, size - 1);
-  } catch (err) {
-    if (!isMissing(err)) throw err;
-    return false;
-  }
-  const reader = stream.getReader();
+async function copyOne({ from, to }, file, size, signal, { ahead, broken, onBegin, onWait, onBytes, onSent, coming }) {
+  const source = readerOf(from, file.blob, size, { signal, onWait, ahead });
   let send;
   let read = 0;
   try {
-    send = await to.openUpload({ name: file.blob, size, signal, onSent });
-    const writer = createPieceWriter({ total: size, send, pieceSize: send.pieceSize, onProgress: (p) => onBytes(p * size) });
-    for (let next = await reader.read(); !next.done; next = await reader.read()) {
-      signal.throwIfAborted();
-      read += next.value.length;
-      if (read > size) break;
-      await writer.write(next.value);
+    let piece;
+    try {
+      piece = await source.next();
+    } catch (err) {
+      if (isMissing(err)) return false;
+      throw err;
     }
-    if (read === size && writer.result) return true;
+    if (broken) await to.trash(file.blob);
+    onBegin?.();
+    send = await to.openUpload({ name: file.blob, size, signal, onWait, onSent, coming, keep: true });
+    const writer = createPieceWriter({ total: size, send, onProgress: (p) => onBytes(p * size) });
+    while (piece) {
+      read += piece.length;
+      if (read > size) break;
+      await writer.write(piece);
+      if (writer.result) return true; // it's there, whole (stopped at that very moment too)
+      piece = await source.next();
+    }
   } catch (err) {
-    await reader.cancel().catch(() => {});
     await send?.abort?.();
     throw err;
+  } finally {
+    source.close();
   }
   // The copy there isn't whole (cut short, or longer than its record says): left out.
-  await reader.cancel().catch(() => {});
   await send.abort?.();
   return false;
 }
@@ -92,31 +179,34 @@ async function copyOne({ from, to }, file, size, signal, { onBytes, onSent }) {
  * An item can give its copy's size as `bytes` instead ({ blob, name, bytes }: copies listed where
  * they are, when the vault isn't open to say what's in them).
  * `parallel` copies go at once: with many small files a copy is mostly waiting on the network,
- * so waits that overlap finish sooner (uploads do the same). `onProgress({ done, total, name })`
- * counts bytes; `onCopied(name)` hears of each copy made. Resolves with { copied, kept, missing }:
+ * so waits that overlap finish sooner (uploads do the same), and a cloud's small ones are read a
+ * few ahead of their turn. `onProgress({ done, total, name, waiting })` counts bytes, and says while it
+ * waits for the connection (then it goes on by itself). `onBegin(name)` hears of
+ * each copy about to be sent, and `onCopied(name)` once it's there. Resolves with { copied, kept, missing }:
  * `missing` lists the files whose copy isn't at `from` (or isn't whole there): nothing can bring
  * those back, so they're left out rather than stopping everything. One copy failing stops the
  * others; this resolves or throws only once none is still going.
  */
-export async function copyFiles({ from, to, files, signal, onProgress, onCopied, parallel = 3 }) {
+export async function copyFiles({ from, to, files, signal, onProgress, onBegin, onCopied, parallel = 3 }) {
   const there = await to.listBlobs();
   const todo = [];
   let kept = 0;
   for (const file of files) {
     const size = file.bytes ?? encryptedSize(file);
     if (there.get(file.blob)?.size === size) kept++;
-    else todo.push({ file, size });
+    else todo.push({ file, size, broken: there.has(file.blob) }); // (one there that isn't whole goes first)
   }
-  const total = todo.reduce((sum, t) => sum + t.size, 0);
+  let total = todo.reduce((sum, t) => sum + t.size, 0);
   const missing = [];
   const going = new Map(); // file -> bytes of it sent so far, while it's being copied
   let done = 0;
   let copied = 0;
+  let waiting = 0; // copies waiting for the connection
   const report = () => {
     let sent = done;
     for (const n of going.values()) sent += n;
     const name = [...going.keys()].at(-1)?.name || '';
-    onProgress?.({ done: sent, total, name, files: todo.length, copied });
+    onProgress?.({ done: sent, total, name, files: todo.length, copied, waiting: waiting > 0 });
   };
   report();
   signal?.throwIfAborted();
@@ -127,7 +217,12 @@ export async function copyFiles({ from, to, files, signal, onProgress, onCopied,
   signal?.addEventListener('abort', forward, { once: true });
   let failure = null;
   let next = 0;
-  const copy = async ({ file, size }, onSent) => {
+  let sending = 0; // copies that aren't sent in full yet
+  const coming = () => sending > 0 || next < todo.length;
+  const sizes = from.kind === 'local' ? [] : todo.map((t) => t.size); // a folder's are read at once
+  const reads = fetchAhead(sizes, (i) => readWhole(from, todo[i], stopped), READ_AHEAD);
+  const copy = async ({ file, size, broken }, ahead, onSent) => {
+    let sent = size;
     going.set(file, 0);
     report();
     try {
@@ -135,17 +230,25 @@ export async function copyFiles({ from, to, files, signal, onProgress, onCopied,
         going.set(file, n);
         report();
       };
-      if (await copyOne({ from, to }, file, size, stopped, { onBytes, onSent })) {
+      const onWait = (waits) => {
+        waiting += waits ? 1 : -1;
+        report();
+      };
+      if (await copyOne({ from, to }, file, size, stopped, { ahead, broken, onBegin: () => onBegin?.(file.blob), onWait, onBytes, onSent, coming })) {
         copied++;
         onCopied?.(file.blob);
-      } else missing.push(file);
+      } else {
+        missing.push(file);
+        total -= size; // it has nothing to copy
+        sent = 0;
+      }
     } catch (err) {
       failure ||= err;
       stop.abort(err);
       return;
     } finally {
       going.delete(file);
-      done += size;
+      done += sent;
     }
     report();
   };
@@ -153,9 +256,17 @@ export async function copyFiles({ from, to, files, signal, onProgress, onCopied,
   const copier = async () => {
     const underWay = new Set();
     while (next < todo.length && !stopped.aborted) {
+      const ahead = reads.take(next);
       const item = todo[next++];
-      await new Promise((sent) => {
-        const one = copy(item, sent)
+      sending++;
+      await new Promise((resolve) => {
+        let over = false;
+        const sent = () => {
+          if (!over) sending--;
+          over = true;
+          resolve();
+        };
+        const one = copy(item, ahead, sent)
           .then(() => underWay.delete(one))
           .finally(sent);
         underWay.add(one);

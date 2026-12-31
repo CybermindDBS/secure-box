@@ -57,6 +57,15 @@ export function useAction(action) {
   return [go, busy];
 }
 
+/**
+ * Whether the keyboard was used last, not a mouse, a pen or a finger. Someone on the keyboard
+ * goes on from where the focus is, so it's put there for them; nobody else needs it moved.
+ */
+let keyboard = false;
+window.addEventListener('keydown', () => (keyboard = true), true);
+window.addEventListener('pointerdown', () => (keyboard = false), true);
+export const byKeyboard = () => keyboard;
+
 /** Calls `handler` for keydown on the whole page while mounted. */
 export function useKeydown(handler, deps = []) {
   useEffect(() => {

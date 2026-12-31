@@ -3,7 +3,7 @@ import { lockWhenAsked, syncNow } from '../../session/cloud.js';
 import { BROWSER_VAULT } from '../../experiments.js';
 import { backupDevice, deleteDevice, forgetDeviceFolder, restoreDevice } from '../../session/device.js';
 import { openMoveVault } from '../../session/migrate.js';
-import { exportKeyring, newEmergencyKit } from '../../session/passwords.js';
+import { askNewPassword, exportKeyring, newEmergencyKit } from '../../session/passwords.js';
 import { isDevice, vaultLabel } from '../../session/places.js';
 import { WithAddress } from '../common/Address.jsx';
 import { Icon } from '../common/Icon.jsx';
@@ -60,7 +60,7 @@ export function AppMenu() {
         </>
       ) : null}
       <MenuSeparator />
-      <MenuItem icon={<Icon name="key" />} onSelect={() => run(() => ask('changePassword'))}>
+      <MenuItem icon={<Icon name="key" />} onSelect={() => run(askNewPassword)}>
         Change master password…
       </MenuItem>
       <MenuItem icon={<Icon name="shield" />} onSelect={() => run(newEmergencyKit)}>

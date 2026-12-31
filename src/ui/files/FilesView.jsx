@@ -26,18 +26,18 @@ import {
   uploadFromDrop,
   visibleEntries,
 } from '../../session/files.js';
-import { relativeTime } from '../../session/io.js';
 import { holdThumb, keptThumb, wantThumb } from '../../session/thumbs.js';
 import { setPref } from '../../session/prefs.js';
 import { DEMO, state } from '../../session/store.js';
-import { openBin, tellWaiting, waitingStore } from '../../session/waiting.js';
+import { openBin, tellWaiting, waitingKind, waitingStore } from '../../session/waiting.js';
 import { pillWords } from '../../core/waiting.js';
 import { openViewer } from '../../session/viewer.js';
 import { vaultIndex } from '../../core/vault.js';
+import { Ago } from '../common/Ago.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
-import { Menu, MenuItem } from '../common/Menu.jsx';
+import { Menu, MenuItem, menuOpened, onMenuKeys } from '../common/Menu.jsx';
 import { Segmented } from '../common/Segmented.jsx';
-import { useIncremental, useNarrow, usePref, useSession, useStore } from '../hooks.js';
+import { byKeyboard, useIncremental, useNarrow, usePref, useSession, useStore } from '../hooks.js';
 import { SwitchLoader, SyncStatus } from '../passwords/PasswordsView.jsx';
 import { run } from '../run.js';
 
@@ -426,7 +426,8 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
   // A file whose encrypted copy is missing (deleted outside Secure Box) says so where its size
   // was; one waiting for room to finish deleting (its copy in the bin) says that instead.
   const lost = missing && !waiting;
-  const meta = isFolder ? `${inside} ${inside === 1 ? 'item' : 'items'}` : lost ? 'Encrypted copy missing' : `${formatBytes(entry.size)} · ${relativeTime(entry.updated)}`;
+  const age = <Ago at={entry.updated} />;
+  const meta = isFolder ? `${inside} ${inside === 1 ? 'item' : 'items'}` : lost ? 'Encrypted copy missing' : <>{formatBytes(entry.size)} · {age}</>;
   const busyText = { deleting: 'Deleting…', moving: 'Moving…', renaming: 'Renaming…' }[pending];
   const common = {
     'data-id': entry.id,
@@ -509,7 +510,7 @@ const EntryCard = memo(function EntryCard({ entry, isFolder, layout, selected, f
       </span>
       <span className="frow-kind">{isFolder ? 'Folder' : typeLabel(entry)}</span>
       <span className="frow-size">{isFolder ? `${filesInside} ${filesInside === 1 ? 'file' : 'files'}` : lost ? 'Missing' : formatBytes(entry.size)}</span>
-      <span className="frow-date">{relativeTime(entry.updated)}</span>
+      <span className="frow-date">{age}</span>
       {more}
       {loader}
     </div>
@@ -536,6 +537,7 @@ function ItemMenu({ menu, onClose, fileIds }) {
     el.style.top = `${Math.round(Math.min(menu.y, window.innerHeight - 260))}px`;
     el.style.left = `${Math.round(Math.max(8, Math.min(menu.x, window.innerWidth - 236)))}px`;
     if (!el.matches(':popover-open')) el.showPopover();
+    menuOpened(el);
   }, [menu]);
   const { entry, isFolder, many } = menu || {};
   const item = (label, icon, action, danger = false) => (
@@ -553,7 +555,7 @@ function ItemMenu({ menu, onClose, fileIds }) {
     </button>
   );
   return (
-    <div ref={ref} className="menu item-menu" popover="auto" role="menu">
+    <div ref={ref} className="menu item-menu" popover="auto" role="menu" aria-label={menu ? (many ? 'Actions for the chosen items' : `Actions for ${entry.name}`) : undefined} onKeyDown={onMenuKeys}>
       {menu && many ? (
         <>
           {item('Download', 'download', () => downloadEntries(many.folders, many.files))}
@@ -611,19 +613,6 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
   const latest = useRef(null);
   latest.current = { selected, pending, waits, selecting, order, places, fileIds };
 
-  // Focus goes back to a card when the list changes under it.
-  useEffect(() => {
-    if (focusId && !places.has(focusId)) setFocusId(order[0] || null);
-  }, [places, order, focusId]);
-
-  // A folder just made: brought into view, and the keyboard goes on from it (it isn't chosen).
-  useEffect(() => {
-    if (!added) return;
-    setFocusId(added);
-    if (places.has(added)) reveal(places.get(added));
-    requestAnimationFrame(() => bodyRef.current?.querySelector(`[data-id="${CSS.escape(added)}"]`)?.scrollIntoView({ block: 'nearest' }));
-  }, [added, places, reveal]);
-
   const focusCard = useCallback(
     (id) => {
       setFocusId(id);
@@ -633,6 +622,30 @@ function FilesBody({ entries, layout, thumbnails, query, folder, sort }) {
     },
     [reveal],
   );
+
+  // The card with the focus can go: deleted, moved, or its folder opened. Its place is taken by the
+  // one after it (the last, if there's none), in another folder by the first, and back out of a
+  // folder by that one.
+  const before = useRef({ order, folder });
+  useEffect(() => {
+    const was = before.current;
+    before.current = { order, folder };
+    if (focusId ? places.has(focusId) : !byKeyboard()) return;
+    const at = was.folder === folder ? was.order.indexOf(focusId) : -1;
+    const here = (id) => places.has(id);
+    const next = (at >= 0 ? was.order.slice(at).find(here) || was.order.slice(0, at).findLast(here) : here(was.folder) && was.folder) || order[0] || null;
+    if (next && byKeyboard() && document.activeElement === document.body) focusCard(next);
+    else if (next !== focusId) setFocusId(next);
+  }, [places, order, folder, focusId, focusCard]);
+
+  // A folder just made: brought into view, and the keyboard goes on from it (it isn't chosen).
+  useEffect(() => {
+    if (!added) return;
+    if (places.has(added) && byKeyboard()) return focusCard(added);
+    setFocusId(added);
+    if (places.has(added)) reveal(places.get(added));
+    requestAnimationFrame(() => bodyRef.current?.querySelector(`[data-id="${CSS.escape(added)}"]`)?.scrollIntoView({ block: 'nearest' }));
+  }, [added, places, reveal, focusCard]);
 
   /** How many cards fit on a row of the grid, to move up and down. */
   const columns = () => {
@@ -976,12 +989,19 @@ export function FilesView() {
       }
     };
     files.searchKey = (event) => {
-      if (event.key === 'ArrowDown' || event.key === 'Enter') {
+      if (event.key === 'ArrowDown') {
         const first = document.querySelector('.files-body [data-id]');
         if (!first) return;
         event.preventDefault();
-        if (event.key === 'Enter') first.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
-        else first.focus();
+        first.focus();
+      } else if (event.key === 'Enter') {
+        // For what's typed now: the list may be a moment behind.
+        const found = visibleEntries();
+        const first = found.folders[0] || found.files[0];
+        if (!first) return;
+        event.preventDefault();
+        if (!found.folders.length && waitingKind(first.id)) tellWaiting(first);
+        else openEntry(first, found.folders.length > 0, found.files.map((f) => f.id));
       }
     };
     return () => {
