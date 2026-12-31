@@ -237,7 +237,8 @@ test('a new master password goes to the other vaults in reach; one that can’t 
   toasts.set([]);
   auth.expiresAt = Date.now() + 3_600_000;
   answers.fetch = () => new Promise(() => {});
-  const timers = mock.method(globalThis, 'setTimeout', (run, ms, ...args) => setTimeout(run, ms === 15_000 ? 5 : ms, ...args).unref());
+  // (The clock that's waited for keeps this process going, or Node 22 ends the test there. The others needn't.)
+  const timers = mock.method(globalThis, 'setTimeout', (run, ms, ...args) => (ms === 15_000 ? setTimeout(run, 5, ...args) : setTimeout(run, ms, ...args).unref()));
   assert.equal(await changePassword({ current: `${NEXT} again`, next: NEXT, confirm: NEXT }), '');
   timers.mock.restore();
   assert.equal(said().at(-1)[0], 'Your Dropbox vault still has the previous master password');
