@@ -6,6 +6,7 @@
  * build, with stand-ins (pdf-support.js).
  */
 import newestWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { loadPart } from '../../core/parts.js';
 import { allowScript, trustedScriptUrl } from '../../core/trusted.js';
 import legacyWorkerUrl from '../../workers/pdf-legacy.worker.js?worker&url';
 import { addStandIns, runsNewestPdfJs } from './pdf-support.js';
@@ -24,9 +25,9 @@ window.addEventListener('secure-box:locking', () => {
 });
 
 async function loadPdfJs() {
-  if (newest) return import('pdfjs-dist');
+  if (newest) return loadPart(() => import('pdfjs-dist'));
   addStandIns();
-  return import('pdfjs-dist/legacy/build/pdf.mjs');
+  return loadPart(() => import('pdfjs-dist/legacy/build/pdf.mjs'));
 }
 
 export async function openPdf(bytes) {

@@ -103,8 +103,8 @@ export function listenToOtherWindows() {
   });
 }
 
-/** Asks the other Secure Box windows of this browser for an unlocked session. */
-export function requestSession(timeout = 400) {
+/** Asks the other Secure Box windows of this browser for an unlocked session: any, or one with the vault at `provider`. */
+export function requestSession(provider = null, timeout = 400) {
   if (!channel) return Promise.resolve(null);
   const id = crypto.randomUUID();
   asked.add(id);
@@ -117,7 +117,7 @@ export function requestSession(timeout = 400) {
     };
     const onMessage = ({ data }) => {
       if (data?.type !== 'offer' || data.id !== id) return;
-      if (!validSession(data.session)) return dropSession(data.session);
+      if (!validSession(data.session) || (provider && data.session.vault?.provider !== provider)) return dropSession(data.session);
       // A copy of the key for this window: the message's own copy is wiped (here, or by the
       // listener above when it hears the message after this one).
       const session = { ...data.session, master: { kid: data.session.master.kid, key: new Uint8Array(data.session.master.key) } };

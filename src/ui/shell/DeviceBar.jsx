@@ -1,16 +1,15 @@
 import { BROWSER_VAULT } from '../../experiments.js';
-import { backupDevice, backupState, closeOneDeviceNote, encryptStrays, oneDeviceNote, placesForSeveral, protectDevice } from '../../session/device.js';
-import { relativeTime } from '../../session/io.js';
-import { openMoveVault } from '../../session/migrate.js';
+import { backupDevice, backupState, closeSyncNote, encryptStrays, protectDevice, syncNote } from '../../session/device.js';
 import { isDevice } from '../../session/places.js';
 import { state } from '../../session/store.js';
+import { Ago } from '../common/Ago.jsx';
 import { Icon, Spinner } from '../common/Icon.jsx';
 import { useVersion } from '../hooks.js';
 import { run } from '../run.js';
 
 /**
  * The bar under the tabs for the vault on this device: where it's kept (as precisely as a
- * browser allows, #11), whether the browser protects it, backups, that it's for one device only
+ * browser allows, #11), whether the browser protects it, backups, what to mind when its folder syncs
  * (once), files put in by hand.
  */
 export function DeviceBar() {
@@ -52,7 +51,7 @@ export function DeviceBar() {
           </span>
         ) : backup && !backup.empty ? (
           <>
-            <span className={`local-pill${backup.stale ? ' is-warn' : ''}`}>{backup.at ? `Backed up ${relativeTime(backup.at)}` : 'Not backed up yet'}</span>
+            <span className={`local-pill${backup.stale ? ' is-warn' : ''}`}>{backup.at ? <>Backed up <Ago at={backup.at} /></> : 'Not backed up yet'}</span>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => run(backupDevice)}>
               <Icon name="download" size={16} />
               <span>Back up</span>
@@ -60,16 +59,13 @@ export function DeviceBar() {
           </>
         ) : null}
       </div>
-      {oneDeviceNote() ? (
-        <div className="local-status-row local-strays local-one-device">
+      {syncNote() ? (
+        <div className="local-status-row local-strays local-sync-note">
           <span>
-            <Icon name="alert" size={16} />
-            <strong>Use this vault on one device only.</strong> If another app syncs its folder, changes saved on two devices can go missing. To use it on several, move it to {placesForSeveral()}.
+            <Icon name="info" size={16} />
+            If this folder syncs, don’t change your vault on two devices at once: a change can go missing.
           </span>
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => run(openMoveVault)}>
-            Move it…
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={closeOneDeviceNote}>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={closeSyncNote}>
             OK
           </button>
         </div>

@@ -51,7 +51,7 @@ import {
 import { ask, toast } from './bridge.js';
 import { commit } from './cloud.js';
 import { openPage, tellFailed } from './explain.js';
-import { files, isMissingCopy, noteCopy } from './files.js';
+import { files, noteCopy } from './files.js';
 import * as memory from './memory.js';
 import { DEMO, createStore, state } from './store.js';
 import { doing } from './work.js';

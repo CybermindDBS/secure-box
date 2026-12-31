@@ -12,15 +12,18 @@
  * Unlike the other clouds, Dropbox
  *   - takes one change to an account at a time, so changes wait for each other here (turn), and
  *     uploads that finish meanwhile are put in their place together (place);
+ *   - takes about a second for any request with a file's bytes, however few, so small files are
+ *     sent many to a request (sendSmall);
  *   - says it's full only once a whole file was sent, so the free space is asked first (createRoom);
  *   - doesn't count deleted files toward the storage.
  */
 import { randomBytes, toBase64Url, utf8 } from './crypto.js';
 import { browserOffline, cloudWords, isOffline, registrationWords, worded } from './failure.js';
+import { littleMemory } from './fileformat.js';
 import { formatBytes } from './filetypes.js';
 import { redirectUri } from './google.js';
 import { watchPopup } from './popup.js';
-import { MAX_PIECE_ATTEMPTS, RETRY_FOR, SMALL_REQUEST, backoff, fetchWithin, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
+import { MAX_PIECE_ATTEMPTS, RETRY_FOR, SMALL_REQUEST, backoff, clearLate, fetchWithin, nothingThere, readAll, retrying, timeFor, transient, wait, waitForConnection } from './retry.js';
 
 const AUTHORIZE = 'https://www.dropbox.com/oauth2/authorize';
 const TOKEN = 'https://api.dropboxapi.com/oauth2/token';
@@ -32,9 +35,19 @@ const PENDING_KEY = 'unibox.dbauth';
 const STATE_PREFIX = 'db.';
 const POPUP_PREFIX = 'popup.'; // the pop-up relay in google.js passes these on
 const CHANNEL = 'unibox-auth';
-/** Upload pieces: multiples of 4 MiB, as Dropbox asks; 8 MiB keeps requests few and memory low. */
-export const DROPBOX_PIECE = 8 * 1024 * 1024;
-const BATCH = 1000; // the most uploads finished, or files deleted, in one request
+/** Upload pieces: multiples of 4 MiB, as Dropbox asks. They start at 8 MiB, and grow on a fast connection (fileformat.js). */
+const PIECE_UNIT = 4 * 1024 * 1024;
+export const DROPBOX_PIECE = 2 * PIECE_UNIT;
+/** Files up to this size go together with others: at most so many, and so many bytes, in a request. */
+const SMALL_FILE = PIECE_UNIT;
+const TOGETHER = { files: 50, bytes: (littleMemory() ? 2 : 4) * PIECE_UNIT };
+const LINGER = 150; // ms without another small file before the ones waiting go
+const AT_ONCE = 3; // requests with uploads' bytes under way at once, as many as uploads (files.js)
+const BATCH = 1000; // the most uploads finished in one request
+const DELETES = 10; // files deleted in one go: Dropbox takes a fifth of a second for each, and a save waits that long
+const PLACE_FOR = 5 * RETRY_FOR; // how long an upload sent in full waits for its place while Dropbox is busy
+const LINK_LASTS = 3 * 60 * 60_000; // a temporary link works for 4 hours
+const PLENTY = 256 * 1024 * 1024; // with so much more room than an upload takes, it plainly fits
 
 export class DropboxError extends Error {
   constructor(code, message, status = 0) {
@@ -155,9 +168,10 @@ const accountName = ({ email, team }) => [email, team?.name].filter(Boolean).joi
  * Secure Box's sign-in record, from the `code` Dropbox sent back. `expectedSub`: the account it
  * must be ('wrong-account' otherwise). An account is known by its id: at Dropbox an email address
  * can change, and move to another account. Its name is only shown. `chosen`: Dropbox was told to
- * ask which account, so it's no surprise (vaults.js unusualAccount).
+ * ask which account, so it's no surprise (vaults.js unusualAccount). `onAccess(auth)` hears about
+ * it as soon as it gives access, before Dropbox has said what the account is called.
  */
-async function finishSignIn(clientId, { code, verifier, expectedSub = '', chosen = false }) {
+async function finishSignIn(clientId, { code, verifier, expectedSub = '', chosen = false, onAccess = null }) {
   if (!code) throw new DropboxError('incomplete', 'Dropbox did not return a sign-in code.');
   const data = await tokenRequest(clientId, code, verifier);
   const dropbox = new Dropbox(() => data.access_token);
@@ -165,23 +179,25 @@ async function finishSignIn(clientId, { code, verifier, expectedSub = '', chosen
     const name = await dropbox.account().then(accountName, () => '');
     throw new DropboxError('wrong-account', `That was a different Dropbox account${name ? ` (${name})` : ''}.`);
   }
-  const account = await dropbox.account();
   const granted = typeof data.scope === 'string' ? new Set(data.scope.split(/\s+/)) : null;
-  return {
+  const auth = {
     provider: 'dropbox',
     accessToken: data.access_token,
     refreshToken: '',
     expiresAt: Date.now() + (Number(data.expires_in) || 4 * 3600) * 1000,
-    identity: { sub: data.account_id, email: accountName(account) },
+    identity: { sub: data.account_id, email: '' },
     driveGranted: !granted || FILE_SCOPES.every((scope) => granted.has(scope)),
     chosen,
   };
+  onAccess?.(auth);
+  auth.identity.email = accountName(await dropbox.account());
+  return auth;
 }
 
 const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
 
-/** After Dropbox's redirect: the sign-in, or null when this page load isn't one. */
-export async function takeDropboxRedirect(clientId) {
+/** After Dropbox's redirect: the sign-in, or null when this page load isn't one. `onAccess`: see finishSignIn. */
+export async function takeDropboxRedirect(clientId, { onAccess = null } = {}) {
   const query = new URLSearchParams(location.search); // where Dropbox answers
   const fragment = new URLSearchParams(location.hash.slice(1));
   const params = [query, fragment].find((p) => (p.get('state') || '').startsWith(STATE_PREFIX));
@@ -191,9 +207,9 @@ export async function takeDropboxRedirect(clientId) {
   sessionStorage.removeItem(PENDING_KEY);
   try {
     if (!clientId) throw new DropboxError('setup', 'This copy of Secure Box isn’t set up for Dropbox.');
-    if (!pending || params.get('state') !== pending.state) throw new DropboxError('state', 'The sign-in response did not match this browser tab. Please try again.');
+    if (!pending || params.get('state') !== pending.state) throw new DropboxError('state', 'This sign-in was already used, or was started in another tab. Please sign in again.');
     if (params.get('error')) throw signInError(params.get('error'));
-    const auth = await finishSignIn(clientId, { code: params.get('code'), verifier: pending.verifier, chosen: Boolean(pending.chosen) });
+    const auth = await finishSignIn(clientId, { code: params.get('code'), verifier: pending.verifier, chosen: Boolean(pending.chosen), onAccess });
     // In the background Dropbox answers for the account signed in to it here: only the one used
     // last is taken without asking.
     if (pending.silent && pending.email && !sameName(auth.identity.email, pending.email)) {
@@ -301,7 +317,9 @@ function failureOf(tags, { status = 409, retryAfter = 0, said = '' } = {}) {
     if (has('insufficient_space')) return dropboxFailure('quota', status, DROPBOX_FULL, 'free up space, then try again');
     if (has('member_folder_insufficient_space', 'team_folder_insufficient_space')) return dropboxFailure('quota', status, 'Your Dropbox has reached the storage limit your team set', 'free up space, then try again');
     if (has('upload_traffic_limit_reached')) return dropboxFailure('upload-limit', status, 'Your Dropbox account has reached its upload limit for this month');
-    if (status === 429 || has('too_many_write_operations', 'too_many_requests')) return Object.assign(dropboxFailure('throttled', status), { retryAfter });
+    // Another change is being made: Dropbox waited three seconds for that one before it said so.
+    if (has('too_many_write_operations')) return Object.assign(dropboxFailure('throttled', status), { retryAfter: retryAfter || 2 });
+    if (status === 429 || has('too_many_requests')) return Object.assign(dropboxFailure('throttled', status), { retryAfter });
     if (has('not_found')) return dropboxFailure('not-found', 404, 'Dropbox couldn’t find a file Secure Box needs. It may have been deleted a moment ago', 'try again');
     if (has('conflict')) return new DropboxError('exists', 'A file with that name already exists in Dropbox.', 409);
     if (has('restricted_content')) return dropboxFailure('harmful', status, 'Dropbox won’t hand over this file: it restricted it');
@@ -320,9 +338,10 @@ function failureOf(tags, { status = 409, retryAfter = 0, said = '' } = {}) {
 
 /**
  * Dropbox's answer to a request that failed (`route`: which one), as a DropboxError; or null when
- * it only says there's nothing at the path, and that's fine (`absent`).
+ * it only says there's nothing at the path, and that's fine (`absent`). A failure whose tag is
+ * `expected` isn't worth a line in the console.
  */
-async function dropboxError(res, route, absent = false) {
+async function dropboxError(res, route, { absent = false, expected = '' } = {}) {
   const text = await res.text().catch(() => '');
   let body = null;
   try {
@@ -335,7 +354,7 @@ async function dropboxError(res, route, absent = false) {
   const { status } = res;
   if (absent && status === 409 && tags.at(-1) === 'not_found') return null;
   const said = String(body?.user_message?.text || (status === 400 && !body ? text : '')).trim().replace(/[.!]\s*$/, '').slice(0, 200);
-  console.warn(`Dropbox: ${route} failed (${status}${tags.length ? ` ${tags.join('/')}` : ''}).`, status === 400 ? text.slice(0, 200) : '');
+  if (!tags.includes(expected)) console.warn(`Dropbox: ${route} failed (${status}${tags.length ? ` ${tags.join('/')}` : ''}).`, status === 400 ? text.slice(0, 200) : '');
   // Its Retry-After header can't be read here (CORS): the same number is in the answer.
   const err = failureOf(tags, { status, retryAfter: Number(error?.retry_after) || 0, said });
   if (tags.includes('incorrect_offset')) err.correctOffset = Number((error.incorrect_offset || error.lookup_failed || error).correct_offset);
@@ -355,6 +374,8 @@ const RETRY = {
 export const headerJson = (value) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
 const stopped = () => new DOMException('Stopped.', 'AbortError');
+/** An upload Dropbox no longer knows (it ran out): that file starts over (files.js). */
+const lostUpload = () => dropboxFailure('session-gone', 0, 'Dropbox lost part of the upload', 'try uploading the file again');
 
 // ---------------------------------------------------------------------------
 // Dropbox, inside the app's own folder
@@ -371,8 +392,15 @@ export class Dropbox {
     this.onRefused = onRefused;
     this.refused = ''; // the token it last refused
     this.line = Promise.resolve(); // the changes, one after another (turn)
+    this.deletes = Promise.resolve(); // deleting many files: the batches still to come (turnBetween)
+    this.small = []; // small uploads waiting to be sent together (sendSmall)
+    this.lingering = 0;
+    this.groups = 0; // requests with several of them under way
+    this.pieces = 0; // and with a piece of a bigger one
+    this.pace = 100; // bytes sent per ms, as the last request went (a guess before the first)
     this.sent = []; // uploads sent in full, waiting to be put in their place (place)
     this.placing = null; // ...in the next turn, already asked for
+    this.links = new Map(); // path -> { url, until }: Dropbox's temporary links (temporaryLink)
   }
 
   /**
@@ -380,7 +408,8 @@ export class Dropbox {
    * 'unprocessed' or 'never'), within time limits: `timeout` for the answer to start. `arg` is
    * what's asked; with `content` it goes in a header, as the request carries a file's bytes: ones
    * sent (`body`), or asked for (all of them, or `range`). `absent`: when there's nothing at the
-   * path, this resolves null instead of failing. The answer is read before this resolves, unless
+   * path, this resolves null instead of failing; `expected`: the tag of a failure the caller goes on
+   * from, which isn't logged. The answer is read before this resolves, unless
    * `stream` (then its body is read as it arrives).
    */
   async call(route, arg, { retry = 'never', signal, ...options } = {}) {
@@ -388,7 +417,7 @@ export class Dropbox {
   }
 
   /** One Dropbox request, once. */
-  async send(route, arg, { content = false, body = null, range = '', absent = false, timeout = SMALL_REQUEST, stream = false, signal } = {}) {
+  async send(route, arg, { content = false, body = null, range = '', absent = false, expected = '', timeout = SMALL_REQUEST, stream = false, signal } = {}) {
     const token = this.getToken();
     const headers = { Authorization: `Bearer ${token}` };
     if (content) {
@@ -409,7 +438,7 @@ export class Dropbox {
       },
     );
     if (res.ok) return res;
-    const failure = await dropboxError(res, route, absent);
+    const failure = await dropboxError(res, route, { absent, expected });
     if (!failure) return null;
     if (failure.code === 'expired') {
       this.refused = token;
@@ -433,6 +462,30 @@ export class Dropbox {
     return next;
   }
 
+  /**
+   * As turn(), for the batches many files are deleted in: just one of them is in the line at a time,
+   * however many folders are being deleted, so what's saved meanwhile waits for that one at most.
+   */
+  turnBetween(run) {
+    const next = this.deletes.then(async () => {
+      await this.changesMade();
+      return this.turn(run);
+    });
+    this.deletes = next.catch(() => {}).then(() => wait(LINGER)); // what waited for it goes first
+    return next;
+  }
+
+  /** Resolves once the changes asked for so far are made, and what waited for them has gone on. */
+  async changesMade() {
+    await this.line;
+    const { port1, port2 } = new MessageChannel(); // (a timer would be held back behind another tab)
+    await new Promise((resolve) => {
+      port1.onmessage = resolve;
+      port2.postMessage(null);
+    });
+    port1.close();
+  }
+
   /** Who signed in: { account_id, email, team: { name, ... } if it's a team's, ... }. */
   account() {
     return this.json('users/get_current_account', undefined, { retry: 'safe' });
@@ -454,17 +507,36 @@ export class Dropbox {
 
   /** Encrypted bytes [start, end] of the file at `path`, as a Response; read again after a passing failure. */
   async readRange(path, start, end) {
-    const res = await this.call('files/download', { path }, { content: true, range: `bytes=${start}-${end}`, retry: 'safe', stream: true });
+    const res = await this.call('files/download', { path }, { content: true, range: `bytes=${start}-${end}`, retry: 'safe', stream: true }).catch(nothingThere);
     // 200: the whole file, as if no range was asked for.
-    return res.status === 206 ? res : new Response((await res.arrayBuffer()).slice(start, end + 1));
+    return res.status === 206 ? res : new Response((await readAll(res.body)).subarray(start, end + 1));
   }
 
   /**
-   * Where the streaming worker can fetch the file at `path` itself, with byte ranges: its address,
-   * asked with the access token. `place`: what the worker calls Dropbox when that fails.
+   * Where the streaming worker can fetch the file at `path` itself, with byte ranges, best first,
+   * asked with the access token. `place`: what the worker calls Dropbox when that fails. With the
+   * file named in a header (`arg`), the address is the same for every one, so the browser asks
+   * Dropbox only once whether this page may use it, instead of once for each file.
    */
-  streamSource(path) {
-    return { url: `${CONTENT}files/download?arg=${encodeURIComponent(headerJson({ path }))}`, token: this.getToken(), place: 'Dropbox' };
+  streamSources(path) {
+    const [arg, token] = [headerJson({ path }), this.getToken()];
+    return [
+      { url: `${CONTENT}files/download`, arg, token, place: 'Dropbox' },
+      { url: `${CONTENT}files/download?arg=${encodeURIComponent(arg)}`, token, place: 'Dropbox' },
+    ];
+  }
+
+  /**
+   * An address for the file at `path` that needs no token, works for a few hours, and answers in
+   * half the time (Dropbox takes about a second to begin to answer a download): for a file that's
+   * read in jumps. What's there is encrypted, as everywhere.
+   */
+  async temporaryLink(path) {
+    const hit = this.links.get(path);
+    if (hit && hit.until > Date.now()) return { url: hit.url, place: 'Dropbox' };
+    const { link } = await this.json('files/get_temporary_link', { path });
+    this.links.set(path, { url: link, until: Date.now() + LINK_LASTS });
+    return { url: link, place: 'Dropbox' };
   }
 
   /** The file at `path`: { id (its path), rev, size }, or null if there's none. */
@@ -547,7 +619,7 @@ export class Dropbox {
     const one = over && over !== 'any';
     const arg = { path, mode: one ? { '.tag': 'update', update: over } : over ? 'overwrite' : 'add', autorename: false, mute: true, strict_conflict: Boolean(one) };
     try {
-      const saved = await this.turn(() => this.json('files/upload', arg, { content: true, body: text, retry: one ? 'unprocessed' : 'safe', timeout: timeFor(text.length) }));
+      const saved = await this.turn(() => this.json('files/upload', arg, { content: true, body: text, retry: one ? 'unprocessed' : 'safe', expected: one ? 'conflict' : '', timeout: timeFor(text.length) }));
       return saved.rev;
     } catch (err) {
       throw one && err?.code === 'exists' ? new DropboxError('conflict', 'The file changed on another device.', 409) : err;
@@ -557,6 +629,11 @@ export class Dropbox {
   /** Deletes the file or folder at `path`, to Dropbox's “Deleted files” (one that isn't there counts as deleted). */
   async remove(path) {
     await this.turn(() => this.call('files/delete_v2', { path }, { retry: 'safe', absent: true }));
+  }
+
+  /** The same; fails if there's none. */
+  async discard(path) {
+    await this.turn(() => this.call('files/delete_v2', { path }, { retry: 'safe' }));
   }
 
   /**
@@ -575,13 +652,24 @@ export class Dropbox {
   }
 
   /**
-   * Deletes the files at `paths`, up to a thousand in each request. `onRemoved(path)` hears of
-   * each one that went. Resolves with the ones that stayed: [{ path, err }].
+   * Deletes the files at `paths`, some in each request, so that what's saved meanwhile gets its turn
+   * soon. `onRemoved(path)` hears of each one that went. Resolves with the ones that stayed: [{ path, err }].
    */
   async removeMany(paths, onRemoved = () => {}) {
+    // Just one: a request that answers when it's done. (A batch has to be asked about until it is.)
+    if (paths.length === 1) {
+      const [path] = paths;
+      try {
+        await this.remove(path);
+      } catch (err) {
+        return [{ path, err }];
+      }
+      onRemoved(path);
+      return [];
+    }
     const stayed = [];
-    for (let i = 0; i < paths.length; i += BATCH) {
-      let some = paths.slice(i, i + BATCH);
+    for (let i = 0; i < paths.length; i += DELETES) {
+      let some = paths.slice(i, i + DELETES);
       try {
         await retrying(async () => {
           const results = await this.removeBatch(some);
@@ -601,7 +689,7 @@ export class Dropbox {
         });
       } catch (err) {
         // Nothing gets through now: the rest would only fail the same way.
-        stayed.push(...[...some, ...paths.slice(i + BATCH)].map((path) => ({ path, err })));
+        stayed.push(...[...some, ...paths.slice(i + DELETES)].map((path) => ({ path, err })));
         break;
       }
     }
@@ -610,30 +698,54 @@ export class Dropbox {
 
   /**
    * One request to delete `paths`: Dropbox works through them in its own time, and is asked until
-   * it's done. Other changes don't wait for that: one it refuses meanwhile is tried again anyway.
+   * it's done. Other changes wait for that, as it would refuse them; they go before the next batch.
    */
-  async removeBatch(paths) {
-    const started = Date.now();
-    let answer = await this.turn(() => this.json('files/delete_batch', { entries: paths.map((path) => ({ path })) }, { retry: 'safe' }));
-    const job = answer.async_job_id;
-    for (let n = 0; ['async_job_id', 'in_progress'].includes(answer['.tag']); n++) {
-      if (Date.now() - started > 3 * RETRY_FOR) throw dropboxFailure('timeout');
-      await wait(Math.min(3000, 250 * 1.5 ** n));
-      answer = await this.json('files/delete_batch/check', { async_job_id: job }, { retry: 'safe' });
-    }
-    if (answer['.tag'] !== 'complete') throw failureOf(tagsOf(answer.failed));
-    return answer.entries;
+  removeBatch(paths) {
+    return this.turnBetween(async () => {
+      const started = Date.now();
+      let answer = await this.json('files/delete_batch', { entries: paths.map((path) => ({ path })) }, { retry: 'safe' });
+      const job = answer.async_job_id;
+      while (['async_job_id', 'in_progress'].includes(answer['.tag'])) {
+        if (Date.now() - started > 3 * RETRY_FOR) throw dropboxFailure('timeout');
+        // (Behind another tab, a browser holds timers back: there, its answers are pause enough.)
+        if (!globalThis.document?.hidden) await wait(250);
+        answer = await this.json('files/delete_batch/check', { async_job_id: job }, { retry: 'safe' });
+      }
+      if (answer['.tag'] !== 'complete') throw failureOf(tagsOf(answer.failed));
+      return answer.entries;
+    });
   }
 
   /**
-   * Starts an upload to `path`. Returns send(piece, offset, total) for the piece writer: null until
-   * the last piece, then the new file's path. Nothing shows in Dropbox until then: one that stops
-   * leaves nothing behind (what was sent runs out by itself, in a week). `onSent()`: all of it was
-   * sent, and it only waits for its turn to be put in its place, so the next one can be sent
-   * meanwhile. `onWait('signin')`, then `onWait(false)`: it waits for a fresh sign-in, as it does
-   * for the connection.
+   * Starts an upload of `size` bytes to `path`. Returns send(piece, offset, total) for the piece
+   * writer: null until the last piece, then the new file's path. Nothing shows in Dropbox until
+   * then: one that stops leaves nothing behind (what was sent runs out by itself, in a week).
+   * `onSent()`: the next upload can start, as all of this one was sent, and it only waits for its turn
+   * to be put in its place; or, for a small one, as it goes together with the next ones.
+   * `onWait('signin')`, then `onWait(false)`: it waits for a fresh sign-in, as it does for the
+   * connection. `coming()`: whether other uploads are on their way, so that a small one waits for
+   * them a moment. `keep`: a copy of a vault being moved or copied. Stopped on its way, it stays if
+   * it arrives all the same, for the next try; and it doesn't wait for a sign-in (the dialog asks).
    */
-  startUpload({ path, signal, onWait, onSent }) {
+  startUpload({ path, size = Infinity, signal, onWait, onSent, coming, keep }) {
+    const send = size <= SMALL_FILE ? (bytes) => this.sendSmall({ bytes, size, path, signal, onWait, onSent, coming, keep }) : this.sendPieces({ path, signal, onWait, onSent, keep });
+    send.pieceSize = DROPBOX_PIECE;
+    send.pieceUnit = PIECE_UNIT;
+    send.abort = async () => {};
+    return send;
+  }
+
+  /** One request with uploads' bytes (an array or a Blob), once. How fast it went tells how the next small file is best sent. */
+  async sendBytes(route, arg, bytes, signal) {
+    const size = bytes.size ?? bytes.length;
+    const started = performance.now();
+    const res = await this.send(route, arg, { content: true, body: bytes, timeout: timeFor(size), signal });
+    if (size > 1024 * 1024) this.pace = size / Math.max(1, performance.now() - started); // fewer say how long a request takes, not a byte
+    return res;
+  }
+
+  /** The send() of an upload that goes in pieces. */
+  sendPieces({ path, signal, onWait, onSent, keep }) {
     let session = '';
     /** The piece at `offset`, with `last` the one that ends the upload; sent again after a passing failure. */
     const sendPiece = async (piece, offset, last) => {
@@ -641,10 +753,11 @@ export class Dropbox {
       let from = offset;
       let asked = false; // sent before, with no answer that it arrived
       for (let attempt = 1; ; attempt++) {
-        const options = { content: true, body: from === offset ? piece : piece.subarray(from - offset), timeout: timeFor(end - from), signal };
+        const bytes = from === offset ? piece : piece.subarray(from - offset);
+        this.pieces++;
         try {
-          if (session) await this.send('files/upload_session/append_v2', { cursor: { session_id: session, offset: from }, close: last }, options);
-          else session = (await (await this.send('files/upload_session/start', { close: last }, options)).json()).session_id;
+          if (session) await this.sendBytes('files/upload_session/append_v2', { cursor: { session_id: session, offset: from }, close: last }, bytes, signal);
+          else session = (await (await this.sendBytes('files/upload_session/start', { close: last }, bytes, signal)).json()).session_id;
           return;
         } catch (err) {
           const [tag] = err?.tags || [];
@@ -656,25 +769,168 @@ export class Dropbox {
             continue;
           }
           // An upload Dropbox no longer knows (it ran out): that file starts over (files.js).
-          if (['not_found', 'closed', 'incorrect_offset'].includes(tag)) throw dropboxFailure('session-gone', 0, 'Dropbox lost part of the upload', 'try uploading the file again');
+          if (['not_found', 'closed', 'incorrect_offset'].includes(tag)) throw lostUpload();
           asked = true;
-          if ((await this.waitForSignIn(err, signal, onWait)) || (await waitForConnection(err, signal, onWait))) attempt = 0;
+          if ((await this.waitForSignIn(err, signal, keep ? null : onWait)) || (await waitForConnection(err, signal, onWait))) attempt = 0;
           else if (!transient(err) || attempt >= MAX_PIECE_ATTEMPTS) throw err;
           else await wait(backoff(attempt - 1, err.retryAfter), signal);
+        } finally {
+          this.pieces--;
+          this.smallSoon();
         }
       }
     };
-    const send = async (piece, offset, total) => {
+    return async (piece, offset, total) => {
       const last = offset + piece.length === total;
       await sendPiece(piece, offset, last);
       if (!last) return null;
       onSent?.();
-      await this.place({ session, size: total, path }, { signal, onWait });
+      await this.place({ session, size: total, path }, { signal, onWait, keep });
       return path;
     };
-    send.pieceSize = DROPBOX_PIECE;
-    send.abort = async () => {};
-    return send;
+  }
+
+  /**
+   * Sends a small upload, together with others that come about the same time; resolves with its
+   * path once it's in its place. Its `onSent` comes at once, so the next file is there in time to go
+   * with it; not while a whole request's worth is waiting already.
+   */
+  sendSmall(upload) {
+    return new Promise((resolve, reject) => {
+      const { signal } = upload;
+      const settle = (how) => (value) => {
+        signal?.removeEventListener('abort', stop);
+        item.over = true;
+        item.bytes = null;
+        how(value);
+      };
+      const item = { ...upload, over: false, told: false, at: Date.now(), resolve: settle(resolve), reject: settle(reject) };
+      const stop = () => {
+        this.small = this.small.filter((other) => other !== item);
+        item.reject(stopped());
+        this.smallSoon();
+      };
+      if (signal?.aborted) return stop();
+      signal?.addEventListener('abort', stop, { once: true });
+      this.small.push(item);
+      return this.smallSoon();
+    });
+  }
+
+  /** The small uploads waiting go once a request is full, or no more are coming or came for a moment, and there aren't enough requests under way. */
+  smallSoon() {
+    clearTimeout(this.lingering);
+    let bytes = 0;
+    let count = 0;
+    for (const item of this.small) {
+      bytes += item.size;
+      if (count && (count === TOGETHER.files || bytes > TOGETHER.bytes)) break;
+      count++;
+      if (!item.told) {
+        item.told = true;
+        item.onSent?.();
+      }
+    }
+    if (!count || (this.groups && this.groups + this.pieces >= AT_ONCE)) return; // one that's over asks again
+    const go = () => {
+      const items = this.small.splice(0, count);
+      this.groups++;
+      this.sendTogether(items)
+        .catch((err) => items.forEach((item) => item.over || item.reject(err)))
+        .finally(() => {
+          this.groups--;
+          this.smallSoon();
+        });
+      this.smallSoon();
+    };
+    // (A timer isn't waited for without need: behind another tab, a browser holds them back, up to a minute.)
+    const coming = this.small.some((item) => item.coming?.());
+    if (count === TOGETHER.files || count < this.small.length || !coming || Date.now() - this.small[0].at > 10 * LINGER) go();
+    else this.lingering = setTimeout(go, LINGER);
+  }
+
+  /** Sends the small uploads `items` in one request, then puts each in its place. */
+  async sendTogether(items) {
+    // Waiting for a sign-in or the connection, it says so for each of them. It's over once none is left.
+    const all = new AbortController();
+    const left = () => items.filter((item) => !item.over);
+    for (const { signal } of items) signal?.addEventListener('abort', () => left().length || all.abort(), { once: true });
+    const onWait = items.every((item) => item.onWait) && ((waits) => left().forEach((item) => item.onWait(waits)));
+    const onSignIn = items.some((item) => item.keep) ? null : onWait;
+    const through = async (run) => {
+      for (;;) {
+        try {
+          return await run();
+        } catch (err) {
+          if (!(await this.waitForSignIn(err, all.signal, onSignIn)) && !(await waitForConnection(err, all.signal, onWait))) throw err;
+        }
+      }
+    };
+    // One on its own goes straight to its place, unless other changes would wait long for it.
+    if (items.length === 1) {
+      const [item] = items;
+      if (item.size / this.pace < 3000) await through(() => this.putSmall(item, all.signal));
+      else await this.sendPieces({ ...item, onSent: null })(item.bytes, 0, item.size);
+      return item.resolve(item.path);
+    }
+
+    const { session_ids: sessions } = await through(() => this.json('files/upload_session/start_batch', { num_sessions: items.length }, { retry: 'safe', signal: all.signal }));
+    items.forEach((item, i) => Object.assign(item, { session: sessions[i], asked: false }));
+    for (let going = left(), attempt = 1; going.length; going = left().filter((item) => item.bytes), attempt++) {
+      const failure = await this.appendTogether(going, all.signal);
+      if (!failure) continue;
+      if ((await this.waitForSignIn(failure, all.signal, onSignIn)) || (await waitForConnection(failure, all.signal, onWait))) attempt = 0;
+      else if (!transient(failure) || attempt >= MAX_PIECE_ATTEMPTS) throw failure;
+      else await wait(backoff(attempt - 1, failure.retryAfter), all.signal);
+    }
+    return undefined;
+  }
+
+  /** A small upload straight to its place, in one request: it's in the way of other changes meanwhile. */
+  async putSmall(item, signal) {
+    let sent = false;
+    try {
+      await this.turn(async () => {
+        if (item.over) throw stopped();
+        sent = true;
+        // The same bytes sent twice to one place are one file, so an answer that got lost is asked for again.
+        const arg = { path: item.path, mode: 'add', autorename: false, mute: true };
+        const { bytes } = item;
+        await retrying(async () => (await this.sendBytes('files/upload', arg, bytes, signal)).json(), { signal });
+      });
+    } catch (err) {
+      if (sent && signal.aborted && !item.keep) clearLate(() => this.discard(item.path));
+      throw err;
+    }
+  }
+
+  /**
+   * One request with the bytes of all of `items`. Each that arrived goes on to its place, and one
+   * Dropbox lost fails. Resolves with the failure of the ones to send again, if there are any.
+   */
+  async appendTogether(items, signal) {
+    let failure = null;
+    let answers;
+    try {
+      const arg = { entries: items.map(({ session, size }) => ({ cursor: { session_id: session, offset: 0 }, length: size, close: true })) };
+      ({ entries: answers } = await (await this.sendBytes('files/upload_session/append_batch', arg, new Blob(items.map((item) => item.bytes)), signal)).json());
+    } catch (err) {
+      for (const item of items) item.asked = true;
+      return err;
+    }
+    for (const [i, item] of items.entries()) {
+      if (item.over) continue;
+      const error = answers?.[i]?.failure;
+      const tags = tagsOf(error);
+      // Sent before, with the answer lost: it did arrive then.
+      const before = item.asked && (tags[0] === 'closed' || (tags[0] === 'incorrect_offset' && Number(error.correct_offset ?? error.incorrect_offset?.correct_offset) === item.size));
+      if (answers?.[i]?.['.tag'] === 'success' || before) {
+        item.bytes = null;
+        this.place({ session: item.session, size: item.size, path: item.path }, item).then(() => item.resolve(item.path), item.reject);
+      } else if (transient(failureOf(tags))) failure = failureOf(tags);
+      else item.reject(['not_found', 'closed', 'incorrect_offset'].includes(tags[0]) ? lostUpload() : failureOf(tags));
+    }
+    return failure;
   }
 
   /**
@@ -697,18 +953,18 @@ export class Dropbox {
    * Puts an upload sent in full ({ session, size, path }) in its place. Uploads that finish while
    * another change is under way go together in the next request. Resolves once it's there.
    */
-  async place(upload, { signal, onWait } = {}) {
+  async place(upload, { signal, onWait, keep } = {}) {
     for (;;) {
       try {
         await this.queued(upload, signal);
         break;
       } catch (err) {
-        if (!(await this.waitForSignIn(err, signal, onWait)) && !(await waitForConnection(err, signal, onWait))) throw err;
+        if (!(await this.waitForSignIn(err, signal, keep ? null : onWait)) && !(await waitForConnection(err, signal, onWait))) throw err;
       }
     }
     if (!signal?.aborted) return;
     // Stopped while it was being put there: it goes again.
-    this.remove(upload.path).catch(() => {});
+    if (!keep) this.remove(upload.path).catch(() => {});
     throw stopped();
   }
 
@@ -742,7 +998,11 @@ export class Dropbox {
     });
   }
 
-  /** Puts the uploads `waiting` in their places in one request, again after a passing failure for about a minute. */
+  /**
+   * Puts the uploads `waiting` in their places in one request, again after a passing failure for
+   * about a minute (at least once more, when no answer came at all). While Dropbox is busy with
+   * other changes, longer: all of them was sent already.
+   */
   async placeAll(waiting) {
     const started = Date.now();
     for (let attempt = 0; waiting.length; attempt++) {
@@ -765,7 +1025,7 @@ export class Dropbox {
           } else if (tags[0] !== 'lookup_failed') item.reject(err);
           // Asked before, with the answer lost: Dropbox may have put it there then.
           else if (item.upload.asked && (await this.fileAt(item.upload.path).catch(() => null))?.size === item.upload.size) item.resolve();
-          else item.reject(dropboxFailure('session-gone', 0, 'Dropbox lost part of the upload', 'try uploading the file again'));
+          else item.reject(lostUpload());
         }
       } catch (err) {
         failure = err;
@@ -774,7 +1034,7 @@ export class Dropbox {
       waiting = again;
       if (!waiting.length) return;
       const ms = backoff(attempt, failure.retryAfter);
-      if (!transient(failure) || isOffline(failure) || Date.now() - started + ms > RETRY_FOR) {
+      if (!transient(failure) || isOffline(failure) || (attempt && Date.now() - started + ms > (failure.code === 'throttled' ? PLACE_FOR : RETRY_FOR))) {
         for (const item of waiting) item.reject(failure);
         return;
       }
@@ -785,10 +1045,12 @@ export class Dropbox {
 
 /**
  * Whether an upload fits. Dropbox says it's full only once a whole file was sent, so each upload
- * asks here first: against the free space Dropbox gave last (asked again after a minute, and
- * before saying it's full), without what the uploads under way take, and those done since.
+ * asks here first: against the free space Dropbox gave last, without what the uploads under way
+ * take, and those done since. That's asked again after ten minutes, after one when it's getting
+ * tight, and before saying it's full.
  * take(size) resolves with done(stored), to be called once the upload is over; it throws 'quota'
  * when it doesn't fit. When the free space can't be told, it goes ahead.
+ * look() asks Dropbox now, and resolves with its answer (storage()).
  */
 export function createRoom(storage) {
   let seen = null; // { free, at }: what Dropbox said last
@@ -796,12 +1058,14 @@ export function createRoom(storage) {
   let going = 0; // bytes of the uploads under way
   let asking = null;
   const left = () => (seen?.free == null ? Infinity : seen.free - since - going);
+  async function look() {
+    const found = await storage();
+    seen = { free: found.free, at: Date.now() };
+    since = 0;
+    return found;
+  }
   const ask = () => {
-    asking ??= storage()
-      .then(({ free }) => {
-        seen = { free, at: Date.now() };
-        since = 0;
-      })
+    asking ??= look()
       .catch((err) => {
         seen = null;
         console.warn('Dropbox: the free space can’t be told.', err?.message || err);
@@ -811,11 +1075,13 @@ export function createRoom(storage) {
       });
     return asking;
   };
+  const old = (minutes) => Date.now() - seen.at > minutes * 60_000;
   return {
+    look,
     async take(size) {
-      if (!seen || Date.now() - seen.at > 60_000 || left() < size) await ask();
+      if (!seen || left() < size || old(10) || (old(1) && left() - size < PLENTY)) await ask();
       const free = left();
-      if (free < size) throw dropboxFailure('quota', 0, free > 0 ? `There isn’t enough space left in your Dropbox (${formatBytes(free)})` : DROPBOX_FULL, 'free up space, then try again');
+      if (free < size) throw dropboxFailure('quota', 0, free > 0 ? `There isn’t enough space left in your Dropbox (${formatBytes(free)} free)` : DROPBOX_FULL, 'free up space, then try again');
       going += size;
       let over = false;
       return (stored) => {

@@ -57,3 +57,12 @@ export const CLOUD_IDS = Object.keys(CLOUDS);
 
 /** What `provider` is called; Google Drive's words for anything else (the demo's cloud is one like it). */
 export const cloud = (provider) => CLOUDS[provider] || CLOUDS.google;
+
+const folders = new Map();
+/** Notes what the app's own folder is really called in the account signed in to (microsoft.js). */
+export const noteFolder = (provider, name) => void (name && folders.set(provider, name));
+/**
+ * What that folder is called: OneDrive adds a number where there's one of its name already
+ * ("Secure Box 1"), as a folder of an earlier app of ours.
+ */
+export const folderOf = (provider) => folders.get(provider) || cloud(provider).ownFolder;

@@ -40,7 +40,7 @@ The details are under [Security model](#security-model).
 - **Only you hold the key.** Your master password never leaves your device, and everything is encrypted there before it's stored.
 - **Your data stays in your storage.** A vault lives in your own Google Drive, OneDrive or Dropbox, or only on your device. Google, Microsoft and Dropbox see encrypted files: no names, no contents, no keys.
 - **No trackers, no third-party code.** No analytics, no ads, no scripts, fonts or images from anywhere else. A strict Content-Security-Policy lets the page talk only to its own address and to the sign-in and storage of the clouds it works with: Google's, Microsoft's and Dropbox's.
-- **Tested on every change.** 220 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
+- **Tested on every change.** More than 400 unit tests run on every push to `main` and every pull request, from the key ring to the file formats, and a deploy stops if the build's security check fails.
 - **Honest about its limits.** Secure Box hasn't had an independent security audit yet. What it can't protect you from is written down under [Honest caveats](#honest-caveats).
 
 ### Check it yourself
@@ -136,9 +136,9 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 <details>
 <summary><b>More detail:</b> the key ring, saving from several devices, streaming, what runs where</summary>
 
-**Key ring.** The file that holds your master key, locked twice. On its own it opens nothing. All your vaults share one master key, so each keeps a copy of the same key ring.
+**Key ring.** The file that holds your master key, locked twice. On its own it opens nothing. Vaults you add share one master key, so each keeps a copy of the same key ring.
 - Every change (a new master password, a new Emergency Kit) gives it a higher revision number, signed with the master key itself together with the time of the change. An old copy can't pass for a newer one, and two copies changed apart settle on the later change, the same way everywhere.
-- Whenever Secure Box can reach two copies, the newest replaces the older ones. A vault that still has your previous master password says so, and takes the new one once you've entered the old one.
+- Whenever Secure Box can reach two copies, the newest replaces the older ones. A vault that couldn't be reached when you changed your master password still has the previous one, and says so: enter the previous one, then switch to the vault you changed it in, and it takes the new one.
 
 **Saving from several devices.** A save is made on top of the newest vault, and a change carries only what it changes (a name, a folder, the fields you edited), so another device's edits to the rest stay. Google Drive can't refuse a write that comes second, so after each save Secure Box checks Drive's revision history; if another device saved at the same moment, it saves again on top of that.
 
@@ -146,7 +146,7 @@ Because it's the same everywhere, Secure Box moves a vault by copying these file
 
 **Streaming without disk.** A service worker, a small background script your browser runs for Secure Box, decrypts each file chunk by chunk as it streams in, using byte ranges so seeking works. Decrypted data is marked `no-store`, and nothing is written to the browser's storage. Only an explicit **Download** saves a file.
 
-**What runs where.** Encryption uses the browser's own WebCrypto, which works off the page on a thread of its own, at about a gigabyte a second for AES-GCM on a laptop. A small pool of workers reads documents for the viewer, makes thumbnails, and packs folders and backups into ZIPs, so the page stays responsive. With a cloud, the slow part is waiting on the network, so Secure Box keeps several requests going at once: three uploads, three copies when moving a vault, up to four small files ahead while a ZIP downloads, and up to 32 thumbnails, the ones coming into view first.
+**What runs where.** Encryption uses the browser's own WebCrypto, which works off the page on a thread of its own, at about a gigabyte a second for AES-GCM on a laptop. A small pool of workers reads documents for the viewer, makes thumbnails, and packs folders and backups into ZIPs, so the page stays responsive. With a cloud, the slow part is waiting on the network, so Secure Box keeps several requests going at once: three uploads, three copies when moving a vault (up to 12 small ones read ahead), up to 16 small files ahead while a ZIP downloads, and up to 32 thumbnails, the ones coming into view first. Dropbox takes one change at a time, so uploads that finish together are put in their place together, and small files are sent many to a request.
 
 </details>
 
@@ -259,7 +259,7 @@ After that, Secure Box opens the vault you used last. The name next to **Passwor
 ### A vault on this device
 
 - **Where it lives.** In a folder you choose, in Chrome and Edge on a computer and in Chrome on Android: ordinary encrypted files you can see, copy and back up, in a "Secure Box" folder inside it.
-- **Use it on one device only.** If another app syncs that folder, changes saved on two devices can go missing: some apps leave only one of the two vault files there, others keep the second one under another name, which Secure Box doesn't read. To use your vault on several devices, keep it in Google Drive, OneDrive or Dropbox: **⋯ → Move or copy this vault…** takes it there.
+- **A folder that syncs is fine too.** Just don't change your vault on two devices at once, or a change can go missing: some sync apps then keep only one of the two vault files, others keep the second one under another name, which Secure Box doesn't read. To change it on several devices whenever you like, keep it in Google Drive, OneDrive or Dropbox: **⋯ → Move or copy this vault…** takes it there.
 - **Backing it up** is copying that folder somewhere else, still encrypted.
 - **Restore a backup.** On a new computer or phone, choose **This device → Restore a backup…**, then a folder for it. It also takes a vault's folder as Google Drive, OneDrive or Dropbox download it from their websites (choose every ZIP file, if there are several). In an open vault, **⋯ → Restore a backup…** adds back whatever is missing, and never replaces or deletes anything.
 - **Files put in by hand** into a folder vault are listed, with **Encrypt them**.
@@ -290,13 +290,15 @@ A tab of its own, there whether or not a vault is open. Everything happens on yo
 |---|---|
 | Forgot the master password | On the unlock screen, choose **Forgot master password?**, load your Emergency Kit, then set a new password. |
 | Lost the Emergency Kit | While unlocked, use **⋯ → New Emergency Kit**. |
-| Deleted the Secure Box folder, or a file of it, in Google Drive | Open your vault: Secure Box finds it in the bin and offers **Restore it**. Google Drive keeps it 30 days. |
+| Deleted the Secure Box folder, or a file of it, in Google Drive | Open your vault: Secure Box finds it in the bin and offers **Restore it**, or a new vault beside it. Google Drive keeps it 30 days. |
 | Deleted it from OneDrive | Restore it from the OneDrive recycle bin, then choose **Try again**. |
 | Deleted it from Dropbox | Restore it from **Deleted files** on dropbox.com, then choose **Try again**. Dropbox keeps it 30 days, or longer on some paid plans. |
 | Deleted the whole `Secure Box Vault` folder in Dropbox | Restore it from **Deleted files** on dropbox.com **before** Secure Box signs in to Dropbox again, then choose **Reconnect**. It can look empty there, but restoring it brings everything back. The sign-in makes a new, empty folder in its place, and Dropbox then no longer lists the old one: after that, only Dropbox's support may still be able to bring it back. |
 | Deleted the vault's folder on this device | Restore it from the Recycle Bin (the Trash on a Mac), then choose **Try again**. If you moved it instead, choose **Find the folder…**. |
 | Deleted it while it was open, for good | Choose **Save it again**: your passwords, notes and folders come back from what's open. Its files can come back only from a backup. |
 | Deleted some encrypted files by hand | Those files stay in your vault, marked **Encrypted copy missing**. Put the copies back from the bin, Recycle Bin or a backup, then open the file again. Or choose **Remove from vault**. |
+| Secure Box says your vault file is damaged | Choose **Restore it**: Google Drive, OneDrive and Dropbox keep earlier versions, and Secure Box offers the newest one that opens. For a vault on this device, choose **Restore a backup…**. |
+| Its key ring is missing, damaged or another vault's | Choose **Restore it** if Secure Box offers a copy that fits (an earlier version, or the one in your vault on this device). Or choose **Restore a key ring backup…**, the `.json` file saved with **⋯ → Key ring backup**. Then unlock with the master password that copy had. |
 | A bad change to the vault | In Google Drive, right-click `Secure Box Vault.json` → **Manage versions**, and download an earlier version. |
 | A cloud says **Your vault moved** | It was moved from another device or window. Choose **Open your … vault** to open it in its new place. |
 | Secure Box says your vault is with its previous connection | Secure Box now connects to that cloud as a new app. Choose **Bring it over** and approve the sign-in: it copies your vault across, as it is. The old copy stays until you delete it. |
@@ -461,7 +463,7 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 - Built with **React** and **Vite**. The page keeps its strict Content-Security-Policy in development too: no inline scripts or styles, and the only Trusted Types policy lets through just Secure Box's own scripts.
 - `npm run build` writes `dist/` and runs [`scripts/check-build.mjs`](scripts/check-build.mjs): the page's policy must match `firebase.json`'s, nothing may be inline, every file the page, the service worker and PDF.js's workers load must be there, the workers' policy must let them load it, no experiment may be in it, the privacy page ([`public/privacy.html`](public/privacy.html)) must stay a plain page with no scripts, and nothing hidden may go out but the Android app's `.well-known/assetlinks.json`, in a form Chrome accepts.
 - **Experiments** ([`src/experiments.js`](src/experiments.js)) are features kept in the code but left out of the production app: the build drops the code only they reach. Today there's one, a vault on this device kept in the browser's own storage rather than a folder (it belongs to the site's address, so it couldn't follow Secure Box to a new one). The experimental scripts above turn them on, and the app then shows an **Experimental** badge.
-- `npm test` runs 220 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive and Dropbox), saves that cross with another device's, full storage and other failures, a browser that refuses folders, moving and copying vaults, backups and restores (cloud downloads included), missing files, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
+- `npm test` runs more than 400 unit tests: the key ring and its revisions, every encryption format, `.sbox` files and messages, exported passwords, the one vault format and how each place finds its files (against stand-ins for Google Drive, OneDrive, Dropbox and a folder on this device), saves that cross with another device's, several windows, vaults with their own key rings, full storage and other failures, damaged vaults and key rings, a vault in the bin, a browser that refuses folders, moving and copying vaults, backups and restores (cloud downloads included), missing files, the streaming worker, ZIP reading and writing, document readers, which PDF.js build each browser gets, uploads that resume, tamper detection, keys and plaintext wiped once used, big vaults (thousands of changes applied in one pass, checked against applying them one at a time), and guards on the source itself (no HTML or code sinks, one Trusted Types policy, no injected styles).
 - The demo can rehearse failures: add `&faults=` to `?demo`, for example http://localhost:8080/?demo&faults=trashed.
 - The demo can be a big vault too: add `&files=` to `?demo` for a folder of that many photos (up to 20,000), for example http://localhost:8080/?demo&files=5000.
 
@@ -471,12 +473,16 @@ npm run build:experimental   # dist/ with the experiments on (never deploy it)
 | Fault | What happens |
 |---|---|
 | `quota`, `expire`, `trash`, `save` | Uploads, sign-in, deleting or saving go wrong |
+| `busy`, `down`, `throttled`, `dailylimit` | The cloud refuses saves: twice, every time, as too many requests, or at a daily limit on Secure Box itself |
+| `full`, `lowspace`, `nospace`, `folderlimit` | The storage is full, almost full, too small for an upload, or its folder holds as many items as it may |
+| `offline`, `restart`, `readbusy`, `harmful` | Saves and uploads fail while your browser is offline, an upload has to start over, or files can't be read |
 | `race` | A save crosses with another device's save |
 | `slow` | A slow connection: uploads and reads (thumbnails, say) take a while |
 | `bin`, `deleted`, `trashed`, `gone` | The vault is in the bin, or deleted outside Secure Box (found when opening, or while open) |
 | `moved`, `away` | The vault was moved away from another device (while open, or found when opening) |
 | `older` | Opening finds a vault an earlier version made |
 | `lost` | A file's encrypted copy was deleted outside Secure Box |
+| `damaged`, `damagedopen`, `keyring` | The vault file is damaged (while open, or found when opening), or its key ring is |
 | `newapp`, `oldgone` | Secure Box connects as a new app: the vault is brought over from its previous connection, or that one is gone too |
 
 </details>
@@ -507,6 +513,7 @@ src/
     waiting.js          deletes that wait for room in a full storage
     transfer.js         moving a vault: what a place holds, copying encrypted files, reading back
     retry.js            uploads survive a passing failure: retry, then resume where it got to
+    parts.js            parts of the app loaded when first needed, and why one couldn't be
     localbox.js         .sbox format: account and password key copies, folder boxes, ZIP reading
     exportbox.js        exported passwords: a CSV in an .sbox file, locked with the master password
     localstore.js       the vault on this device: a chosen folder (or, as an experiment, the browser's storage), backups
@@ -539,7 +546,7 @@ firebase.json           Firebase Hosting: publishes dist/ with the security head
 deploy-firebase.ps1     one-command Firebase deploy (builds first, guards the cloud connection,
                         publishes the Android app's asset links)
 android/                the Android app on Google Play (a Trusted Web Activity), see its README
-tests/                  node --test suite
+tests/                  node --test suite, with stand-ins for the clouds and a folder on this device
 ```
 
 </details>

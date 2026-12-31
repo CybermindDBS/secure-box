@@ -70,7 +70,7 @@
         "headers": [
           {
             "key": "Content-Security-Policy",
-            "value": "default-src 'none'; script-src 'self'; connect-src https://www.googleapis.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com https://content.dropboxapi.com"
+            "value": "default-src 'none'; script-src 'self'; connect-src https://www.googleapis.com https://graph.microsoft.com https://*.microsoftpersonalcontent.com https://*.1drv.com https://api.onedrive.com https://*.livefilestore.com https://*.sharepoint.com https://content.dropboxapi.com https://*.dl.dropboxusercontent.com"
           }
         ]
       },

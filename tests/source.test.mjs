@@ -52,3 +52,38 @@ test('styles are only ever linked, never injected', () => {
   const offenders = sourceFiles(src).filter((file) => /import\s+['"][^'"]+\.css['"]|createElement\(\s*['"]style['"]\s*\)/.test(readFileSync(file, 'utf8')));
   assert.deepEqual(offenders, []);
 });
+
+/** Every `<name …>` in JSX, whole, with the line it's on. */
+function tags(text, name) {
+  const found = [];
+  for (const { index } of text.matchAll(new RegExp(`<(?:${name})\\b`, 'g'))) {
+    let depth = 0;
+    let quote = '';
+    let end = index;
+    for (; end < text.length; end++) {
+      const c = text[end];
+      if (quote) quote = c === quote ? '' : quote;
+      else if (c === '{') depth++;
+      else if (c === '}') depth--;
+      else if (!depth && c === '"') quote = c;
+      else if (!depth && c === '>') break;
+    }
+    found.push({ tag: text.slice(index, end), line: text.slice(0, index).split('\n').length });
+  }
+  return found;
+}
+
+test('the browser keeps nothing of any field: it writes them to its session file unless autocomplete is off', () => {
+  const kept = [];
+  let seen = 0;
+  for (const file of sourceFiles(src)) {
+    for (const { tag, line } of tags(readFileSync(file, 'utf8'), 'input|textarea')) {
+      if (/\btype="(checkbox|radio|range)"/.test(tag)) continue;
+      seen++;
+      if (!/autoComplete="off"|\{\.\.\.NO_AUTOFILL\}/.test(tag)) kept.push(`${relative(root, file)}:${line}`);
+    }
+  }
+  assert.ok(seen >= 10, `${seen} fields found`);
+  assert.deepEqual(kept, []);
+  assert.match(readFileSync(join(src, 'ui/common/Fields.jsx'), 'utf8'), /NO_AUTOFILL = \{ autoComplete: 'off'/);
+});

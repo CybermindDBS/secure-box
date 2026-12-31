@@ -1,6 +1,6 @@
 /**
- * Small browser helpers the session uses: choosing files, saving a download, the clipboard
- * (sensitive values are cleared after 30 seconds, and when Secure Box locks), and dates in words.
+ * Small browser helpers the session uses: choosing and dropping files, saving a download, the clipboard
+ * (sensitive values are cleared after 30 seconds, and when Secure Box locks), and lists and dates in words.
  */
 import { toast } from './bridge.js';
 import { clipboardExplained, noteClipboardExplained, noteSecretOnClipboard, secretOnClipboard, watchSecretOnClipboard } from './memory.js';
@@ -28,6 +28,45 @@ export function pickFiles({ accept = '', multiple = true, folder = false } = {})
     document.body.append(input);
     input.click();
   });
+}
+
+/**
+ * Goes through what was dropped (`entries`, from webkitGetAsEntry), folders and all: `each(file, path)` for
+ * every file, `path` being the names of the folders it's in. `stopped()` ends it. What can't be read (it was
+ * moved meanwhile, say) doesn't keep the rest from being added: resolves with those, [{ name, path, folder }].
+ */
+export async function eachDropped(entries, each, stopped = () => false) {
+  const unread = [];
+  const tried = (start) => new Promise((resolve) => start(resolve, () => resolve(null)));
+  const walk = async (entry, path) => {
+    if (stopped()) return;
+    const missed = () => unread.push({ name: entry.name, path, folder: Boolean(entry.isDirectory) });
+    if (entry.isFile) {
+      const file = await tried((done, failed) => entry.file(done, failed));
+      if (file) each(file, path);
+      else missed();
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await tried((done, failed) => reader.readEntries(done, failed)); // some at a time, none at the end
+        if (!batch) missed();
+        if (!batch?.length || stopped()) return;
+        for (const child of batch) await walk(child, [...path, entry.name]);
+      }
+    }
+  };
+  for (const entry of entries) await walk(entry, []);
+  return unread;
+}
+
+/** Says what of a drop couldn't be read (eachDropped), and that it wasn't added, or the `folder` it's in. */
+export function tellUnread(unread, folder = '') {
+  const one = unread.length === 1;
+  const names = namesOf(unread);
+  const again = folder ? 'Check that everything in it opens, then add it again.' : one ? 'Check that it opens, then add it again.' : 'Check that they open, then add them again.';
+  if (folder) toast(`The folder “${folder}” wasn’t added`, 'error', { detail: `${names} in it couldn’t be read. ${again}`, button: 'Got it' });
+  else if (one) toast(`${names} couldn’t be read, so it wasn’t added`, 'error', { detail: again, button: 'Got it' });
+  else toast(`${unread.length} ${unread.some((u) => u.folder) ? 'items' : 'files'} couldn’t be read, so they weren’t added`, 'error', { detail: `${names}. ${again}`, button: 'Got it' });
 }
 
 const downloadUrls = new Set(); // what was handed to the browser to download, kept a minute
@@ -232,6 +271,15 @@ export async function copyAndTell(value, { label = '', sensitive = true } = {}) 
     });
   }
   return true;
+}
+
+/** "a", "a and b", "a, b and c" (or with another `word` before the last). */
+export const listOf = (parts, word = 'and') => (parts.length < 2 ? parts.join('') : `${parts.slice(0, -1).join(', ')} ${word} ${parts[parts.length - 1]}`);
+
+/** The names of files or folders for a message: up to three, or two and how many more there are. */
+export function namesOf(list) {
+  const names = list.slice(0, list.length > 3 ? 2 : 3).map((f) => `“${f.name}”`);
+  return listOf(names.length < list.length ? [...names, `${list.length - names.length} more`] : names);
 }
 
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });

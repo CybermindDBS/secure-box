@@ -63,7 +63,8 @@ export const timeFor = (bytes = 0, base = 60_000) => base + Math.ceil((Number(by
 
 /**
  * Runs `attempt()` again after a passing failure that `again(err)` accepts, waiting longer each
- * time (or as long as the cloud asked: err.retryAfter), for about a minute. Not while the browser
+ * time (or as long as the cloud asked: err.retryAfter), for about a minute; and at least once
+ * more, when the first try alone took that long to fail (no answer at all). Not while the browser
  * is offline: waiting a few seconds doesn't help then, and whoever asked waits for the connection
  * instead (a change is saved by itself when it's back, an upload goes on).
  */
@@ -75,10 +76,42 @@ export async function retrying(attempt, { again = transient, signal, budget = RE
     } catch (err) {
       if (signal?.aborted || !again(err) || isOffline(err)) throw err;
       const ms = backoff(n, err.retryAfter);
-      if (Date.now() - started + ms > budget) throw err;
+      if (n && Date.now() - started + ms > budget) throw err;
       await wait(ms, signal);
     }
   }
+}
+
+/**
+ * All the bytes a stream brings. When it fails, what it failed with comes through: read by way of
+ * `new Response(stream)`, or as a Response made around it, Chrome fails with a "Failed to fetch"
+ * of its own instead, so nobody knows any more that it's worth trying again, or why it was stopped.
+ */
+export async function readAll(stream) {
+  if (!stream) return new Uint8Array(0); // an answer with nothing in it
+  const reader = stream.getReader();
+  const parts = [];
+  let length = 0;
+  for (let next = await reader.read(); !next.done; next = await reader.read()) {
+    parts.push(next.value);
+    length += next.value.length;
+  }
+  const all = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    all.set(part, at);
+    at += part.length;
+  }
+  return all;
+}
+
+/**
+ * A file that ends before the part of it that was asked for (416): it's read as one with nothing
+ * there, so that whoever needs those bytes finds the file cut short, instead of a failed request.
+ */
+export function nothingThere(err) {
+  if (err?.status !== 416) throw err;
+  return new Response(new Uint8Array(0));
 }
 
 /** Statuses whose response can't have a body. */
@@ -124,6 +157,21 @@ function watched(body, { idle, fail, abort, done }) {
 }
 
 /**
+ * `res`, whose json() fails with `fail('network')` when it isn't JSON: the cloud's own answer always
+ * is, so something in between gave this one (a Wi-Fi's sign-in page, a filter), or it isn't whole.
+ */
+const spoken = (res, fail) =>
+  Object.assign(res, {
+    json: async () => {
+      try {
+        return await Response.prototype.json.call(res);
+      } catch (err) {
+        throw err instanceof SyntaxError ? fail('network', err) : err;
+      }
+    },
+  });
+
+/**
  * fetch(), within time limits: the answer must start within `timeout` ms, and never stop arriving
  * for `idle` ms. Its body is read in full before it resolves, unless `stream` (then it's read
  * as it arrives, within the same limit). A request that can't be made, or breaks off, fails with
@@ -155,15 +203,15 @@ export async function fetchWithin(url, init = {}, { timeout = SMALL_REQUEST, idl
   }
   if (!res.body || NO_BODY.has(res.status) || typeof res.body.getReader !== 'function') {
     done();
-    return res;
+    return spoken(res, fail);
   }
   const body = watched(res.body, { idle, fail, abort: () => controller.abort(), done });
   const copy = (content) => {
     const out = new Response(content, { status: res.status, statusText: res.statusText, headers: res.headers });
     Object.defineProperty(out, 'url', { value: res.url }); // where a redirect led
-    return out;
+    return spoken(out, fail);
   };
-  return copy(stream ? body : await new Response(body).arrayBuffer());
+  return copy(stream ? body : await readAll(body));
 }
 
 /** Resolves once the browser is online (at once if it is); rejects with an AbortError when `signal` aborts. */
@@ -206,4 +254,15 @@ export async function waitForConnection(err, signal, onWait) {
     onWait(false);
   }
   return true;
+}
+
+/**
+ * An upload given up on its way can still arrive, and then nothing knows of it. `clear()` deletes
+ * it, and fails while it isn't there: it's tried after each of `pauses` (ms), until it's done.
+ */
+export async function clearLate(clear, pauses = [0, 3000, 12_000]) {
+  for (const pause of pauses) {
+    if (pause) await new Promise((resolve) => setTimeout(resolve, pause)?.unref?.());
+    if (await clear().then(() => true, () => false)) return;
+  }
 }

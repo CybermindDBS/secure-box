@@ -60,14 +60,14 @@ export async function bringOver() {
     const { kid } = parseKeyring(loaded.keyring);
     const listed = await old.listBlobs();
     const items = [...listed].map(([blob, { size }]) => ({ blob, name: blob, bytes: size }));
-    let shown = -1;
+    let shown = '';
     const { missing } = await copyFiles({
       from: old,
       to: state.backend,
       files: items,
-      onProgress: ({ done, total }) => {
-        const percent = total ? Math.floor((done / total) * 100) : 100;
-        if (percent !== shown) showWorking(`Bringing your vault over… ${(shown = percent)}%`);
+      onProgress: ({ done, total, waiting }) => {
+        const now = `Bringing your vault over… ${total ? Math.floor((done / total) * 100) : 100}%${waiting ? ' (waiting for the connection)' : ''}`;
+        if (now !== shown) showWorking((shown = now));
       },
     });
     // Then its key ring and vault (once every copy is there, so the vault never names one that isn't),
@@ -106,6 +106,5 @@ async function previousBackend(provider, clientId) {
     return state.demoPrevious.backend;
   }
   const auth = await signInPopup(provider, { clientId, loginHint: state.identity?.email, expectedSub: state.identity?.sub, previous: { identity: state.identity } });
-  if (!auth.driveGranted) throw new Error(`Secure Box’s previous connection needs access to your ${providerName(provider)}. Try again and allow it.`);
   return backendFor({ ...auth, provider });
 }

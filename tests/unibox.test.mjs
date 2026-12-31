@@ -1,6 +1,7 @@
 // Run with: npm test   (Node 20+, no dependencies)
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import './like-chrome.mjs';
 
 import { deflateRawSync, crc32 as zlibCrc32 } from 'node:zlib';
 import '../src/core/stream-core.js';
@@ -15,6 +16,7 @@ import {
   encodeRecoveryKey,
   parseKeyring,
   passwordProblem,
+  passwordStrength,
   recoveryKeyFromKit,
   serializeKeyring,
   trustedRevision,
@@ -54,6 +56,7 @@ import { readZipDirectory, readZipEntry, readZipText, zipStore } from '../src/co
 import { boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../src/core/localbox.js';
 import { createLocalBackend, readBackup, vaultIn } from '../src/core/localstore.js';
 import { checkPlace, copyFiles, encryptedSize, lookAt } from '../src/core/transfer.js';
+import { MemDir } from './stand-in-folder.mjs';
 
 const S = globalThis.UniboxStream;
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -100,6 +103,17 @@ test('weak master passwords are refused', () => {
   assert.match(passwordProblem('aaaaaaaaaaaaaaa'), /too easy/);
   assert.match(passwordProblem('a perfectly fine sentence', 'different'), /match/);
   assert.equal(passwordProblem('a perfectly fine sentence', 'a perfectly fine sentence'), '');
+});
+
+test('what a guesser tries first is refused however long it is; ordinary words and sentences aren’t', () => {
+  for (const easy of ['password1234', 'Password123!', 'P4ssw0rd2024', 'qwertyuiop12', 'iloveyou2024', 'letmein12345', '1q2w3e4r5t6y', '123456789012', 'abcdefghijkl', 'Summer2024!!', 'adminadmin12', 'securebox2026']) {
+    assert.match(passwordProblem(easy), /too easy/, easy);
+  }
+  for (const fine of ['the first day I understood it', 'correct horse battery staple', 'my secret winter garden is blue', 'sunshine monkey dragon football', 'grüße aus münchen heute', 'Kx9$mQ2vLp7w', '日本語のパスワードです長い']) {
+    assert.equal(passwordProblem(fine), '', fine);
+  }
+  // Nothing of the kind in it: it counts as every character does.
+  assert.equal(passwordStrength('correct horse battery').bits, Math.round(21 * Math.log2(59) * (0.35 + 11 / 21)));
 });
 
 // --- Vault --------------------------------------------------------------------------
@@ -199,7 +213,7 @@ test('tampering, truncation, extension, reordering and swaps are detected', asyn
   swapped.set(blob.subarray(HEADER_BYTES, HEADER_BYTES + chunk), HEADER_BYTES + chunk);
   swapped.set(blob.subarray(HEADER_BYTES + chunk, HEADER_BYTES + 2 * chunk), HEADER_BYTES);
   await assert.rejects(plainOf(swapped, entry), /integrity/);
-  await assert.rejects(plainOf(blob, { ...entry, id: crypto.randomUUID() }), /different record/);
+  await assert.rejects(plainOf(blob, { ...entry, id: crypto.randomUUID() }), /replaced by something else/);
   const other = await encryptBytes(bytes);
   await assert.rejects(plainOf(blob, { ...entry, key: other.entry.key }), /integrity/);
 });
@@ -260,8 +274,8 @@ test('files, vaults and key rings carry the Secure Box names', async () => {
   S.checkHeader(blob.subarray(0, S.HEADER), entry); // the service worker takes it
   const stranger = blob.slice();
   stranger.set(Buffer.from('NOTABOX1'), 0);
-  await assert.rejects(plainOf(stranger, entry), /not a Secure Box encrypted file/);
-  assert.throws(() => S.checkHeader(stranger.subarray(0, S.HEADER), entry), /Not a Secure Box encrypted file/);
+  await assert.rejects(plainOf(stranger, entry), /replaced by something else/);
+  assert.throws(() => S.checkHeader(stranger.subarray(0, S.HEADER), entry), /replaced by something else/);
 
   const master = { kid: 'abcdef0123456789', key: random(32) };
   assert.equal(JSON.parse(await (await VaultCipher.create(master)).seal(emptyVault())).format, 'secure-box-vault');
@@ -329,6 +343,13 @@ test('ZIP reader handles stored and deflated entries', async () => {
   assert.equal(await readZipText(stored, 'missing'), null);
   const deflated = readZipDirectory(await deflatedZip([{ name: 'word/document.xml', data: 'x'.repeat(5000) + 'end' }]));
   assert.equal((await readZipText(deflated, 'word/document.xml')).slice(-3), 'end');
+  // Damaged inside: where a document should begin there's something else, or what's there doesn't unpack.
+  const packed = await deflatedZip([{ name: 'word/document.xml', data: 'x'.repeat(5000) + 'end' }]);
+  for (const at of [0, 60]) {
+    const spoiled = Uint8Array.from(packed);
+    spoiled[at] ^= 0xff;
+    await assert.rejects(readZipText(readZipDirectory(spoiled), 'word/document.xml'), { message: 'The document is damaged.' });
+  }
 });
 
 test('XML parser handles entities, CDATA, attributes and self-closing tags', () => {
@@ -686,6 +707,10 @@ test('text messages: the account and a sharing password open them; tampering is 
   assert.deepEqual(messageAccess(msg, masterA), { mine: true, account: true, password: true });
   assert.deepEqual(messageAccess(msg, masterB), { mine: false, account: true, password: true });
   assert.equal(await openMessage(msg, { master: masterA }), text);
+  // Quoted in a mail's answer, once and twice over, and with signs nobody sees at the ends of its lines.
+  for (const quoted of [both.replace(/^/gm, '> '), both.replace(/^/gm, '>> '), both.replace(/^/gm, '| '), both.replace(/$/gm, '\u200b\u00a0')]) {
+    assert.equal(await openMessage(readMessage(`Hi,\n${quoted}\nBye`), { master: masterA }), text);
+  }
   assert.equal(await openMessage(msg, { password: 'correct horse battery staple' }), text);
   assert.equal(await openMessage(msg, { master: masterB, password: 'correct horse battery staple' }), text);
   await assert.rejects(openMessage(msg, { password: 'wrong' }), { code: 'wrong-password' });
@@ -765,89 +790,6 @@ test('a backup carries the vault exactly as stored, with its key ring, and only 
 });
 
 // --- The vault on this device: moving and deleting -----------------------------------------
-// An in-memory stand-in for the browser's folder handles (File System Access API).
-const fsError = (name, message) => Object.assign(new Error(message), { name });
-// Like the browser's: once deleted, everything on a handle fails with NotFoundError.
-const ensureThere = (entry) => {
-  if (entry.removed) throw fsError('NotFoundError', `${entry.name} was deleted`);
-};
-const markRemoved = (entry) => {
-  entry.removed = true;
-  for (const child of entry.children?.values() || []) markRemoved(child);
-};
-class MemFile {
-  constructor(name, opts) {
-    Object.assign(this, { kind: 'file', name, opts, data: new Uint8Array(0) });
-  }
-  async getFile() {
-    ensureThere(this);
-    const failure = this.opts.failRead?.(this.name); // what the disk says instead, if anything
-    if (failure) throw failure;
-    return new File([this.data], this.name, this.opts.clock ? { lastModified: this.opts.clock } : undefined); // `clock`: a disk that shows every file at one time
-  }
-  async createWritable() {
-    ensureThere(this);
-    const parts = [];
-    return {
-      write: async (chunk) => {
-        const failure = this.opts.failWrite?.(this.name); // true, or what the disk says
-        if (failure) throw failure instanceof Error ? failure : new Error(`Disk full while writing ${this.name}`);
-        parts.push(Buffer.from(typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk));
-      },
-      close: async () => {
-        this.data = new Uint8Array(Buffer.concat(parts));
-      },
-      abort: async () => {},
-    };
-  }
-  async isSameEntry(other) {
-    return other === this;
-  }
-}
-class MemDir {
-  constructor(name, opts = {}) {
-    Object.assign(this, { kind: 'directory', name, opts, children: new Map() });
-  }
-  async getDirectoryHandle(name, { create = false } = {}) {
-    ensureThere(this);
-    if (!this.children.has(name) && create) this.children.set(name, new MemDir(name, this.opts));
-    const entry = this.children.get(name);
-    if (!entry) throw fsError('NotFoundError', `${name} not found`);
-    if (entry.kind !== 'directory') throw fsError('TypeMismatchError', `${name} is a file`);
-    return entry;
-  }
-  async getFileHandle(name, { create = false } = {}) {
-    ensureThere(this);
-    if (!this.children.has(name) && create) this.children.set(name, new MemFile(name, this.opts));
-    const entry = this.children.get(name);
-    if (!entry) throw fsError('NotFoundError', `${name} not found`);
-    if (entry.kind !== 'file') throw fsError('TypeMismatchError', `${name} is a folder`);
-    return entry;
-  }
-  async removeEntry(name, { recursive = false } = {}) {
-    ensureThere(this);
-    const entry = this.children.get(name);
-    if (!entry) throw fsError('NotFoundError', `${name} not found`);
-    if (entry.kind === 'directory' && entry.children.size && !recursive) throw fsError('InvalidModificationError', `${name} isn’t empty`);
-    this.children.delete(name);
-    markRemoved(entry);
-  }
-  async *entries() {
-    ensureThere(this);
-    yield* [...this.children.entries()];
-  }
-  async isSameEntry(other) {
-    return other === this;
-  }
-  async resolve(other) {
-    if (other === this) return [];
-    for (const [name, entry] of this.children) {
-      const below = entry.kind === 'directory' ? await entry.resolve(other) : null;
-      if (below) return [name, ...below];
-    }
-    return null;
-  }
-}
 /** Every file under a folder as { 'path/name': base64 bytes }, to compare places. */
 function snapshot(dir, prefix = '') {
   const out = {};
@@ -908,7 +850,8 @@ test('a transfer copies encrypted copies by name, picks up where it stopped, and
   const result = await copyFiles({ from, to, files: entries, onProgress: (p) => progress.push(p), onCopied: (name) => made.push(name) });
   assert.deepEqual([result.copied, result.kept, result.missing.map((f) => f.name)], [1, 1, ['gone.txt']]);
   assert.deepEqual(made, [entries[1].blob], 'only the copy it made is reported, for removing if the transfer is given up');
-  assert.equal(progress.at(-1).done, progress.at(-1).total);
+  const { done, total } = progress.at(-1);
+  assert.deepEqual([done, total], [encryptedSize(entries[1]), encryptedSize(entries[1])], 'what was copied, without the one that couldn’t be');
   const photo = entries[1];
   const back = await new Blob(await decryptFile(await to.readRange(photo.blob, 0, encryptedSize(photo) - 1), photo)).arrayBuffer();
   assert.equal(back.byteLength, photo.size, 'the copy opens there, whole');
@@ -983,6 +926,96 @@ test('a transfer copies a few files at once, and one copy failing stops the rest
   const stopping = await place('To stopped');
   setTimeout(() => stop.abort(), 20);
   await assert.rejects(copyFiles({ from, to: stopping, files: entries, signal: stop.signal }), { name: 'AbortError' });
+});
+
+test('a transfer goes on by itself when the connection breaks off, and waits for one that’s gone', async (t) => {
+  const cipher = await VaultCipher.create(masterA);
+  const home = inFolder(new MemDir('From'));
+  await home.create({ keyringText: JSON.stringify({ format: 'secure-box-keyring', kid: masterA.kid }), vaultText: await cipher.seal(emptyVault()), kid: masterA.kid });
+  const entries = [];
+  for (const size of [900_000, 5_000_000]) entries.push(await addFile(home, `${size}.bin`, bigRandom(size))); // one that's read ahead, and one that isn't
+  const had = globalThis.window;
+  globalThis.window = new EventTarget();
+  const setOnline = (online) => Object.defineProperty(globalThis.navigator, 'onLine', { value: online, configurable: true, writable: true });
+  t.after(() => {
+    globalThis.window = had;
+    delete globalThis.navigator.onLine;
+  });
+  const lost = () => Object.assign(new Error('Failed to fetch'), { code: 'network' });
+  /** A cloud whose answers break off after so many bytes, one after another: { after, offline, before } */
+  const cloud = (breaks) => {
+    const asked = [];
+    const readRange = async (name, start, end) => {
+      asked.push([name, start]);
+      const how = breaks.shift();
+      if (how?.offline) setOnline(false);
+      if (how?.after === 0) throw lost();
+      const stream = await home.readRange(name, start, how?.after ? start + how.after - 1 : end);
+      if (!how) return stream;
+      const reader = stream.getReader();
+      return new ReadableStream({
+        async pull(controller) {
+          const { done, value } = await reader.read();
+          if (done) controller.error(lost());
+          else controller.enqueue(value);
+        },
+      });
+    };
+    return { asked, backend: Object.assign(Object.create(home), { kind: 'cloud', readRange }) };
+  };
+  const place = async (name) => {
+    const to = createLocalBackend({ where: 'folder', handle: new MemDir(name) });
+    await to.load();
+    return to;
+  };
+  const whole = async (to, file) => {
+    const stream = await to.readRange(file.blob, 0, encryptedSize(file) - 1);
+    return (await new Blob(await decryptFile(stream, file)).arrayBuffer()).byteLength === file.size;
+  };
+
+  // Breaking off in the middle, twice: it reads on from there, and what was read isn't asked for again.
+  const [small, big] = entries;
+  const breaking = cloud([{ after: 300_000 }, { after: 1_200_000 }]);
+  let to = await place('To');
+  assert.equal((await copyFiles({ from: breaking.backend, to, files: [big], parallel: 1 })).copied, 1);
+  assert.deepEqual(breaking.asked, [[big.blob, 0], [big.blob, 300_000], [big.blob, 1_500_000]]);
+  assert.ok(await whole(to, big));
+  // One that's read ahead begins again.
+  const ahead = cloud([{ after: 1000 }]);
+  assert.equal((await copyFiles({ from: ahead.backend, to, files: [small], parallel: 1 })).copied, 1);
+  assert.deepEqual(ahead.asked, [[small.blob, 0], [small.blob, 0]]);
+  assert.ok(await whole(to, small));
+
+  // Offline, in the middle of one or before it began: it says it's waiting, and goes on once it's back.
+  for (const how of [{ after: 300_000, offline: true }, { after: 0, offline: true }]) {
+    const gone = cloud([how]);
+    to = await place('To, later');
+    const said = [];
+    const onProgress = ({ waiting }) => {
+      if (waiting === (said.at(-1) ?? false)) return;
+      said.push(waiting);
+      if (!waiting) return;
+      setTimeout(() => {
+        setOnline(true);
+        globalThis.window.dispatchEvent(new Event('online'));
+      }, 30);
+    };
+    assert.equal((await copyFiles({ from: gone.backend, to, files: [big], onProgress })).copied, 1);
+    assert.deepEqual(said, [true, false]);
+    assert.equal(gone.asked.length, 2);
+    assert.ok(await whole(to, big));
+  }
+
+  // Stopped while it waits.
+  const stop = new AbortController();
+  const away = cloud([{ after: 0, offline: true }]);
+  to = await place('To, stopped');
+  await assert.rejects(copyFiles({ from: away.backend, to, files: [big], signal: stop.signal, onProgress: ({ waiting }) => waiting && setTimeout(() => stop.abort(), 10) }), { name: 'AbortError' });
+  setOnline(true);
+
+  // A cloud that keeps breaking off with nothing new: it gives up, and says why.
+  const never = cloud(Array.from({ length: 20 }, () => ({ after: 1 })).map((_, i) => (i ? { after: 0 } : { after: 1000 })));
+  await assert.rejects(copyFiles({ from: never.backend, to: await place('To, never'), files: [big] }), { code: 'network' });
 });
 
 test('a place is seen for what it holds: nothing, a note, the same vault, another, or what can’t be read', async () => {
@@ -1093,6 +1126,26 @@ test('a folder vault moved or deleted outside Secure Box says so, and is never q
   await home.removeEntry('Documents', { recursive: true });
   await assert.rejects(inFolder(documents).load(), { code: 'gone', message: /“Documents” that held your vault .* can’t be found. If it’s on a USB or network drive, connect it again./ });
 
+  // Open when only its files go (its folder stays): it's gone all the same, so there's a way back.
+  for (const names of [['Secure Box Vault.json'], ['Secure Box Vault.json', 'Secure Box Key Ring.json']]) {
+    const papers = new MemDir('Papers');
+    const told = [];
+    await folderVault(papers);
+    const open = createLocalBackend({ where: 'folder', handle: papers, kid: deviceKid, onGone: (err) => told.push(err.message) });
+    const { keyring, vault } = await open.load();
+    const inside = await papers.getDirectoryHandle('Secure Box');
+    for (const name of names) await inside.removeEntry(name);
+    const says = names.length === 1 ? /^Your vault’s file isn’t in “Papers” any more: it was moved or deleted\.$/ : /^Your vault’s files aren’t in “Papers” any more: they were moved or deleted\.$/;
+    await assert.rejects(open.readVault(), { code: 'gone', message: says });
+    assert.equal(told.length, 1);
+    assert.match(told[0], says);
+    await assert.rejects(open.findAgain(), { code: 'gone' }, '“Try again” before it’s back');
+    // Saved again from what's open, or put back: it goes on.
+    await open.recreate({ keyringText: keyring, vaultText: vault.text });
+    await open.findAgain();
+    assert.equal((await open.readVault()).text, vault.text);
+  }
+
   // A newly chosen folder (no key id yet) is a new vault, not a missing one.
   assert.deepEqual(await createLocalBackend({ where: 'folder', handle: new MemDir('New') }).load(), { keyring: null, vault: null });
 });
@@ -1199,7 +1252,7 @@ test('a vault’s folder downloaded from a cloud’s website restores like a bac
   // ...restored into a vault on this device, byte for byte (unpacked on the way).
   const target = inFolder(new MemDir('Restored'));
   await target.create({ keyringText: download.keyring, vaultText: download.vault, kid: masterA.kid });
-  for (const name of download.names()) assert.equal(await target.restoreBlob(download, name), true);
+  for (const name of download.names()) assert.equal(await target.restoreBlob(download, name), 'restored');
   for (const c of copies) assert.ok(Buffer.from(await target.readBytes(c.name, 0, c.data.length - 1)).equals(Buffer.from(c.data)), 'the same bytes');
 
   // Split over several ZIP files, as Google Drive does with big folders: all of them together.
@@ -1210,7 +1263,16 @@ test('a vault’s folder downloaded from a cloud’s website restores like a bac
   // Only a part without the key ring: says what to do.
   await assert.rejects(readBackup([second]), { code: 'no-keyring', message: /choose all of them/ });
   // The key ring without the vault.
-  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault', message: /Download the vault’s whole folder again\.$/ });
+  await assert.rejects(readBackup(file(zipDeflated(all.filter((e) => !e.name.endsWith('Vault.json'))), 'x.zip')), { code: 'no-vault', message: /choose all of them\. Otherwise, download the vault’s whole folder again\.$/ });
+
+  // The same download chosen twice is one vault. Two that differ aren't: another vault's folder has
+  // the same name, and one downloaded again later holds the vault as it was then.
+  assert.deepEqual((await readBackup([first, second, file(first, 'part-001 (1).zip')])).names().sort(), copies.map((c) => c.name).sort());
+  const otherVault = at('Secure Box/').map((e) => (e.name.endsWith('.json') ? { ...e, data: e.data.replace(masterA.kid, 'f'.repeat(16)) } : e));
+  const later = at('Secure Box/').map((e) => (e.name.endsWith('Vault.json') ? { ...e, data: `${vaultText} ` } : e));
+  for (const two of [otherVault, later]) {
+    await assert.rejects(readBackup([file(zipStore(all), 'one.zip'), file(zipDeflated(two), 'two.zip')]), { code: 'several', message: /^Those ZIP files hold more than one vault, or one vault at different times\./ });
+  }
 
   // OneDrive, or a folder's contents chosen one by one: everything at the top of the ZIP.
   assert.deepEqual((await readBackup(file(zipStore(at('')), 'OneDrive.zip'))).names().length, 3);
@@ -1221,7 +1283,7 @@ test('a vault’s folder downloaded from a cloud’s website restores like a bac
   assert.deepEqual(fromDropbox.names().sort(), copies.map((c) => c.name).sort());
   const again = inFolder(new MemDir('From Dropbox'));
   await again.create({ keyringText: fromDropbox.keyring, vaultText: fromDropbox.vault, kid: masterA.kid });
-  for (const name of fromDropbox.names()) assert.equal(await again.restoreBlob(fromDropbox, name), true);
+  for (const name of fromDropbox.names()) assert.equal(await again.restoreBlob(fromDropbox, name), 'restored');
   for (const c of copies) assert.ok(Buffer.from(await again.readBytes(c.name, 0, c.data.length - 1)).equals(Buffer.from(c.data)), 'the same bytes');
 
   // Its folder has another name there, and nothing goes by that: in a ZIP with the folder in it,
@@ -1278,8 +1340,8 @@ test('a backup holds the vault exactly as stored, and restores it elsewhere byte
   const elsewhere = new MemDir('Elsewhere');
   const target = inFolder(elsewhere);
   await target.create({ keyringText: backup.keyring, vaultText: backup.vault, kid: deviceKid });
-  for (const name of backup.names()) assert.equal(await target.restoreBlob(backup, name), true);
-  assert.equal(await target.restoreBlob(backup, crypto.randomUUID()), false, 'a copy the backup lacks');
+  for (const name of backup.names()) assert.equal(await target.restoreBlob(backup, name), 'restored');
+  assert.equal(await target.restoreBlob(backup, crypto.randomUUID()), 'lacking');
   const own = (dir) => snapshot(dir.children.get('Secure Box'));
   assert.deepEqual(own(elsewhere), own(documents), 'key ring, vault and every copy, the same bytes under the same names');
 });
@@ -1305,7 +1367,7 @@ test('encrypted copies deleted outside Secure Box are found missing on this devi
 
   // A backup from before has that very copy: it goes back, byte for byte.
   const backup = await readBackup(new File([whole], 'backup.zip'));
-  assert.equal(await vault.restoreBlob(backup, names[1]), true);
+  assert.equal(await vault.restoreBlob(backup, names[1]), 'restored');
   assert.deepEqual(await vault.absent(names), []);
 
   // The whole folder of encrypted copies deleted: every copy is missing, and the vault stays.
@@ -1388,8 +1450,20 @@ test('files that are Secure Box’s own are never taken for files put in by hand
   await writeText(own, crypto.randomUUID(), encrypted); // an encrypted copy moved out of its folder
   await writeText(own, 'renamed.bin', encrypted); // and one renamed
   await writeText(await own.getDirectoryHandle('Scans', { create: true }), 'receipt.pdf', 'also by hand');
-  const strays = await inFolder(picked).strays();
-  assert.deepEqual(strays.map((s) => [...s.path, s.name].join('/')).sort(), ['Scans/receipt.pdf', 'notes.txt']);
+  // “Encrypted files” sounds like the place to have a file encrypted: what's put there counts, but
+  // not what a sync app leaves among the copies (a second one, or one it's still writing).
+  const copies = await own.getDirectoryHandle('Encrypted files', { create: true });
+  await writeText(copies, 'holiday.txt', 'put here to be encrypted');
+  await writeText(copies, `~syncthing~${crypto.randomUUID()}.tmp`, 'half');
+  await writeText(copies, `${crypto.randomUUID()} (conflicted copy)`, 'half');
+  await writeText(await copies.getDirectoryHandle('Trips', { create: true }), 'map.txt', 'in a folder there');
+  const vault = inFolder(picked);
+  const strays = await vault.strays();
+  assert.deepEqual(strays.map((s) => [...s.path, s.name].join('/')).sort(), ['Scans/receipt.pdf', 'Trips/map.txt', 'holiday.txt', 'notes.txt']);
+  // Once they're in the vault, the originals and the folders they leave empty go; the copies' own folder stays.
+  for (const stray of strays) await vault.removeStray(stray);
+  await vault.pruneEmptyFolders();
+  assert.deepEqual([[...own.children.keys()].filter((name) => own.children.get(name).kind === 'directory'), [...copies.children.keys()].length], [['Encrypted files'], 2]);
 });
 
 test('two saves to the vault on this device are told apart, however coarse the disk’s clock', async () => {
@@ -1433,6 +1507,35 @@ test('CSV import/export round-trips and dedupes', () => {
   assert.equal(applyChange(once, { op: 'import', items: itemsFromCsv(itemsToCsv(items)) }).items.length, 2);
 });
 
+test('a CSV from another password manager: nothing it has is left out, whatever separates it', () => {
+  const read = (...lines) => itemsFromCsv(lines.join('\r\n')).map(({ type, title, username, password, url, notes }) => ({ type, title, username, password, url, notes }));
+  const login = (fields) => ({ type: 'login', title: '', username: '', password: '', url: '', notes: '', ...fields });
+  // Bitwarden: a key for one-time codes, custom fields, and a note with a comma and lines of its own.
+  assert.deepEqual(
+    read('folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp', ',,login,Bank,"one, two\nthree","PIN: 1234\nBranch: Main",0,https://bank.test,me,pw,otpauth://totp/x?secret=ABC', ',,note,Wi-Fi,the note,,0,,,,'),
+    [
+      login({ title: 'Bank', username: 'me', password: 'pw', url: 'https://bank.test', notes: 'one, two\nthree\nKey for one-time codes: otpauth://totp/x?secret=ABC\nPIN: 1234\nBranch: Main' }),
+      login({ type: 'note', title: 'Wi-Fi', notes: 'the note' }),
+    ],
+  );
+  // Proton Pass: an email of its own, which is the user name where there's no other.
+  assert.deepEqual(read('name,url,email,username,password,note,totp', 'Shop,https://shop.test,me@x.test,,pw,,', 'Forum,https://forum.test,me@x.test,nick,pw,hello,'), [
+    login({ title: 'Shop', username: 'me@x.test', password: 'pw', url: 'https://shop.test' }),
+    login({ title: 'Forum', username: 'nick', password: 'pw', url: 'https://forum.test', notes: 'hello\nEmail: me@x.test' }),
+  ]);
+  // Dashlane has up to three user names; RoboForm says “Login” and “Pwd”.
+  assert.deepEqual(read('username,username2,username3,title,password,note,url,category,otpSecret', 'a,b,,Site,pw,,https://x.test,,KEY'), [
+    login({ title: 'Site', username: 'a', password: 'pw', url: 'https://x.test', notes: 'Username: b\nKey for one-time codes: KEY' }),
+  ]);
+  assert.deepEqual(read('Name,Url,MatchUrl,Login,Pwd,Note,Folder,RfFieldsV2', 'Site,https://x.test,https://x.test,a,pw,,/,'), [login({ title: 'Site', username: 'a', password: 'pw', url: 'https://x.test' })]);
+  // Saved again by a spreadsheet: “;” in many countries, or tabs.
+  for (const mark of [';', '\t']) {
+    assert.deepEqual(read(['name', 'url', 'username', 'password', 'note'].join(mark), ['A, b', 'https://x.test', 'me', 'p,w', `"x${mark}y"`].join(mark)), [login({ title: 'A, b', username: 'me', password: 'p,w', url: 'https://x.test', notes: `x${mark}y` })]);
+  }
+  // One column with a comma in its name is still a CSV with commas.
+  assert.throws(() => read('a;b,c', '1,2'), { code: 'bad-csv' });
+});
+
 test('generated passwords honour length and character sets', () => {
   for (let i = 0; i < 100; i++) {
     const pw = generatePassword({ length: 16 });
@@ -1465,22 +1568,34 @@ async function withFakeFetch(routes, body) {
 const graphFailure = (status) => new Response(JSON.stringify({ error: { code: 'x', message: `status ${status}` } }), { status });
 const jsonReply = (value) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
 const bytesReply = (headers, data) => {
-  const range = /bytes=(d+)-(d+)/.exec(headers.Range || '');
+  const range = /bytes=(\d+)-(\d+)/.exec(headers.Range || '');
   return range ? new Response(data.slice(Number(range[1]), Number(range[2]) + 1), { status: 206 }) : new Response(data);
 };
 const bodyText = async (res) => new TextDecoder().decode(await res.arrayBuffer());
 
-test('OneDrive reads go straight to Graph with the token, ranges included', async () => {
+test('OneDrive reads: a whole file in one request to Graph with the token, a part by the download link, which sends only that', async () => {
   const data = new TextEncoder().encode('0123456789');
-  await withFakeFetch([['/beta/me/drive/items/F1/contentStream', (h) => bytesReply(h, data)]], async (calls) => {
-    const od = new OneDrive(() => 'token-1');
-    assert.equal(await od.readText('F1'), '0123456789');
-    assert.equal(await bodyText(await od.readRange('F1', 2, 5)), '2345');
-    assert.equal(calls.length, 2);
-    assert.ok(calls.every((c) => c.headers.Authorization === 'Bearer token-1'));
-    assert.equal(calls[1].headers.Range, 'bytes=2-5');
-    assert.equal(od.way, 'stream');
-  });
+  const item = 'https://graph.microsoft.com/v1.0/me/drive/items/F1';
+  const link = 'https://public.example.1drv.com/F1';
+  await withFakeFetch(
+    [
+      ['/beta/me/drive/items/F1/contentStream', () => new Response(data)], // always all of it
+      [link, (h) => bytesReply(h, data)],
+      ['/v1.0/me/drive/items/F1', () => jsonReply({ id: 'F1', '@microsoft.graph.downloadUrl': link })],
+    ],
+    async (calls) => {
+      const od = new OneDrive(() => 'token-1');
+      assert.equal(await od.readText('F1'), '0123456789');
+      assert.deepEqual(calls.map((c) => c.headers.Authorization), ['Bearer token-1']);
+      calls.length = 0;
+      assert.equal(await bodyText(await od.readRange('F1', 2, 5)), '2345');
+      assert.deepEqual(calls.map((c) => [c.url, c.headers.Range, c.headers.Authorization]), [[item, undefined, 'Bearer token-1'], [link, 'bytes=2-5', undefined]]);
+      calls.length = 0;
+      assert.equal(await bodyText(await od.readRange('F1', 6, 9)), '6789');
+      assert.deepEqual(calls.map((c) => c.url), [link], 'the link is known by now');
+      assert.deepEqual(od.ways, { whole: 'stream', part: 'link' });
+    },
+  );
 });
 
 test('OneDrive reads fall back to the download link (sent without the token), then to /content, and remember what works', async () => {
@@ -1495,7 +1610,7 @@ test('OneDrive reads fall back to the download link (sent without the token), th
     async (calls) => {
       const od = new OneDrive(() => 'token-2');
       assert.equal(await od.readText('F2'), 'secret bytes');
-      assert.equal(od.way, 'link');
+      assert.equal(od.ways.whole, 'link');
       assert.ok(!calls.some((c) => c.url.includes('$select')), 'the whole item is asked for: a selected one often lacks the link');
       assert.deepEqual(calls.filter((c) => c.url === link).map((c) => c.headers.Authorization), [undefined]);
       calls.length = 0;
@@ -1512,7 +1627,7 @@ test('OneDrive reads fall back to the download link (sent without the token), th
     async () => {
       const od = new OneDrive(() => 'token-3');
       assert.equal(await od.readText('F3'), 'secret bytes');
-      assert.equal(od.way, 'redirect');
+      assert.equal(od.ways.whole, 'redirect');
     },
   );
 });
@@ -1533,6 +1648,26 @@ test('OneDrive reads: an expired sign-in stops at once, and a browser that can�
     assert.equal(od.wholeOnly, true);
     assert.equal(await bodyText(await od.readRange('F5', 6, 7)), 'gh');
   });
+  // The connection was gone for a moment: that's no reason to read whole files from then on.
+  const link = 'https://public.example.1drv.com/F7';
+  let gone = 3; // each way of reading a part fails once
+  const once = (answer) => (h, url) => {
+    if (gone-- > 0) throw new TypeError('Failed to fetch');
+    return answer(h, url);
+  };
+  await withFakeFetch(
+    [
+      ['/contentStream', once(() => new Response(data))],
+      [link, once((h) => bytesReply(h, data))],
+      ['/v1.0/me/drive/items/F7', once(() => jsonReply({ id: 'F7', '@microsoft.graph.downloadUrl': link }))],
+    ],
+    async (calls) => {
+      const od = new OneDrive(() => 'token-7');
+      assert.equal(await bodyText(await od.readRange('F7', 2, 4)), 'cde');
+      assert.ok(!od.wholeOnly);
+      assert.deepEqual([calls.at(-1).url, calls.at(-1).headers.Range], [link, 'bytes=2-4']);
+    },
+  );
   // A download link OneDrive refuses, even fresh, moves on to /content: it doesn't ask to sign in again.
   const refused = 'https://public.example.1drv.com/F6';
   await withFakeFetch(
@@ -1545,25 +1680,18 @@ test('OneDrive reads: an expired sign-in stops at once, and a browser that can�
     async (calls) => {
       const od = new OneDrive(() => 'token-6');
       assert.equal(await od.readText('F6'), 'abcdefgh');
-      assert.equal(od.way, 'redirect');
+      assert.equal(od.ways.whole, 'redirect');
       assert.equal(calls.filter((c) => c.url === refused).length, 2);
     },
   );
 });
 
-test('OneDrive folders are found or made safely: by the folder id, never replaced, and one made meanwhile is found', async () => {
-  let made = false;
+test('OneDrive folders are made safely: by the folder id, never replaced, and one made meanwhile is found', async () => {
   await withFakeFetch(
     [
-      ['/special/approot/children?', () => jsonReply({ value: made ? [{ id: 'D1', name: 'Encrypted files', folder: {} }] : [] })],
+      ['/special/approot/children?', () => jsonReply({ value: [{ id: 'D1', name: 'Encrypted files', folder: {} }] })],
       ['/me/drive/special/approot', () => jsonReply({ id: 'ROOT!1', name: 'Secure Box', folder: {} })],
-      [
-        '/me/drive/items/ROOT!1/children',
-        () => {
-          made = true; // another device got there first
-          return graphFailure(409);
-        },
-      ],
+      ['/me/drive/items/ROOT!1/children', () => graphFailure(409)], // another device got there first
     ],
     async (calls) => {
       assert.equal(await new OneDrive(() => 't').folder('Encrypted files'), 'D1');
@@ -1574,11 +1702,16 @@ test('OneDrive folders are found or made safely: by the folder id, never replace
   );
   await withFakeFetch(
     [
-      ['/special/approot/children?', () => jsonReply({ value: [{ id: 'F', name: 'Encrypted files', file: {} }] })], // a file, not a folder
-      ['/me/drive/special/approot', () => jsonReply({ id: 'ROOT!1' })],
-      ['/me/drive/items/ROOT!1/children', () => jsonReply({ id: 'D2', name: 'Encrypted files 1', folder: {} })],
+      // It's known already from what was saved there, or listed: only the folder itself is asked for.
+      ['/special/approot:/Secure%20Box%20Vault.json:/content', () => jsonReply({ id: 'V', eTag: 'e1', parentReference: { id: 'ROOT!2', name: 'Secure Box 1' } })],
+      ['/me/drive/items/ROOT!2/children', () => jsonReply({ id: 'D2', name: 'Encrypted files', folder: {} })],
     ],
-    async () => assert.equal(await new OneDrive(() => 't').folder('Encrypted files'), 'D2'),
+    async (calls) => {
+      const od = new OneDrive(() => 't');
+      await od.createText('Secure Box Vault.json', '{}');
+      assert.equal(await od.folder('Encrypted files'), 'D2');
+      assert.equal(calls.length, 2, 'the vault saved, the folder made');
+    },
   );
 });
 
@@ -1588,13 +1721,16 @@ test('OneDrive: if making the files folder is refused, the first upload goes in 
     [
       ['/special/approot/children?', () => jsonReply({ value: [] })],
       ['/special/approot:/Encrypted%20files/0f8fad5b-d9cb-469f-a165-70867728950e:/createUploadSession', () => jsonReply({ uploadUrl: link })],
+      ['/special/approot:/Encrypted%20files/7c9e6679-7425-40de-944b-e07fc1f90ae7:/content', () => jsonReply({ id: 'SMALL' })],
       ['/me/drive/special/approot', () => jsonReply({ id: 'ROOT!1' })],
       ['/me/drive/items/ROOT!1/children', () => new Response(JSON.stringify({ error: { code: 'invalidRequest', message: 'Invalid request' } }), { status: 400 })],
       [link, () => jsonReply({ id: 'NEW' })],
     ],
     async (calls) => {
       const backend = createOneDriveBackend({ accessToken: 't' });
-      const send = await backend.openUpload({ name: '0f8fad5b-d9cb-469f-a165-70867728950e', size: 4 });
+      const small = await backend.openUpload({ name: '7c9e6679-7425-40de-944b-e07fc1f90ae7', size: 4 });
+      assert.equal(await small(new Uint8Array(4), 0, 4), 'SMALL');
+      const send = await backend.openUpload({ name: '0f8fad5b-d9cb-469f-a165-70867728950e', size: 2 ** 30 });
       assert.equal(await send(new Uint8Array(4), 0, 4), 'NEW');
       const session = calls.find((c) => c.url.includes('createUploadSession'));
       assert.deepEqual(JSON.parse(session.body), { item: { '@microsoft.graph.conflictBehavior': 'fail', name: '0f8fad5b-d9cb-469f-a165-70867728950e' } });
@@ -1642,7 +1778,7 @@ test('OneDrive uploads: the session names the file, pieces go without the token,
 });
 
 test('OneDrive streaming addresses: the download address first (via /content when not listed), then contentStream with the token', async () => {
-  const stream = (id) => ({ url: `https://graph.microsoft.com/beta/me/drive/items/${id}/contentStream`, token: 'tok' });
+  const stream = (id) => ({ url: `https://graph.microsoft.com/beta/me/drive/items/${id}/contentStream`, token: 'tok', whole: true });
   await withFakeFetch([['/v1.0/me/drive/items/S1', () => jsonReply({ id: 'S1', '@microsoft.graph.downloadUrl': 'https://dl.example.1drv.com/S1' })]], async () => {
     assert.deepEqual(await new OneDrive(() => 'tok').streamSources('S1'), [{ url: 'https://dl.example.1drv.com/S1' }, stream('S1')]);
   });
@@ -1669,14 +1805,25 @@ test('OneDrive streaming addresses: the download address first (via /content whe
   });
 });
 
-test('OneDrive pieces: when OneDrive sends the whole file instead of a range, it is fetched once, not for every piece', async () => {
+test('OneDrive pieces: when only the whole file is to be had, it’s fetched once, not for every piece; from its start, it’s passed on as it comes', async () => {
   const data = new TextEncoder().encode('0123456789abcdef');
+  const files = (calls) => calls.filter((c) => c.url.includes('/contentStream')).length;
   await withFakeFetch([['/contentStream', () => new Response(data)]], async (calls) => {
     const od = new OneDrive(() => 't');
-    assert.equal(await bodyText(await od.readRange('W1', 0, 3)), '0123');
     assert.equal(await bodyText(await od.readRange('W1', 4, 7)), '4567');
     assert.equal(await bodyText(await od.readRange('W1', 12, 15)), 'cdef');
-    assert.equal(calls.length, 1);
+    assert.equal(await bodyText(await od.readRange('W1', 0, 3)), '0123');
+    assert.equal(files(calls), 1);
+  });
+  // A big file being copied, say: nothing of it waits for the rest, and no more than what's asked for is read.
+  let sent = 0;
+  let stopped = false;
+  const long = () => new Response(new ReadableStream({ pull: (c) => c.enqueue(data.slice(0, 4).fill(48 + sent++)), cancel: () => void (stopped = true) }, { highWaterMark: 0 }));
+  await withFakeFetch([['/contentStream', long]], async () => {
+    const od = new OneDrive(() => 't');
+    assert.equal(await bodyText(await od.readRange('W2', 0, 9)), '0000111122');
+    assert.deepEqual([stopped, od.whole ?? null], [true, null]);
+    assert.ok(sent === 3 || sent === 4, `${sent} pieces read`); // (the next one can be on its way by then)
   });
 });
 

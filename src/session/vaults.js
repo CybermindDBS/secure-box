@@ -10,6 +10,7 @@ import { wipe } from '../core/crypto.js';
 import { cloud } from '../core/clouds.js';
 import { DEMO_PASSWORD, createDemoBackend } from '../core/demo.js';
 import { DropboxError, beginDropboxSignIn, dropboxUnanswered, reconnectDropboxWithPopup, takeDropboxRedirect } from '../core/dropbox.js';
+import { isTaken, textIn } from '../core/failure.js';
 import { GoogleError, beginGoogleSignIn, isSignInReturn, reconnectWithPopup, takeGoogleRedirect } from '../core/google.js';
 import {
   KeyringError,
@@ -25,23 +26,25 @@ import {
   unlockWithPassword,
   unlockWithRecovery,
   verifyRevision,
+  whyNotBackup,
   withNewPassword,
 } from '../core/keyring.js';
 import { LocalError, allowFolder, createLocalBackend, findLocalVaults } from '../core/localstore.js';
 import { MicrosoftError, beginMicrosoftSignIn, reconnectMicrosoftWithPopup, takeMicrosoftRedirect } from '../core/microsoft.js';
+import { loadPart } from '../core/parts.js';
 import { forgetStreams, startStreaming } from '../core/stream.js';
 import { VaultError, emptyVault, movedNote, parseEnvelope } from '../core/vault.js';
-import { ask, confirmDialog, crossFade, loadPart, reducedMotion, toast } from './bridge.js';
-import { VAULT_IN_BIN, missingVaultText, openPage, reconnectWords } from './explain.js';
-import { driveFresh, ensureDrive, isDamage, listOf, lock, noteActivity, setSyncStatus, startAutoLock, stillInBin } from './cloud.js';
+import { ask, confirmDialog, crossFade, toast } from './bridge.js';
+import { VAULT_IN_BIN, missingVaultText, openPage, reconnectWords, vaultInBinText } from './explain.js';
+import { allowed, driveFresh, ensureDrive, goneAnswered, inTurn, isDamage, noteActivity, placeTaken, promptFor, readyForTrouble, renewMicrosoft, showStatus, startAutoLock, stillInBin } from './cloud.js';
 import { bringOver } from './bringover.js';
-import { allowDeviceAgain, checkStrays, chooseDeviceWhere, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, restoreDamagedDevice, showMissingDevice } from './device.js';
+import { allowDeviceAgain, checkStrays, deviceBackend, deviceBackendForSession, deviceVaultGone, openDeviceVault, refreshDeviceStatus, relocateDevice, restoreDamagedDevice, showMissingDevice } from './device.js';
 import { files } from './files.js';
-import { copyAndTell, downloadFile } from './io.js';
+import { copyAndTell, downloadFile, listOf } from './io.js';
 import * as memory from './memory.js';
 import { replaceNav } from './nav.js';
 import { leaveUnsavedItems } from './passwords.js';
-import { PROVIDERS, backendFor, binOf, cipherFor, clientIdOf, cloudApp, cloudReady, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, movedTo, placeOfVault, previousClientId, providerName, readyClouds, startOverWords, yourVault } from './places.js';
+import { PROVIDERS, backendFor, binOf, cipherFor, clientIdOf, cloudApp, cloudReady, companyName, currentProvider, folderPath, isDevice, knownVaultsElsewhere, movedTo, notAllowed, placeOfVault, previousClientId, providerName, readyClouds, startOverWords, yourVault } from './places.js';
 import { pref } from './prefs.js';
 import { noteStorage } from './storage.js';
 import { waitingVaultChanged } from './waiting.js';
@@ -57,6 +60,7 @@ const LOCK_MESSAGES = {
   deleted: 'Your vault on this device was deleted.',
   moved: 'Your vault was moved in another window. Unlock to open it in its new place.',
   gone: 'Locked: your vault was deleted or moved while it was open.',
+  damaged: 'Locked: your vault’s file was found damaged while it was open.',
 };
 
 /** Why this window locked, for the unlock card: "idle", or "idle:2" when 2 unfinished uploads stopped with it. */
@@ -81,19 +85,17 @@ let deferredSignIn = null; // a background sign-in that waits until the Vault ta
 // all, with nothing left to wait for. So the card you left from is noted, and Back returns to it.
 let beforeSignIn = null;
 
-function noteLeaving(provider) {
-  beforeSignIn = { gate: state.gate, provider: state.provider, last: memory.lastProvider(), hint: memory.readHint(provider), hintOf: provider };
+function noteLeaving() {
+  beforeSignIn = { gate: state.gate, provider: state.provider };
 }
 
-/** Back from a sign-in page: the card you left from, and the place and account it remembered. */
+/** Back from a sign-in page: the card you left from, and its place. */
 function backFromSignIn(event) {
   if (!event.persisted || !beforeSignIn) return;
-  const { gate, provider, last, hint, hintOf } = beforeSignIn;
+  const { gate, provider } = beforeSignIn;
   beforeSignIn = null;
   memory.takeLockReason(); // kept for the round trip (state.lockMessage still has it), which didn't happen
   state.provider = provider;
-  memory.rememberProvider(last);
-  if (hint) memory.saveHint(hint, hintOf);
   if (gate.panel === 'working' || gate.panel === 'loading') return showWelcome({ message: state.lockMessage });
   state.gate = gate;
   publish();
@@ -106,7 +108,7 @@ export async function boot() {
   state.section = pref('lockedSection');
   publish();
   window.addEventListener('pageshow', backFromSignIn);
-  streamingStarted = startStreaming({ describe: describeForStream, read: readForStream }).then((ok) => {
+  streamingStarted = startStreaming({ describe: describeForStream, read: readForStream, quicker: quickerForStream }).then((ok) => {
     state.streaming = ok;
   });
 
@@ -140,23 +142,34 @@ export async function boot() {
   }
   listenToOtherWindows();
   let auth;
+  // The vault is read as soon as a sign-in gives access: while Dropbox says who signed in, and
+  // the other windows are asked.
+  let early = null; // { auth, backend, reading }
+  const readEarly = (fresh) => {
+    if (!fresh.driveGranted) return;
+    const backend = backendFor(fresh);
+    early = { auth: fresh, backend, reading: backend.load() };
+    early.reading.catch(() => {}); // told once it's waited for (openAccount)
+  };
   try {
     if (isSignInReturn()) {
       state.section = 'vault'; // back from signing in, which started on the Vault tab
       showWorking('Signing in…');
     }
     // Google's comes last: it takes any failure for its own.
-    auth = (await takeDropboxRedirect(clientIdOf('dropbox'))) || (await takeMicrosoftRedirect(clientIdOf('microsoft'))) || takeGoogleRedirect(clientIdOf('google'));
+    auth = (await takeDropboxRedirect(clientIdOf('dropbox'), { onAccess: readEarly })) || (await takeMicrosoftRedirect(clientIdOf('microsoft'))) || takeGoogleRedirect(clientIdOf('google'));
+    if (auth && !early) readEarly(auth);
   } catch (err) {
     // A background sign-in that needs the person (signed out, say) just shows the places. One that
     // came back for another account than the last says so: at Dropbox you may have just signed in to it.
+    state.provider = cloudOf(err) || state.provider; // whose sign-in it was: the card says so
     if (err?.code === 'registration') showRegistrationProblem(err);
     else showWelcome(err.silent ? { message: err.code === 'other-account' ? err.message : state.lockMessage } : { message: err.message, tone: 'error' });
     return;
   }
   // Another unlocked Secure Box window in this browser can hand over its session: no sign-in,
   // no password. Not right after a lock, which locks every window anyway.
-  if (!reason && (await joinOtherWindow(auth))) return;
+  if (!reason && (await joinOtherWindow(auth, early))) return;
   if (!auth) {
     await streamingStarted;
     const last = memory.lastProvider();
@@ -182,15 +195,15 @@ export async function boot() {
       title: `${name} access is needed`,
       message: ownFolder
         ? `Secure Box keeps your encrypted vault and files in its own folder in your ${name}. Continue with ${company} again and allow access to that folder.`
-        : `Secure Box stores your encrypted vault and files in your own ${name}. Continue with ${company} again and leave the Drive permission ticked.`,
+        : `Secure Box stores your encrypted vault and files in your own ${name}. Continue with ${company} again, and tick the ${name} permission when it asks.`,
       action: 'signin-consent',
       actionLabel: `Continue with ${company}`,
     });
     return;
   }
-  state.backend = backendFor(auth);
+  state.backend = early.backend;
   await streamingStarted;
-  await openAccount();
+  await openAccount(early.reading);
 }
 
 /** The Vault tab was opened: a background sign-in that waited for it goes now. */
@@ -241,8 +254,19 @@ async function describeForStream(fileId, options) {
   return null;
 }
 
-/** Encrypted bytes of a file being streamed (by its copy's name), from whichever vault it belongs to. */
-function readForStream(name, start, end) {
+/** An address that answers sooner for a file that's playing, or null where its cloud has none. */
+async function quickerForStream(fileId) {
+  if (!state.unlocked) return null;
+  for (const { backend, vault } of streamSources()) {
+    const entry = vault?.files.find((f) => f.id === fileId);
+    if (entry) return (await backend.quicker?.(entry)) ?? null;
+  }
+  return null;
+}
+
+/** Encrypted bytes of a file being streamed (by its copy's name), from whichever vault it belongs to; null when locked. */
+async function readForStream(name, start, end) {
+  if (!state.unlocked) return null; // signed in or not: another window has the file, and says why it can't read it
   const source = streamSources().find(({ vault }) => vault?.files.some((f) => f.blob === name));
   return (source?.backend || state.backend).readBytes(name, start, end);
 }
@@ -278,8 +302,8 @@ export function showWelcome({ message = '', tone = 'info' } = {}) {
  * `deletable`: the vault on this device that couldn't be opened can be deleted from here;
  * `forgettable`: one that's gone can be forgotten.
  */
-export function showError({ title, message, action = 'retry', actionLabel = 'Try again', deletable = false, forgettable = false }) {
-  showPanel('problem', { title, message, action, actionLabel, deletable, forgettable });
+export function showError({ title, message, action = 'retry', actionLabel = 'Try again', again = false, deletable = false, forgettable = false }) {
+  showPanel('problem', { title, message, action, actionLabel, again, deletable, forgettable });
 }
 
 /** The Vault tab's places: open the vault there. */
@@ -325,10 +349,8 @@ export async function signIn(prompt = '', provider = currentProvider()) {
   if (DEMO) return openAccount();
   if (provider === 'local') return openDeviceVault();
   if (mayHaveToRestore(provider) && !(await restoredFirst(provider))) return undefined;
-  noteLeaving(provider);
-  if (prompt === 'select_account') memory.clearHint(provider);
-  memory.rememberProvider(provider);
-  state.provider = provider;
+  noteLeaving();
+  state.provider = provider; // (what's remembered, the place and the account, changes once you're signed in: useAuth)
   showWorking(`Redirecting to ${companyName(provider)}…`);
   return goToSignIn(provider, { prompt }).catch((err) => {
     beforeSignIn = null; // it never left
@@ -382,7 +404,7 @@ export function useAuth(auth) {
  */
 export async function signInPopup(provider, { signal, chooseAccount = askWhich.has(provider), loginHint = memory.readHint(provider), expectedSub, clientId = clientIdOf(provider), previous, onAnswer } = {}) {
   if (mayHaveToRestore(provider) && !(await restoredFirst(provider))) throw new DropboxError('cancelled', 'Cancelled.');
-  const prompt = chooseAccount ? 'select_account' : '';
+  const prompt = chooseAccount ? 'select_account' : promptFor(provider);
   const asked = { clientId, loginHint: chooseAccount ? '' : loginHint, prompt, signal, onAnswer };
   const auth =
     provider === 'microsoft'
@@ -390,27 +412,30 @@ export async function signInPopup(provider, { signal, chooseAccount = askWhich.h
       : await (provider === 'dropbox' ? reconnectDropboxWithPopup : reconnectWithPopup)({ ...asked, expectedSub });
   askWhich.delete(provider);
   if (provider === 'dropbox') memory.dropboxSignedIn();
-  return { ...auth, provider };
+  return { ...allowed(provider, auth), provider };
 }
 
 // ===========================================================================
 // Unlock, create, recover
 // ===========================================================================
-export async function openAccount() {
+export async function openAccount(reading = null) {
   showWorking('Opening your Secure Box…');
   try {
-    state.loaded = await state.backend.load();
-    state.keyringDoc = state.loaded.keyring ? await readKeyring() : null;
-    if (state.keyringDoc === DAMAGED) {
+    state.loaded = await (reading || state.backend.load());
+    try {
+      Object.assign(state, await readKeyring(state.loaded, state.backend));
+    } catch (err) {
+      if (err?.code !== 'bad-keyring') throw err;
       state.keyringDoc = null;
       return await (await loadPart(() => import('./damaged.js'))).restoreKeyring();
     }
     const note = state.loaded.vault && movedNote(state.loaded.vault.text);
     // The vault moved away from here (from another device, say): where it went, and the way there.
     if (note) showPanel('vault-moved', { to: note.to, at: note.at, text: movedTo(note, state.provider) });
-    else if (!state.keyringDoc && state.loaded.vault) showPanel('missing-keyring');
+    // Its key ring is missing, or it's another vault's: a copy of the right one can take its place.
+    else if (state.loaded.vault && (!state.keyringDoc || isAnothers(state.keyringDoc, state.loaded.vault))) await (await loadPart(() => import('./damaged.js'))).restoreKeyring();
     // Nothing here, but the vault is in the Google Drive bin: it can come back as it was.
-    else if (!state.keyringDoc && state.loaded.inBin) showPanel('vault-missing', { kind: 'bin' });
+    else if (!state.keyringDoc && state.loaded.inBin) showPanel('vault-missing', { kind: 'bin', savedLast: state.loaded.savedLast });
     // A vault an earlier version of Secure Box made (Google Drive finds it apart, by its old tags).
     else if (!state.keyringDoc && state.loaded.otherVersion === 'here') {
       showError({
@@ -440,21 +465,45 @@ export async function openAccount() {
   }
 }
 
-const DAMAGED = Symbol('damaged');
-
 /**
- * The key ring just loaded, read again up to twice when it can't be read (a download cut off
- * part-way, say); DAMAGED when it still can't be.
+ * The key ring in what `backend` just loaded: { loaded, keyringDoc }, null when there's none. One
+ * that can't be read is read again, up to twice (a download cut off part-way, say), before it
+ * counts as damaged: a KeyringError 'bad-keyring'.
  */
-async function readKeyring() {
+async function readKeyring(loaded, backend) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return parseKeyring(state.loaded.keyring);
+      return { loaded, keyringDoc: loaded.keyring ? parseKeyring(loaded.keyring) : null };
     } catch (err) {
-      if (err?.code !== 'bad-keyring') throw err;
-      if (attempt >= 2) return DAMAGED;
-      state.loaded = await state.backend.load();
-      if (!state.loaded.keyring) return null;
+      if (err?.code !== 'bad-keyring' || attempt >= 2) throw err;
+      loaded = await backend.load();
+    }
+  }
+}
+
+/** Whether key ring `doc` belongs to another vault than the one beside it (`vault`, as read: { text }). */
+function isAnothers(doc, vault) {
+  try {
+    return parseEnvelope(vault.text).kid !== doc.kid;
+  } catch {
+    return false; // the vault can't be read: that's said once the key ring is open
+  }
+}
+
+/**
+ * The vault in what `backend` just read ({ text, rev }), opened with `cipher`: { vault, rev }. One
+ * that can't be read is read again likewise before it counts as damaged (isDamage; `rev` says
+ * which one it was).
+ */
+async function readVault({ text, rev }, { backend, cipher }) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const envelope = parseEnvelope(text);
+      if (envelope.kid !== cipher.kid) throw new VaultError('wrong-key', 'Another vault has taken this one’s place there. Try again.');
+      return { vault: await cipher.open(envelope), rev };
+    } catch (err) {
+      if (!isDamage(err) || attempt >= 2) throw Object.assign(err, { rev });
+      ({ text, rev } = await backend.readVault());
     }
   }
 }
@@ -470,7 +519,7 @@ export async function restoreFromBin() {
   }
 }
 
-/** Vault-missing card (a cloud) → Start a new vault: Secure Box forgets the deleted one here. */
+/** Vault-missing card (a cloud) → Start a new vault: Secure Box forgets the deleted one here (one in the bin stays there). */
 export function startOverInCloud() {
   memory.forgetCloudVault(state.provider, state.identity?.email);
   showStart();
@@ -498,9 +547,9 @@ function wrongPasswordText(err, doc) {
   if (known?.passwordRevision && claimed < known.passwordRevision) {
     // This copy missed a master password change made elsewhere (#19).
     const when = new Date(known.passwordChangedAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
-    return `This vault still has your previous master password: you changed it on ${when} in another vault. Enter the previous one once, and this vault takes the new one.`;
+    return `This vault still has your previous master password: you changed it on ${when} in another vault. Enter the previous one. Then switch to that other vault once, and this one takes the new password too.`;
   }
-  return 'That master password is not correct.';
+  return memory.knowsOtherKeys(doc?.kid) ? `That isn’t the master password of ${yourVault(currentProvider())}.` : 'That master password is not correct.';
 }
 
 export async function unlock(password) {
@@ -527,32 +576,29 @@ export async function unlock(password) {
 
 export async function openVault(master, { unlockedAt } = {}) {
   const cipher = await cipherFor(master);
+  // Looked for once more: it may have come since (another device was still making it, or it was still syncing).
+  if (!state.loaded.vault) state.loaded = await state.backend.load();
   if (!state.loaded.vault) {
     state.pendingApp = { master, cipher };
     showPanel('missing-vault');
     return;
   }
-  let { text, rev } = state.loaded.vault;
-  let vault = null;
-  for (let attempt = 0; !vault; attempt++) {
-    try {
-      const envelope = parseEnvelope(text);
-      if (envelope.kid !== master.kid) throw new VaultError('wrong-key', 'Your vault and key ring belong to different keys. Restore the matching files from the trash (recycle bin) where they’re stored.');
-      vault = await cipher.open(envelope);
-    } catch (err) {
-      if (!isDamage(err)) throw err;
-      if (attempt < 2) {
-        // Read it again: a download cut off part-way, say.
-        ({ text, rev } = await state.backend.readVault());
-        continue;
-      }
-      // Still damaged: an earlier version, if one opens and it's wanted.
-      const restored = await (await loadPart(() => import('./damaged.js'))).restoreVault({ cipher, rev });
-      if (!restored) return;
-      ({ vault, rev } = restored);
-    }
+  let opened;
+  try {
+    opened = await readVault(state.loaded.vault, { backend: state.backend, cipher });
+  } catch (err) {
+    if (!isDamage(err)) throw err;
+    // An earlier version, if one opens and it's wanted.
+    opened = await (await loadPart(() => import('./damaged.js'))).restoreVault({ cipher, rev: err.rev });
+    if (!opened) return;
   }
-  enterApp({ master, cipher, vault, rev, unlockedAt });
+  enterApp({ master, cipher, ...opened, unlockedAt });
+}
+
+/** A vault couldn't be made here, as another device or window made one by now: that one is opened. */
+async function openTheirs(err) {
+  await openAccount();
+  toast(err.message, 'error', { detail: 'Unlock it with the master password chosen there.' });
 }
 
 export async function startNewVault() {
@@ -563,7 +609,15 @@ export async function startNewVault() {
     const rev = await state.backend.createVault(await cipher.seal(vault), master.kid);
     enterApp({ master, cipher, vault, rev });
   } catch (err) {
-    handleError(err, { title: 'Couldn’t create your vault' });
+    if (!isTaken(err)) return handleError(err, { title: 'Couldn’t create your vault' });
+    // Its file is there again (restored, or it was still syncing).
+    try {
+      state.loaded = await state.backend.load();
+      await openVault(master);
+      if (state.unlocked) toast('Your vault’s file is back', 'info', { detail: 'So your vault was opened, and no new one was made.' });
+    } catch (failure) {
+      handleError(failure);
+    }
   }
 }
 
@@ -582,6 +636,7 @@ export async function createAccount(password, confirm) {
     state.pendingKit = recovery;
     showPanel('kit', { id: recovery.id });
   } catch (err) {
+    if (isTaken(err)) return openTheirs(err);
     handleError(err, { title: 'Couldn’t create your vault' });
   }
 }
@@ -636,9 +691,21 @@ function adoptProblem(err, place) {
   if (err?.code === 'network') return `Couldn’t reach ${place} just now. Check your connection and try again, or bring the key ring another way.`;
   if (err?.code === 'popup-blocked') return err.message;
   if (err?.code === 'other-version') return `${err.message} Go back and choose “Yes, it’s my first” to start afresh.`;
+  if (err?.code === 'newer-version') return `${err.message} Reload this page to get the newest Secure Box, then try again.`;
   if (err?.code === 'bad-keyring') return `The key ring in ${place} is damaged. Bring it another way, for example from a key ring backup.`;
   if (cloudOf(err)) return `${place} said: ${err.message}`;
   return err?.message || String(err);
+}
+
+/** Why the place signed in to with `auth` has no key ring to give: no vault, one that moved away, or one whose key ring is gone. */
+export async function whyNoKeyring(backend, auth) {
+  const place = providerName(auth.provider);
+  const { vault } = await backend.load();
+  const note = vault && movedNote(vault.text);
+  if (!vault || note?.to === auth.provider) askWhich.add(auth.provider); // it may be in another account: the next sign-in asks which
+  if (note) return `Your vault isn’t in ${place} any more: it was ${movedTo(note, auth.provider)}. Choose the place it’s in now, or a key ring backup.`;
+  if (vault) return `Your vault is in ${place}, but its key ring (the file your master password opens) is missing there. Open that vault first to put a copy back, or choose a key ring backup.`;
+  return `There’s no Secure Box vault in ${place} for ${auth.identity.email}. If yours is in another ${companyName(auth.provider)} account, try again and sign in with that one.`;
 }
 
 /** Fetches the key ring of the vault in `from` (a cloud, or 'local'). */
@@ -655,22 +722,18 @@ export async function adoptFrom(from) {
       const pick = vaults.find((v) => v.kid === memory.deviceChoice()?.kid) || vaults[0];
       if (!pick) throw new Error('There’s no vault on this device any more.');
       if (pick.where === 'folder' && !pick.ready && !(await allowFolder(pick.handle))) throw new Error('Secure Box wasn’t allowed to open its folder.');
-      text = (await createLocalBackend({ where: pick.where, handle: pick.handle || null, kid: pick.kid, demo: DEMO, existing: true }).load()).keyring;
+      text = await createLocalBackend({ where: pick.where, handle: pick.handle || null, kid: pick.kid, demo: DEMO, existing: true }).readKeyring();
       if (!text) throw new Error('The vault on this device has no key ring.');
       found = pick.where === 'folder' ? `The key ring of your vault in ${folderPath(pick.name)}` : 'The key ring of your vault in this browser';
     } else {
       adoptWaiting(`Sign in with ${companyName(from)} in the pop-up window…`, true);
       const auth = await signInPopup(from, { signal: adoptAbort.signal, onAnswer: () => adoptWaiting('Signing in…', true) });
-      if (!auth.driveGranted) throw new Error(`Secure Box needs access to ${place}. Try again, and allow it when ${companyName(from)} asks.`);
       auth.provider = from;
       state.auths = { ...state.auths, [from]: auth }; // switching to that vault later needs no new sign-in
       memory.saveHint(auth.identity.email, from);
       adoptWaiting(`Fetching the key ring from ${place}…`);
-      text = (await backendFor(auth).load()).keyring;
-      if (!text) {
-        askWhich.add(from);
-        throw new Error(`There’s no Secure Box vault in ${place} for ${auth.identity.email}. If yours is in another ${companyName(from)} account, try again and sign in with that one.`);
-      }
+      text = await backendFor(auth).readKeyring();
+      if (!text) throw new Error(await whyNoKeyring(backendFor(auth), auth));
       found = `The key ring of your ${place} vault (${auth.identity.email})`;
     }
     state.adoptDoc = parseKeyring(text);
@@ -694,14 +757,14 @@ export function adoptChange() {
 export async function adoptKeyringFile(file) {
   if (!file) return;
   setGateError('');
-  const text = await file.text();
+  let text;
   try {
+    text = await textIn(file);
     state.adoptDoc = parseKeyring(text);
     patchGate({ step: 'unlock', found: `The key ring backup “${file.name}”` });
   } catch (err) {
     state.adoptDoc = null;
-    if (keyFileKind(text) === 'kit') return setGateError('That’s an Emergency Kit, not a key ring backup. A key ring backup is the .json file saved with ⋯ → Key ring backup.');
-    setGateError(err?.code === 'other-version' ? adoptProblem(err) : 'That file isn’t a Secure Box key ring backup. It’s the .json file saved with ⋯ → Key ring backup.');
+    setGateError(err?.code === 'file-gone' ? err.message : err?.code === 'other-version' ? adoptProblem(err) : whyNotBackup(file.name, text, err));
   }
 }
 
@@ -731,6 +794,7 @@ export async function adoptKeyring(secret) {
     toast(`${yourVault(state.provider).replace(/^y/, 'Y')} is ready, with the same master password`);
   } catch (err) {
     if (err instanceof KeyringError) setGateError(err.message, err.code);
+    else if (isTaken(err)) await openTheirs(err);
     else handleError(err, { title: 'Couldn’t create your vault' });
   }
 }
@@ -763,16 +827,26 @@ export function showRecover() {
   showPanel('recover', { deletable: isDevice() }); // a cloud vault is deleted in the cloud, not from here
 }
 
+/** Takes the recovery key from an Emergency Kit's file; true if it has one. */
 export async function recoverKitFile(file) {
-  if (!file) return;
-  const text = await file.text();
-  if (keyFileKind(text) === 'keyring') return setGateError('That’s a key ring backup, not an Emergency Kit. Choose the “Secure Box Emergency Kit” .txt file.');
+  if (!file) return false;
   try {
+    const text = await textIn(file);
+    if (keyFileKind(text) === 'keyring') throw new KeyringError('wrong-file', 'That’s a key ring backup, not an Emergency Kit. Choose the “Secure Box Emergency Kit” .txt file.');
     recoveryText = recoveryKeyFromKit(text);
     patchGate({ fileName: file.name, error: '' });
+    return true;
   } catch (err) {
     setGateError(err.message);
+    return false;
   }
+}
+
+/** The recovery key is typed instead: a kit's file loaded before doesn't count any more. */
+export function forgetKitFile() {
+  if (!recoveryText) return;
+  recoveryText = '';
+  patchGate({ fileName: '' });
 }
 
 export async function recover({ key, password, confirm }) {
@@ -792,7 +866,8 @@ export async function recover({ key, password, confirm }) {
     await openVault(master);
     toast('Master password changed — you’re in');
   } catch (err) {
-    if (err instanceof KeyringError) setGateError(err.message, err.code);
+    if (err.code === 'wrong-recovery' && memory.knowsOtherKeys(state.keyringDoc?.kid)) setGateError(`This recovery key doesn’t open ${yourVault(currentProvider())}. It may be another vault’s, or a newer Emergency Kit may have replaced it.`, err.code);
+    else if (err instanceof KeyringError) setGateError(err.message, err.code);
     else handleError(err);
   }
 }
@@ -881,7 +956,7 @@ export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }
   state.gate = { panel: 'unlocked' };
   markArriving();
   replaceNav();
-  setSyncStatus('idle');
+  showStatus();
   refreshDeviceStatus();
   if (isDevice()) checkStrays();
   startAutoLock();
@@ -890,6 +965,7 @@ export function enterApp({ master, cipher, vault, rev, unlockedAt = Date.now() }
   files.vaultChanged(); // and encrypted copies still to delete from earlier get another try
   files.checkCopies(); // and ones deleted outside Secure Box are marked
   setTimeout(noteStorage, 2500); // almost full? Said once, after the vault has settled in
+  setTimeout(readyForTrouble, 5000);
   // Every copy of the key ring this device can reach goes to the newest revision.
   verifyRevision(state.keyringDoc, master)
     .then((revision) => {
@@ -988,7 +1064,7 @@ async function askForNewVault(provider, { backend, email, doc, note, unusual }) 
     return question(`Your vault isn’t in your ${name} any more`, [missingVaultText(provider, listed, 'open it again'), about, `A new ${isNew}`], { primary: !canComeBack });
   }
   return confirmDialog({
-    title: note ? `Your vault isn’t in ${place} any more` : `Set up ${providerName(provider)}?`,
+    title: note ? `Your vault isn’t in ${place} any more` : provider === 'local' ? 'Set up a vault on this device?' : `Set up ${providerName(provider)}?`,
     message: [
       note ? `It was ${movedTo(note, provider)}.` : '',
       about,
@@ -1001,14 +1077,32 @@ async function askForNewVault(provider, { backend, email, doc, note, unusual }) 
   });
 }
 
+/** What it takes to put these right is done elsewhere: what to do stays until it's pressed. */
+const PUT_RIGHT_ELSEWHERE = new Set(['editing-off', 'missing-keyring', 'bad-keyring', 'others-keyring', 'newer-version']);
 /**
- * Another vault didn't open. When it's the browser that won't open a folder, there's more to read;
- * with "File editing" off, it stays until pressed, as the way on is in the browser's settings.
+ * Another vault (in `provider`) didn't open: which one, why, and what to do. When it's the browser
+ * that won't open a folder, that's what it says.
  */
-function tellNotOpened(err) {
-  if (err?.code === 'editing-off') return toast('Couldn’t open this device', 'error', { detail: err.message, button: 'Got it' });
-  if (err?.code === 'folder-window') return toast('Couldn’t open this device', 'error', { detail: err.message });
-  return toast(err?.message || 'Couldn’t open that vault.', 'error');
+function tellNotOpened(err, provider = 'local') {
+  const button = PUT_RIGHT_ELSEWHERE.has(err?.code) || isDamage(err) ? 'Got it' : '';
+  if (err?.code === 'editing-off' || err?.code === 'folder-window') return toast('Couldn’t open a folder on this device', 'error', { detail: err.message, button });
+  return toast(`Couldn’t open ${yourVault(provider)}`, 'error', { detail: whyNotOpened(err, provider), button });
+}
+
+/** Damaged files are put right where a vault opens by itself (damaged.js): that takes locking this one first. */
+function whyNotOpened(err, provider) {
+  const local = provider === 'local';
+  const there = `lock Secure Box, then open ${providerName(provider)}`;
+  if (err?.code === 'missing-keyring') {
+    const missing = 'Its key ring file (Secure Box Key Ring.json) is missing.';
+    return local ? `${missing} To restore a key ring backup, ${there}.` : `${missing} Restore it from ${binOf(provider)}, then try again. To use a key ring backup instead, ${there}.`;
+  }
+  if (err?.code === 'bad-keyring') return `Its key ring file is damaged. To look for a copy of it, or to restore a key ring backup, ${there}.`;
+  if (err?.code === 'others-keyring') return `The key ring beside it is another vault’s, so it can’t open this one. To look for the right one, or to restore a key ring backup, ${there}.`;
+  if (isDamage(err)) return `Its file is damaged. ${local ? 'To restore a backup of it' : 'To look for an earlier version of it'}, ${there}.`;
+  if (err?.code === 'newer-version') return `${err.message} Reload this page to get the newest Secure Box, then try again.`;
+  if (isTaken(err)) return `${err.message} Choose it again to open it.`;
+  return err?.message || 'Something went wrong. Try again.';
 }
 
 /**
@@ -1018,6 +1112,8 @@ function tellNotOpened(err) {
 export async function switchVault(provider) {
   if (!PROVIDERS.includes(provider) || provider === state.provider || !state.unlocked || state.switching) return;
   if (tools.busy()) return toast('Finish or cancel the encryption that’s running first.', 'error');
+  if (state.device.doing === 'restore') return toast('Your backup is still being restored to this vault. Switch once it’s done.', 'error');
+  if (state.device.doing === 'delete') return undefined; // it locks in a moment
   if (!(await leaveEditing())) return; // a text file's unsaved changes: only once let go
   if (files.unfinished()) {
     // Unfinished uploads (paused ones too) belong to this vault: stop them before another one opens.
@@ -1032,6 +1128,7 @@ export async function switchVault(provider) {
     if (!ok) return;
     await files.stopAll();
   }
+  if (!state.unlocked || state.switching) return; // locked, or another one chosen meanwhile
   beginSwitching(provider);
   let opened = false;
   let backend = null;
@@ -1063,31 +1160,44 @@ export async function switchVault(provider) {
         auth = await signInPopup(provider, { onAnswer: () => setSwitchStep('signedin') });
         unusual = unusualAccount(auth);
       }
-      if (!auth.driveGranted) throw new Error(`Secure Box needs access to ${providerName(provider)}. Try again and allow it.`);
+      if (!auth.driveGranted) throw new Error(notAllowed(provider));
       auth.provider = provider;
       memory.saveHint(auth.identity.email, provider);
       backend = backendFor(auth);
     }
     setSwitchStep('load');
     let loaded = await backend.load();
+    let wanted = false; // a new vault there, chosen already
     if (loaded.inBin) {
-      if (!(await ask('choose', { title: VAULT_IN_BIN.title, message: VAULT_IN_BIN.text, choices: [{ id: 'restore', label: 'Restore it', primary: true }] }))) return;
-      await backend.restoreFromBin();
-      loaded = await backend.load();
+      const choice = await ask('choose', {
+        title: VAULT_IN_BIN,
+        message: vaultInBinText(loaded.savedLast, 'Or set up a new vault: it starts empty and opens with your current master password and Emergency Kit.'),
+        cancelLabel: 'Not now',
+        stack: true,
+        choices: [
+          { id: 'new', label: 'Set up a new vault' },
+          { id: 'restore', label: 'Restore it', primary: true },
+        ],
+      });
+      if (!choice) return;
+      wanted = choice === 'new';
+      if (!wanted) {
+        await backend.restoreFromBin();
+        loaded = await backend.load();
+      }
     }
     // The vault that was here moved away: a new one can take its place (backend.create clears the note).
     const note = loaded.vault && movedNote(loaded.vault.text);
     if (note) loaded = { keyring: null, vault: null };
-    let doc = loaded.keyring ? parseKeyring(loaded.keyring) : null;
-    if (!doc && loaded.vault) {
-      // Every vault keeps its key ring beside it, so this one's was deleted.
-      throw new Error(
-        provider === 'local'
-          ? 'The vault on this device is missing its key ring file (Secure Box Key Ring.json).'
-          : `Your ${providerName(provider)} vault is missing its key ring file. Restore “Secure Box Key Ring.json” from ${cloud(provider).theBin}, then try again.`,
-      );
+    let doc;
+    ({ loaded, keyringDoc: doc } = await readKeyring(loaded, backend));
+    // Every vault keeps its key ring beside it, so this one's was deleted.
+    if (!doc && loaded.vault) throw new KeyringError('missing-keyring', 'The key ring file is missing.');
+    if (doc && loaded.vault && isAnothers(doc, loaded.vault)) throw new KeyringError('others-keyring', 'The key ring beside it is another vault’s.');
+    if (!loaded.vault && !wanted && !(await askForNewVault(provider, { backend, email: auth?.identity.email, doc, note, unusual }))) {
+      await backend.dropIfEmpty?.(); // the vault's own folder, made just now in the one chosen for it
+      return leaveUnusual();
     }
-    if (!loaded.vault && !(await askForNewVault(provider, { backend, email: auth?.identity.email, doc, note, unusual }))) return leaveUnusual();
     // The key rings this session has open: the open vault's, and any other unlocked since.
     state.masters.set(state.master.kid, { master: state.master, keyringDoc: state.keyringDoc });
     let entry = state.masters.get(state.master.kid);
@@ -1121,9 +1231,7 @@ export async function switchVault(provider) {
       doc = await syncKeyring(doc, backend, entry);
       if (loaded.vault) {
         setSwitchStep('decrypt');
-        const env = parseEnvelope(loaded.vault.text);
-        vault = await cipher.open(env);
-        rev = loaded.vault.rev;
+        ({ vault, rev } = await readVault(loaded.vault, { backend, cipher }));
       } else {
         setSwitchStep('create');
         vault = emptyVault();
@@ -1131,13 +1239,18 @@ export async function switchVault(provider) {
       }
     }
     await settleSwitching();
+    await goneAnswered(); // the open vault turned out deleted just now: what you choose about it comes first
     if (!state.unlocked) return;
-    await crossFade(() => {
-      state.switching = null;
-      enterVault({ provider, backend, auth, keyringDoc: doc, cipher, vault, rev, master: entry.master });
-      markArriving();
-      publish({ now: true });
-    });
+    // After what's still being saved to the open vault (a file just renamed, say).
+    await inTurn(() =>
+      crossFade(() => {
+        state.switching = null;
+        state.visit++;
+        enterVault({ provider, backend, auth, keyringDoc: doc, cipher, vault, rev, master: entry.master });
+        markArriving();
+        publish({ now: true });
+      }),
+    );
     opened = true;
     toast(`Opened ${yourVault(provider)}`);
   } catch (err) {
@@ -1145,7 +1258,7 @@ export async function switchVault(provider) {
     if (provider === 'local' && err?.code === 'gone') goneHere = Object.assign(err, { kid: err.kid || backend?.kid || '', where: err.where || backend?.where || 'browser' });
     else if (err?.code === 'popup-closed') toast(`The ${companyName(provider)} sign-in window was closed. ${yourVault(state.provider).replace(/^y/, 'Y')} stays open.`);
     else if (err?.code === 'expired') toast(`${providerName(provider)} access has ended`, 'error', { detail: 'Open that vault again to sign in.' });
-    else if (err?.code !== 'cancelled') tellNotOpened(err);
+    else if (err?.code !== 'cancelled') tellNotOpened(err, provider);
   } finally {
     if (!opened) await returnToOpenVault();
   }
@@ -1183,7 +1296,7 @@ export function enterVault({ provider, backend, auth, keyringDoc, cipher, vault,
   files.clearTransfers();
   if (state.section === 'vault') state.section = pref('section');
   replaceNav();
-  setSyncStatus('idle');
+  showStatus();
   refreshDeviceStatus();
   if (provider === 'local') checkStrays();
   files.checkCopies();
@@ -1195,7 +1308,7 @@ function askOwnPassword(doc, provider, note = '') {
   return ask('ownKey', {
     doc,
     note,
-    text: `Your ${placeOfVault(provider)} has its own key ring, so the master password you unlocked with doesn’t open it, even if it’s the same words. Enter the master password you use for it.`,
+    text: `Your ${placeOfVault(provider)} has a key ring of its own, so it asks for its own master password, even if that’s the same as the one you unlocked with.`,
   });
 }
 
@@ -1214,61 +1327,94 @@ export async function openOwnKeyring(doc, secret) {
 // ===========================================================================
 // Key rings: every copy goes to the newest revision
 // ===========================================================================
-/**
- * Keeps every copy of a key ring at the newest revision. `doc` was just read from `backend`;
- * `entry` is what this session knows of that key ring ({ master, keyringDoc }), by default the
- * open vault's. Returns the newest copy.
- */
-async function syncKeyring(doc, backend, entry = { master: state.master, keyringDoc: state.keyringDoc }) {
-  await verifyRevision(doc, entry.master);
-  if (isNewer(doc, entry.keyringDoc)) {
-    entry.keyringDoc = doc;
-    memory.rememberKeyring(doc.kid, trustedRevision(doc));
-    // The other copies catch up now for the open key ring (another key ring's do when its vault is open).
-    if (entry.master.kid === state.master.kid) {
-      state.keyringDoc = doc;
-      spreadKeyring(backend).catch((err) => console.warn('Key ring update:', err));
-    }
-    return doc;
+// (All of this waits for the clouds, and another vault, with a key ring of its own, can be open by
+// then: each function goes by the key ring it was asked about, never by the one open afterwards.)
+/** The newest copy this session has of key ring `kid`: the open vault's, or one opened earlier. */
+const newestHere = (kid) => (state.master?.kid === kid ? state.keyringDoc : state.masters.get(kid)?.keyringDoc) || null;
+
+/** `doc`, verified, is the newest copy of `master`'s key ring from now on. `passwordChanged`: the master password was changed here. */
+export function keepKeyring(doc, master, { passwordChanged = false } = {}) {
+  state.masters.set(master.kid, { master, keyringDoc: doc });
+  if (state.master?.kid === master.kid) state.keyringDoc = doc;
+  memory.rememberKeyring(master.kid, trustedRevision(doc), { passwordChanged });
+}
+
+/** `doc` takes the place of `copy`, just read from `backend`, if it's newer. Resolves false if that didn't work. */
+async function bringUpToDate(backend, copy, doc) {
+  if (!isNewer(doc, copy)) return true;
+  try {
+    await backend.saveKeyring(serializeKeyring(doc));
+    return true;
+  } catch (err) {
+    console.warn('Key ring update:', err);
+    return false;
   }
-  if (isNewer(entry.keyringDoc, doc)) await backend.saveKeyring(serializeKeyring(entry.keyringDoc)).catch((err) => console.warn('Key ring update:', err));
-  return entry.keyringDoc;
+}
+
+/** This device's vault of the open key ring, where the browser needn't ask before opening it; undefined without one. */
+const deviceCopy = async (kid) => (await findLocalVaults({ demo: DEMO }).catch(() => [])).find((v) => v.kid === kid && v.ready);
+
+/** The places whose vault shares the open key ring and takes a change to it right away (spreadKeyring), without asking you anything. */
+export async function placesInReach() {
+  const { kid } = state.master;
+  const here = await deviceCopy(kid);
+  return PROVIDERS.filter((p) => {
+    if (p === state.provider) return true;
+    if (p === 'local') return Boolean(here);
+    const auth = state.auths[p];
+    return state.kids[p] === kid && Boolean(auth && (auth.expiresAt - Date.now() > 60_000 || auth.refreshToken));
+  });
 }
 
 /**
- * Brings every vault Secure Box can reach right now up to the newest key ring: the open one, the
- * one on this device and the clouds signed in this session. The newest copy anywhere wins.
+ * Keeps every copy of a key ring at the newest revision. `doc` was just read from `backend`; the
+ * third is what this session knows of that key ring. Returns the newest copy.
  */
-export async function spreadKeyring(alreadyDone = null) {
-  if (!state.master) return;
-  const kid = state.master.kid;
+async function syncKeyring(doc, backend, { master, keyringDoc }) {
+  await verifyRevision(doc, master);
+  if (!isNewer(doc, keyringDoc)) {
+    await bringUpToDate(backend, doc, keyringDoc);
+    return keyringDoc;
+  }
+  keepKeyring(doc, master);
+  // The other copies catch up now for the open key ring (another key ring's do when its vault is open).
+  if (master.kid === state.master.kid) spreadKeyring(backend).catch((err) => console.warn('Key ring update:', err));
+  return doc;
+}
+
+/**
+ * Brings every vault of the open key ring that Secure Box can reach right now up to its newest
+ * copy: the open one, the one on this device and the clouds signed in this session. The newest
+ * copy anywhere wins. `settled` gets the places that have it then, or hold no vault of this key.
+ */
+export async function spreadKeyring(alreadyDone = null, settled = new Set()) {
+  const { master, backend: opened, provider } = state;
+  if (!master) return;
+  const { kid } = master;
   const reach = [];
-  if (state.backend && state.backend !== alreadyDone) reach.push(state.backend);
-  const here = (await findLocalVaults({ demo: DEMO }).catch(() => [])).find((v) => v.kid === kid && v.ready);
-  if (here && !(isDevice() && state.backend.where === here.where)) reach.push(createLocalBackend({ where: here.where, handle: here.handle || null, kid, demo: DEMO, existing: true }));
-  for (const [provider, auth] of Object.entries(state.auths)) {
-    if (auth && provider !== state.provider && auth.expiresAt - Date.now() > 60_000) reach.push(backendFor(auth));
-  }
+  if (opened && opened !== alreadyDone) reach.push([provider, opened]);
+  const here = await deviceCopy(kid);
+  if (here && !(provider === 'local' && opened?.where === here.where)) reach.push(['local', createLocalBackend({ where: here.where, handle: here.handle || null, kid, demo: DEMO, existing: true })]);
+  for (const [other, auth] of Object.entries(state.auths)) if (auth && other !== provider) reach.push([other, backendFor(auth), auth]);
   const copies = [];
-  for (const backend of reach) {
-    try {
-      const { keyring } = await backend.load();
-      const copy = keyring ? parseKeyring(keyring) : null;
-      if (copy?.kid === kid) {
-        await verifyRevision(copy, state.master);
-        copies.push({ backend, copy });
+  await Promise.all(
+    reach.map(async ([place, backend, auth]) => {
+      try {
+        if (auth && auth.expiresAt - Date.now() < 60_000 && !(await renewMicrosoft(auth))) return; // its access is over
+        const keyring = await backend.readKeyring(kid);
+        const copy = keyring ? parseKeyring(keyring) : null;
+        if (copy?.kid !== kid) return void settled.add(place); // no vault there, or one with a key ring of its own
+        await verifyRevision(copy, master);
+        copies.push({ place, backend, copy });
+      } catch (err) {
+        console.warn('Key ring check:', err);
       }
-    } catch (err) {
-      console.warn('Key ring check:', err);
-    }
-  }
-  const newest = copies.reduce((best, c) => (isNewer(c.copy, best) ? c.copy : best), state.keyringDoc);
-  state.keyringDoc = newest;
-  state.masters.set(kid, { master: state.master, keyringDoc: newest });
-  memory.rememberKeyring(kid, trustedRevision(newest));
-  for (const { backend, copy } of copies) {
-    if (copy !== newest && isNewer(newest, copy)) await backend.saveKeyring(serializeKeyring(newest)).catch((err) => console.warn('Key ring update:', err));
-  }
+    }),
+  );
+  const newest = copies.reduce((best, c) => (isNewer(c.copy, best) ? c.copy : best), newestHere(kid));
+  if (!newest) return; // locked meanwhile
+  keepKeyring(newest, master);
+  await Promise.all(copies.map(async ({ place, backend, copy }) => (await bringUpToDate(backend, copy, newest)) && settled.add(place)));
 }
 
 /** The key ring kept by this device's vault for `kid`, if it's newer than `than`: a fallback at unlock. */
@@ -1276,7 +1422,7 @@ async function newerKeyringHere(than) {
   const here = (await findLocalVaults({ demo: DEMO }).catch(() => [])).find((v) => v.kid === than.kid && v.ready);
   if (!here || (isDevice() && state.backend.where === here.where)) return null;
   try {
-    const { keyring } = await createLocalBackend({ where: here.where, handle: here.handle || null, kid: than.kid, demo: DEMO, existing: true }).load();
+    const keyring = await createLocalBackend({ where: here.where, handle: here.handle || null, kid: than.kid, demo: DEMO, existing: true }).readKeyring();
     const copy = keyring ? parseKeyring(keyring) : null;
     return copy && serializeKeyring(copy) !== serializeKeyring(than) ? copy : null;
   } catch {
@@ -1288,24 +1434,26 @@ async function newerKeyringHere(than) {
  * Before changing the open key ring (master password, Emergency Kit, a new vault with it): read
  * the copy where the open vault keeps it, in case another window or device changed it since.
  * A change is then made on top of the newest copy, so it never undoes one made elsewhere (#19).
+ * `toWrite`: it's about to be written there, which it mustn't be over another vault's: one can have
+ * taken the open one's place since (deleted on another device, and a new one made there).
+ * `backend`: another place that keeps a copy (one the vault has just moved from).
  */
-export async function freshenOpenKeyring() {
-  if (!state.master || !state.backend) return state.keyringDoc;
+export async function freshenOpenKeyring({ toWrite = false, backend = state.backend } = {}) {
+  const { master } = state;
+  if (!master || !backend) return state.keyringDoc;
+  let anothers = false;
   try {
-    const { keyring } = await state.backend.load();
+    const keyring = await backend.readKeyring(master.kid);
     const copy = keyring ? parseKeyring(keyring) : null;
-    if (copy?.kid === state.master.kid) {
-      await verifyRevision(copy, state.master);
-      if (isNewer(copy, state.keyringDoc)) {
-        state.keyringDoc = copy;
-        state.masters.set(copy.kid, { master: state.master, keyringDoc: copy });
-        memory.rememberKeyring(copy.kid, trustedRevision(copy));
-      }
-    }
+    if (copy?.kid === master.kid) {
+      await verifyRevision(copy, master);
+      if (isNewer(copy, newestHere(master.kid))) keepKeyring(copy, master);
+    } else anothers = Boolean(copy);
   } catch (err) {
     console.warn('Key ring check:', err);
   }
-  return state.keyringDoc;
+  if (anothers && toWrite) throw placeTaken();
+  return newestHere(master.kid);
 }
 
 /** Another window changed key ring `kid`: read the copy beside the open vault, if it's that one. */
@@ -1320,15 +1468,17 @@ export async function refreshKeyringFromElsewhere(kid) {
 let joining = false;
 
 /**
- * Opens this window with the session of an unlocked one, if there is one. `ownAuth` is this
- * window's own cloud sign-in, if it has one. Returns true when it took over the screen.
+ * Opens this window with the session of an unlocked one, if there is one. A window that had a vault
+ * open before comes back to that one, not to another vault open elsewhere. `ownAuth` is this
+ * window's own cloud sign-in, if it has one, with its vault being read already (`early`: see
+ * start). Returns true when it took over the screen.
  */
-export async function joinOtherWindow(ownAuth = null) {
+export async function joinOtherWindow(ownAuth = null, early = null) {
   if (!channel || joining || state.unlocked) return false;
   joining = true;
   let shared = null;
   try {
-    shared = await requestSession();
+    shared = await requestSession(DEMO ? null : ownAuth?.provider || memory.windowProvider());
     if (!shared || state.unlocked) return false;
     if (shared.vault?.provider === 'local') {
       // The other window has this device's vault open: open the same one.
@@ -1352,12 +1502,12 @@ export async function joinOtherWindow(ownAuth = null) {
         auth = { ...shared.auth, identity: { ...shared.auth.identity } };
       }
       useAuth(auth);
-      state.backend = backendFor(auth);
+      state.backend = early?.backend || backendFor(auth);
     }
     showWorking('Opening your Secure Box…');
     await streamingStarted;
     if (!driveFresh(60_000)) await ensureDrive();
-    state.loaded = await state.backend.load();
+    state.loaded = await (early?.reading || state.backend.load());
     state.keyringDoc = state.loaded.keyring ? parseKeyring(state.loaded.keyring) : null;
     if (state.keyringDoc?.kid !== shared.master.kid) {
       await openAccount(); // the key ring changed meanwhile: unlock normally
@@ -1386,7 +1536,7 @@ function silentSignIn(reason) {
   memory.noteSilentSignIn();
   if (reason) memory.setLockReason(reason); // still explain the lock after the round trip
   const provider = memory.lastProvider() || 'google';
-  noteLeaving(provider);
+  noteLeaving();
   if (provider === 'dropbox') memory.noteAskedDropbox();
   state.provider = provider;
   showWorking(`Signing in with ${companyName(provider)}…`);

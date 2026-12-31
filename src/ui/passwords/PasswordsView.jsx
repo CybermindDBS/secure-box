@@ -3,7 +3,7 @@ import { generatePassword, passwordEntropyBits } from '../../core/crypto.js';
 import { hostnameOf, safeHref } from '../../core/vault.js';
 import { confirmDialog } from '../../session/bridge.js';
 import { syncLabel } from '../../session/cloud.js';
-import { formatDate, relativeTime } from '../../session/io.js';
+import { formatDate } from '../../session/io.js';
 import {
   askExport,
   chooseAll,
@@ -30,6 +30,8 @@ import { pref, setPref } from '../../session/prefs.js';
 import { state } from '../../session/store.js';
 import { switchTitle } from '../../session/vaults.js';
 import { Modal } from '../dialogs/Modal.jsx';
+import { Ago } from '../common/Ago.jsx';
+import { NO_AUTOFILL } from '../common/Fields.jsx';
 import { Avatar, Icon, Spinner } from '../common/Icon.jsx';
 import { Menu, MenuItem } from '../common/Menu.jsx';
 import { Segmented } from '../common/Segmented.jsx';
@@ -566,7 +568,7 @@ function ItemDetail({ total, chosenCount, onEdit }) {
         <p className="muted">No details saved for this item yet.</p>
       )}
       <p className="meta">
-        Edited {relativeTime(item.updated)} · Created {formatDate(item.created)}
+        Edited <Ago at={item.updated} /> · Created {formatDate(item.created)}
       </p>
       {reader ? <NoteReader item={item} mono={reader.mono} onClose={() => setReader(null)} /> : null}
     </article>
@@ -585,8 +587,6 @@ const valuesOf = (item) => ({
   notes: item?.notes ?? '',
 });
 
-const NO_AUTOFILL = { autoComplete: 'off', autoCapitalize: 'off', spellCheck: false, 'data-1p-ignore': true, 'data-lpignore': 'true', 'data-bwignore': true };
-
 /** A textarea that grows with what's typed, up to `max` pixels. */
 function GrowingText({ value, onChange, minRows, max = 520, ...props }) {
   const ref = useRef(null);
@@ -595,7 +595,7 @@ function GrowingText({ value, onChange, minRows, max = 520, ...props }) {
     el.style.height = 'auto';
     el.style.height = `${Math.min(max, el.scrollHeight + 2)}px`;
   }, [value, max]);
-  return <textarea ref={ref} rows={minRows} value={value} onChange={(e) => onChange(e.target.value)} {...props} />;
+  return <textarea ref={ref} rows={minRows} value={value} onChange={(e) => onChange(e.target.value)} {...NO_AUTOFILL} {...props} />;
 }
 
 function ItemEditor({ item, onClose }) {
@@ -729,7 +729,7 @@ function ItemEditor({ item, onClose }) {
         ) : null}
         <div className="field">
           <label htmlFor="f-notes">{note ? 'Secret' : 'Notes'}</label>
-          <GrowingText id="f-notes" className={`input textarea${note ? ' note-input' : ''}`} minRows={note ? 12 : 3} max={note ? 560 : 240} spellCheck={false} value={values.notes} onChange={(notes) => set({ notes })} />
+          <GrowingText id="f-notes" className={`input textarea${note ? ' note-input' : ''}`} minRows={note ? 12 : 3} max={note ? 560 : 240} autoCapitalize="sentences" value={values.notes} onChange={(notes) => set({ notes })} />
         </div>
         {error ? (
           <p className="form-error" role="alert">

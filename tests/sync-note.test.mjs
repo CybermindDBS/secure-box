@@ -1,6 +1,5 @@
-// A vault in a folder is for one device only, and says so once (session/device.js): when it was
-// there already, until OK; when it's made here, on the card it's made from. It names the clouds
-// that keep a vault on several devices, and only the ones Secure Box can use.
+// A vault in a folder says once what to mind when that folder syncs (session/device.js): when it was
+// there already, until OK; when it's made here, on the card it's made from.
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { beforeEach, test } from 'node:test';
@@ -25,13 +24,13 @@ globalThis.window = { addEventListener() {}, removeEventListener() {}, matchMedi
 const { BroadcastChannel, setInterval } = globalThis;
 globalThis.BroadcastChannel = undefined;
 globalThis.setInterval = (...args) => setInterval(...args).unref();
-const { closeOneDeviceNote, createDeviceVault, oneDeviceNote, placesForSeveral } = await import('../src/session/device.js');
+const { closeSyncNote, createDeviceVault, syncNote } = await import('../src/session/device.js');
 const { state } = await import('../src/session/store.js');
 Object.assign(globalThis, { BroadcastChannel, setInterval });
 
 /** Secure Box opened again in the same browser, with a vault that's kept at `where`. */
 function visit(where, kind = 'local') {
-  state.device = { busy: '', doing: '', strays: [], protection: '', oneDeviceOk: false };
+  state.device = { busy: '', doing: '', strays: [], protection: '', syncNoteOk: false };
   state.backend = { kind, where };
 }
 
@@ -59,32 +58,32 @@ beforeEach(() => {
   blocked = false;
 });
 
-test('a vault in a folder says it’s for one device only, once, until OK', () => {
+test('a vault in a folder says once what to mind when it syncs, until OK', () => {
   visit('folder');
-  assert.equal(oneDeviceNote(), true);
+  assert.equal(syncNote(), true);
   visit('folder');
-  assert.equal(oneDeviceNote(), true, 'it stays until OK');
-  closeOneDeviceNote();
-  assert.equal(oneDeviceNote(), false);
+  assert.equal(syncNote(), true, 'it stays until OK');
+  closeSyncNote();
+  assert.equal(syncNote(), false);
   visit('folder');
-  assert.equal(oneDeviceNote(), false, 'nor on the next visit');
+  assert.equal(syncNote(), false, 'nor on the next visit');
 });
 
 test('a vault no other app can sync doesn’t say it: in a cloud, or in the browser’s own storage', () => {
   visit(undefined, 'cloud');
-  assert.equal(oneDeviceNote(), false);
+  assert.equal(syncNote(), false);
   visit('browser');
-  assert.equal(oneDeviceNote(), false);
+  assert.equal(syncNote(), false);
 });
 
 test('OK holds for the visit in a browser that keeps nothing', () => {
   blocked = true;
   visit('folder');
-  assert.equal(oneDeviceNote(), true);
-  closeOneDeviceNote();
-  assert.equal(oneDeviceNote(), false);
+  assert.equal(syncNote(), true);
+  closeSyncNote();
+  assert.equal(syncNote(), false);
   visit('folder');
-  assert.equal(oneDeviceNote(), true);
+  assert.equal(syncNote(), true);
 });
 
 test('a new vault made on the card that says it doesn’t say it again; one that’s in the folder already does', async () => {
@@ -92,11 +91,11 @@ test('a new vault made on the card that says it doesn’t say it again; one that
   picked = folderWith({ 'Secure Box/Secure Box Key Ring.json': JSON.stringify({ kid: 'another' }) });
   await createDeviceVault('folder');
   assert.equal(state.backend.where, 'folder');
-  assert.equal(oneDeviceNote(), true);
+  assert.equal(syncNote(), true);
   picked = folderWith({});
   await createDeviceVault('folder');
   assert.equal(state.gate.panel, 'start', 'a new vault can be made there');
-  assert.equal(oneDeviceNote(), false);
+  assert.equal(syncNote(), false);
 });
 
 test('no folder chosen: nothing was made, so nothing is noted', async () => {
@@ -106,16 +105,11 @@ test('no folder chosen: nothing was made, so nothing is noted', async () => {
   };
   await createDeviceVault('folder');
   visit('folder');
-  assert.equal(oneDeviceNote(), true);
+  assert.equal(syncNote(), true);
 });
 
-test('it names the clouds Secure Box can use here, and no other', () => {
-  const was = state.config;
-  state.config = { googleClientId: '1-g.apps.googleusercontent.com' };
-  assert.equal(placesForSeveral(), 'Google Drive');
-  state.config.microsoftClientId = 'm';
-  assert.equal(placesForSeveral(), 'Google Drive or OneDrive');
-  state.config.dropboxAppKey = 'd';
-  assert.equal(placesForSeveral(), 'Google Drive, OneDrive or Dropbox');
-  state.config = was;
+test('who closed it before it was reworded isn’t told again', () => {
+  stored.set('secure-box.oneDeviceExplained', '1');
+  visit('folder');
+  assert.equal(syncNote(), false);
 });

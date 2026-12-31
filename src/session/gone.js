@@ -8,18 +8,19 @@
  *   Save it again   write what's open back: passwords, notes and folders, though not its files
  *   Open it there   it was moved away (from another device): open it in its new place
  *   Lock
+ * Nothing is asked when it's there again by then: another device saved it again, as a new file.
  * The same dialog takes a vault file that's damaged (it can't be read, even after reading it
  * again): what's open is saved again over it, with anything newer from the last version the
  * cloud kept that opens. The save that noticed it goes ahead once the vault is back (cloud.js,
  * commit).
  */
-import { cloud } from '../core/clouds.js';
+import { cloud, folderOf } from '../core/clouds.js';
 import { serializeKeyring } from '../core/keyring.js';
 import { BROWSER_VAULT } from '../experiments.js';
-import { forgetFolder, localSupport, vaultIn } from '../core/localstore.js';
+import { forgetFolder, holdsVault, localSupport } from '../core/localstore.js';
 import { compareVaults, mergeVaults } from '../core/vault.js';
 import { ask, toast } from './bridge.js';
-import { connected, isGone, lock, pullLatest, setSyncStatus, stillInBin, vaultPlace } from './cloud.js';
+import { connected, isGone, isSaving, lock, pullLatest, saveChanged, showStatus, stillInBin, vaultPlace } from './cloud.js';
 import { newestVaultThatOpens, savedOn } from './damaged.js';
 import { deviceBackend, pickVaultFolder, refreshDeviceStatus } from './device.js';
 import { files } from './files.js';
@@ -30,6 +31,21 @@ import { freshenOpenKeyring, switchVault } from './vaults.js';
 
 const NOT_ITS_FILES = 'your passwords, notes and folders come back, but not its files';
 
+// Whether the encrypted copies of its files are all still there: only the vault's own files went
+// then, and saving it again from what's open brings everything back (found when the dialog was made).
+let filesStayed = false;
+
+/** What saving it again from what's open brings back. Asks for the list of its encrypted copies, for a moment at most. */
+async function whatComesBack(backend) {
+  const { missing } = files.store.get();
+  const names = state.vault.files.map((f) => f.blob).filter((name) => !missing.has(name));
+  if (!state.vault.files.length) return 'your passwords, notes and folders come back';
+  const left = backend.copiesLeft ? backend.copiesLeft() : backend.listBlobs().then((found) => [...found.keys()]);
+  const there = new Set(await Promise.race([left.catch(() => []), new Promise((resolve) => setTimeout(resolve, 4000, []))]));
+  filesStayed = names.length > 0 && names.every((name) => there.has(name));
+  return filesStayed ? 'nothing is lost, as the encrypted copies of your files are still there' : NOT_ITS_FILES;
+}
+
 // What a damaged vault file is saved again from: what's open, with what the last version that
 // opens has besides (found when the dialog was made).
 let repair = null;
@@ -37,6 +53,7 @@ let repair = null;
 /** What the dialog says, and the ways back it offers, for how the open vault went missing. */
 async function describe(err) {
   const backend = state.backend;
+  filesStayed = false;
   if (err.code === 'damaged') {
     // What's open is the vault as this device last read it, with its own changes. A later version
     // the cloud kept may have changes from other devices too: they're added.
@@ -55,15 +72,16 @@ async function describe(err) {
     const { where, when } = note.to ? movedWhere(note, state.provider) : { where: 'another place', when: '' };
     const there = note.to && note.to !== state.provider && note.to !== 'local';
     const next = there
-      ? 'Open it there to carry on, and make your last change again: it wasn’t saved.'
+      ? 'Open it there to carry on.'
       : note.to === 'local'
         ? 'Open it on that device, under This device.'
         : note.to === state.provider
           ? `Lock, then sign in with the ${companyName(state.provider)} account it went to.`
           : 'Lock, then open it in its new place.';
+    const unsaved = isSaving() ? ' Your last change wasn’t saved: make it again there.' : ''; // a sync finds it moved, too
     return {
       title: 'Your vault was moved',
-      text: `Another window or device moved it to ${where}${when ? ` ${when}` : ''}, so nothing more can be saved here. ${next}`,
+      text: `Another window or device moved it to ${where}${when ? ` ${when}` : ''}, so nothing more can be saved here. ${next}${unsaved}`,
       actions: there ? [{ id: `open:${note.to}`, label: `Open it in ${providerName(note.to)}`, primary: true, close: true }] : [],
     };
   }
@@ -89,7 +107,7 @@ async function describe(err) {
     }
     return {
       title: 'Your vault on this device was deleted',
-      text: `${err.message} If that was a mistake, restore it from the Recycle Bin (the Trash on a Mac), then choose Try again: everything comes back, files too. Or save what’s open again ${there ? `in “${backend.name}”` : BROWSER_VAULT && localSupport().browser ? 'in this browser, as its folder is gone too' : 'in a folder you choose, as its folder is gone too'}: ${NOT_ITS_FILES}.`,
+      text: `${err.message} If that was a mistake, restore it from the Recycle Bin (the Trash on a Mac), then choose Try again: everything comes back, files too. Or save what’s open again ${there ? `in “${backend.name}”` : BROWSER_VAULT && localSupport().browser ? 'in this browser, as its folder is gone too' : 'in a folder you choose, as its folder is gone too'}: ${there ? await whatComesBack(backend) : NOT_ITS_FILES}.`,
       actions: [
         { id: 'again', label: 'Save it again' },
         { id: 'retry', label: 'Try again', primary: true },
@@ -100,7 +118,7 @@ async function describe(err) {
   if (ownFolder && !(await stillInBin(backend))) {
     return {
       title: `Your vault was deleted from ${name}`,
-      text: `It was deleted from your ${name} while Secure Box had it open, and ${itsBin} doesn’t list it any more. That happens when the whole folder (Apps › ${ownFolder}) is deleted. ${name}’s support may still be able to bring it back. Or save what’s open again: ${NOT_ITS_FILES}.`,
+      text: `It was deleted from your ${name} while Secure Box had it open, and ${itsBin} doesn’t list it any more. That happens when the whole folder (Apps › ${folderOf(state.provider)}) is deleted. ${name}’s support may still be able to bring it back. Or save what’s open again: ${NOT_ITS_FILES}.`,
       actions: [
         { id: 'retry', label: 'Try again' },
         { id: 'again', label: 'Save it again', primary: true },
@@ -110,7 +128,7 @@ async function describe(err) {
   if (ownFolder) {
     return {
       title: `Your vault was deleted from ${name}`,
-      text: `Its files were deleted from your ${name} while Secure Box had it open. If that was a mistake, restore them from ${theBin}, then choose Try again: everything comes back, files too. Or save what’s open again: ${NOT_ITS_FILES}.`,
+      text: `Its files were deleted from your ${name} while Secure Box had it open. If that was a mistake, restore them from ${theBin}, then choose Try again: everything comes back, files too. Or save what’s open again: ${await whatComesBack(backend)}.`,
       actions: [
         { id: 'again', label: 'Save it again' },
         { id: 'retry', label: 'Try again', primary: true },
@@ -120,26 +138,54 @@ async function describe(err) {
   if (err.code === 'trashed') {
     return {
       title: 'Your vault was put in the bin',
-      text: 'Its folder was moved to the bin in your Google Drive while Secure Box had it open, and nothing can be saved to it there. Take it out of the bin to carry on: everything in it comes back as it was.',
+      text: 'It was moved to the bin in your Google Drive while Secure Box had it open, and nothing can be saved to it there. Take it out of the bin to carry on: everything in it comes back as it was.',
       actions: [{ id: 'restore', label: 'Restore it', primary: true }],
     };
   }
   return {
     title: 'Your vault was deleted from Google Drive',
-    text: `Its files were deleted from your Google Drive for good while Secure Box had it open. Secure Box still has it open, so it can save it again: ${NOT_ITS_FILES}.`,
+    text: `Its files were deleted from your Google Drive for good while Secure Box had it open. Secure Box still has it open, so it can save it again: ${await whatComesBack(backend)}.`,
     actions: [{ id: 'again', label: 'Save it again', primary: true }],
   };
 }
 
+// What was open here when the vault went, until it's sure the vault that's there now has all of it.
+let wasOpen = null;
+
+/**
+ * Carries on with the vault, found again: as it was, or saved again on another device from what
+ * was open there. That one may lack something this one has (a change saved here just before the
+ * vault was deleted, say): it's put back.
+ */
+async function carryOn() {
+  wasOpen ??= state.vault;
+  await pullLatest();
+  if (state.vault !== wasOpen && !compareVaults(wasOpen, state.vault).earlierCopy) await saveChanged((vault) => mergeVaults(vault, wasOpen));
+  wasOpen = null;
+}
+
 /** Asks how to get the open vault back. Resolves true once it's back, so saving can go on. */
 export async function recoverVault(err) {
+  wasOpen = null;
+  if (err.code === 'gone' && state.backend.kind !== 'local') {
+    // It can be there again by now, as a new file: saved again on another device, or put back by
+    // hand. (Google Drive and OneDrive know a file by an id of its own, and the new one has another.)
+    try {
+      await state.backend.findAgain(state.master.kid);
+      await carryOn();
+      back('Your vault is back.', `It was deleted from your ${cloud(state.provider).name}, and put back since.`);
+      return true;
+    } catch (now) {
+      if (['trashed', 'moved', 'damaged'].includes(now?.code)) err = now; // what's become of it says more
+    }
+  }
   const choice = await ask('vaultGone', await describe(err));
   if (choice === 'back') return true;
   if (String(choice).startsWith('open:')) {
     switchVault(choice.slice(5)); // the change that noticed it wasn't saved: it says so, then the vault opens there
     return false;
   }
-  if (choice === 'lock') lock('gone');
+  if (choice === 'lock') lock(err.code === 'damaged' ? 'damaged' : 'gone');
   return false; // "Not now": the next save asks again
 }
 
@@ -154,17 +200,17 @@ async function recover(action) {
   const backend = state.backend;
   if (action === 'retry') {
     try {
-      await backend.findAgain();
+      await backend.findAgain(state.master.kid);
     } catch (err) {
       if (isGone(err)) throw new Error('It still isn’t there: restore it first, then try again.');
       throw err;
     }
-    await pullLatest();
+    await carryOn();
     return back('Your vault is back.');
   }
   if (action === 'restore') {
     await backend.restoreFromBin();
-    await pullLatest();
+    await carryOn();
     return back('Your vault is out of the bin, as it was.');
   }
   if (action === 'save-open') {
@@ -182,9 +228,9 @@ async function recover(action) {
   // or, where that experiment is on, this browser's own storage.
   let handle = null;
   if (placeGone && !(BROWSER_VAULT && localSupport().browser)) {
-    handle = await pickVaultFolder();
+    handle = await pickVaultFolder({ another: true });
     if (!handle) throw new Error('Choose a folder to save your vault in.');
-    if (await vaultIn(handle)) throw new Error(`“${handle.name}” holds a vault already. Choose another folder.`);
+    if (await holdsVault(handle)) throw new Error(`“${handle.name}” holds a vault already. Choose another folder.`);
   }
   // Its key ring may still be there, changed on another device since (a new master password):
   // that change stays.
@@ -205,19 +251,20 @@ async function recover(action) {
     } catch (err) {
       if (err?.code !== 'exists') throw err;
       // Another device saved it again a moment ago: that one is carried on with.
-      await backend.findAgain();
-      await pullLatest();
+      await backend.findAgain(kid);
+      await carryOn();
       return back('Your vault is back.');
     }
   }
-  return back(state.vault.files.length ? 'Your vault is saved again. Files deleted with it won’t open: restore them from a backup, or delete them here.' : 'Your vault is saved again.');
+  return back(state.vault.files.length && !filesStayed ? 'Your vault is saved again. Files deleted with it won’t open: restore them from a backup, or delete them here.' : 'Your vault is saved again.');
 }
 
-function back(message) {
+function back(message, detail = '') {
   state.lastSync = Date.now();
-  setSyncStatus('saved');
+  state.syncProblem = '';
+  showStatus();
   files.vaultChanged();
   files.checkCopies(); // files that went with it are marked, and ones that came back aren't any more
   publish();
-  toast(message);
+  toast(message, 'info', { detail });
 }

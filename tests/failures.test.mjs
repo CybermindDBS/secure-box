@@ -5,12 +5,15 @@
 import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { createCloudBackend, createDropboxBackend, createOneDriveBackend } from '../src/core/backend.js';
+import { noteFolder } from '../src/core/clouds.js';
 import { isFull, isOffline, shortWhy } from '../src/core/failure.js';
 import { layout } from '../src/core/fileformat.js';
 import { formatBytes } from '../src/core/filetypes.js';
 import { Drive, GOOGLE_FULL, GoogleError, driveFailure } from '../src/core/google.js';
+import { Dropbox } from '../src/core/dropbox.js';
 import { ONEDRIVE_FULL, OneDrive } from '../src/core/microsoft.js';
-import { backoff, fetchWithin, retrying, transient, waitForConnection } from '../src/core/retry.js';
+import { backoff, fetchWithin, readAll, retrying, transient, waitForConnection } from '../src/core/retry.js';
+import './like-chrome.mjs';
 
 // The session's modules read the page's address and storage as they load.
 globalThis.location = new URL('https://box.test/');
@@ -19,6 +22,7 @@ globalThis.localStorage = { getItem: (k) => stored.get(k) ?? null, setItem: (k, 
 globalThis.sessionStorage = globalThis.localStorage;
 const { STORAGE_PAGES, failedSentence, failedWords, missingVaultText, notSavedText, reconnectWords, savesWhenOnline, saysAccessEnded, storagePageFor, tellFailed, waitsOut } = await import('../src/session/explain.js');
 const memory = await import('../src/session/memory.js');
+const { startOverWords } = await import('../src/session/places.js');
 const { noteStorage, roomFor } = await import('../src/session/storage.js');
 const { answer, dialogs, modalClosed, modalOpened, toast, toasts, waitsBehind } = await import('../src/session/bridge.js');
 const { state } = await import('../src/session/store.js');
@@ -94,6 +98,8 @@ test('Google Drive’s answers become words: what happened, whose side it’s on
     [() => googleSays(403, 'domainPolicy'), { code: 'admin' }],
     [() => googleSays(403, 'cannotDownloadAbusiveFile'), { code: 'harmful', message: 'Google Drive won’t hand over this file: it flagged it as possibly harmful.' }],
     [() => googleSays(403, 'insufficientPermissions', 'Insufficient Permission'), { code: 'drive-scope' }],
+    // The account's own rights to the folder: nothing signing in again could change.
+    [() => googleSays(403, 'insufficientFilePermissions', 'The user does not have sufficient permissions for this file.'), { code: 'refused', message: 'Google Drive refused Secure Box access to its folder. Check at drive.google.com that your account can still use it.' }],
     [() => googleSays(403, 'accessNotConfigured', 'Google Drive API has not been used in project 1 before or it is disabled.'), { code: 'drive-disabled' }],
     [() => googleSays(503, 'backendError'), { code: 'busy', message: 'Google Drive is having problems on its side. Try again in a few minutes.' }],
     [() => new Response('<html>Bad Gateway</html>', { status: 502 }), { code: 'busy' }],
@@ -198,6 +204,15 @@ test('trying again: only after a passing failure, never while offline, and only 
   );
   assert.ok(n >= 2 && n <= 4, `${n} tries`);
   assert.ok(Date.now() - started < 1000);
+  // A first try that took all that time without an answer is followed by one more, not by a third.
+  n = 0;
+  const silent = async () => {
+    n++;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    throw Object.assign(driveFailure('timeout'), { retryAfter: 0.01 });
+  };
+  await assert.rejects(retrying(silent, { budget: 50 }), { code: 'timeout' });
+  assert.equal(n, 2);
   // Offline: at once (whoever asked waits for the connection instead).
   await offline(async () => {
     n = 0;
@@ -249,7 +264,7 @@ test('a request with no answer in time, or whose answer stops arriving, fails as
   await withFetch(stalls, () => assert.rejects(fetchWithin('https://x.test/', {}, { idle: 30, fail }), { code: 'timeout' }));
   await withFetch(stalls, async () => {
     const res = await fetchWithin('https://x.test/', {}, { idle: 30, stream: true, fail });
-    await assert.rejects(res.arrayBuffer(), { code: 'timeout' });
+    await assert.rejects(readAll(res.body), { code: 'timeout' });
   });
   // Stopped by whoever asked: a stop, not a failure.
   await withFetch(hang, async () => {
@@ -264,6 +279,103 @@ test('a request with no answer in time, or whose answer stops arriving, fails as
 // ---------------------------------------------------------------------------
 // Waiting for the connection
 // ---------------------------------------------------------------------------
+test('an answer that breaks off midway is asked for again, in every cloud, and never told in the browser’s words', async (t) => {
+  const inTime = globalThis.setTimeout; // the pauses before trying again, a hundred times shorter
+  globalThis.setTimeout = (run, ms, ...rest) => inTime(run, ms / 100, ...rest);
+  t.after(() => (globalThis.setTimeout = inTime));
+  /** An answer that breaks off after its first bytes. */
+  const breaksOff = (text, headers = {}, status = 200) =>
+    new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(text.slice(0, 5))), pull: (c) => c.error(new TypeError('network error')) }), { status, headers });
+  const auth = { accessToken: 'T' };
+  const name = crypto.randomUUID();
+  const vault = '{"format":"secure-box-vault","n":1}';
+  const items = [{ id: 'V', name: 'Secure Box Vault.json', file: {}, eTag: 'e1', '@microsoft.graph.downloadUrl': 'https://dl.example.1drv.com/V' }];
+  const clouds = {
+    'Google Drive': [createCloudBackend, (url) => {
+      const u = new URL(url);
+      if (u.searchParams.get('alt') === 'media') return [vault];
+      if (u.pathname.endsWith('/files') && u.searchParams.get('q')?.includes("value='blob'")) return [JSON.stringify({ files: [{ id: 'B', size: '35', appProperties: { secureBox: 'blob', blob: name } }] })];
+      return [JSON.stringify({ files: [['R', 'root'], ['V', 'vault', 'R']].map(([id, kind, parent]) => ({ id, appProperties: { secureBox: kind, kid: 'k' }, headRevisionId: 'r1', parents: parent ? [parent] : [] })) })];
+    }],
+    OneDrive: [createOneDriveBackend, (url) => {
+      if (url.includes('/children')) return [JSON.stringify({ value: items })];
+      if (/\/items\/V$|approot:\/Encrypted/.test(url)) return [JSON.stringify(items[0])];
+      return [vault];
+    }],
+    Dropbox: [createDropboxBackend, (url, init) => {
+      if (url.includes('list_folder')) return [JSON.stringify({ entries: [{ '.tag': 'file', name: 'Secure Box Vault.json', path_lower: '/secure box vault.json', rev: 'r1', size: 35 }], cursor: 'c', has_more: false })];
+      const { path = '' } = JSON.parse(init.headers['Dropbox-API-Arg'] || '{}');
+      if (/key ring/i.test(path)) return ['{"error_summary":"path/not_found/..","error":{".tag":"path","path":{".tag":"not_found"}}}', {}, 409];
+      return [vault, { 'Dropbox-API-Result': JSON.stringify({ rev: 'r1' }) }];
+    }],
+  };
+  for (const [cloud, [make, answer]] of Object.entries(clouds)) {
+    // Each answer breaks off the first time it's asked for.
+    const once = new Set();
+    const reply = (url, init) => {
+      const [text, headers = {}, status = 200] = answer(url, init);
+      const asked = `${init.method || 'GET'} ${url} ${init.headers?.['Dropbox-API-Arg'] || ''}`;
+      if (once.has(asked)) return new Response(text, { status: init.headers?.Range ? 206 : status, headers });
+      once.add(asked);
+      return breaksOff(text, headers, init.headers?.Range ? 206 : status);
+    };
+    await withFetch(reply, async () => {
+      const backend = make(auth);
+      assert.equal((await backend.load()).vault.text, vault, cloud);
+      // Read as it arrives, by whoever asked: told as what it is, so that it's tried again.
+      once.clear();
+      const failed = await backend.readBytes(name, 0, 34).then(() => null, (err) => err);
+      assert.ok(transient(failed), `${cloud}: ${failed?.message}`);
+      assert.match(failed.message, new RegExp(`^Secure Box couldn’t reach ${cloud}\\. Check your connection`));
+      assert.equal(new TextDecoder().decode(await backend.readBytes(name, 0, 34)), vault);
+    });
+  }
+  // A stop meanwhile stays a stop: it isn't told as a failure.
+  const stop = new AbortController();
+  const slow = (init) => new Response(new ReadableStream({ start: (c) => init.signal.addEventListener('abort', () => c.error(init.signal.reason)) }));
+  await withFetch((url, init) => slow(init), async () => {
+    const reading = fetchWithin('https://x.test/', { signal: stop.signal }, { fail: (kind) => driveFailure(kind) });
+    setTimeout(() => stop.abort(), 5);
+    await assert.rejects(reading, { name: 'AbortError' });
+  });
+  assert.equal((await readAll(null)).length, 0);
+});
+
+test('an answer that isn’t the cloud’s own, such as a Wi-Fi’s sign-in page, says it wasn’t reached, in every cloud', async (t) => {
+  setOnline(true);
+  t.after(forgetOnline);
+  const page = () => new Response('<!doctype html><title>Sign in to this Wi-Fi</title>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  const nothing = () => new Response(null, { status: 200 });
+  const access = () => ({ accessToken: 'token', expiresAt: Date.now() + 3_600_000 });
+  for (const [name, backend] of [
+    ['Google Drive', createCloudBackend(access())],
+    ['OneDrive', createOneDriveBackend(access())],
+    ['Dropbox', createDropboxBackend({ ...access(), identity: { sub: 'dbid:AAAyou' } })],
+  ]) {
+    for (const answer of [page, nothing]) {
+      await withFetch(answer, () => assert.rejects(name === 'Dropbox' ? backend.vaultRevision() : backend.load(), { code: 'network', message: `Secure Box couldn’t reach ${name}. Check your connection and try again.` }, name));
+    }
+  }
+  // Whoever asked for something else than JSON gets it as it is.
+  const fail = () => assert.fail('nothing failed');
+  await withFetch(page, async () => assert.match(await (await fetchWithin('https://cloud.test/', {}, { fail })).text(), /this Wi-Fi/));
+  await withFetch(() => json({ fine: true }), async () => assert.deepEqual(await (await fetchWithin('https://cloud.test/', {}, { fail })).json(), { fine: true }));
+});
+
+test('an encrypted copy that ends before the part asked for is read as cut short, not as a failed request, in every cloud', async () => {
+  const token = () => 'token';
+  const past = (url) => (url.includes('googleapis') ? googleSays(416, 'requestedRangeNotSatisfiable', 'Request range not satisfiable') : url.includes('dropbox') ? new Response('', { status: 416 }) : graphSays(416, 'invalidRange'));
+  for (const cloud of [new Drive(token), new OneDrive(token), new Dropbox(token)]) {
+    await withFetch(past, async (calls) => {
+      const answer = await cloud.readRange('/Encrypted files/a', 0, 99);
+      assert.equal((await readAll(answer.body || answer)).length, 0, cloud.constructor.name);
+      assert.ok(calls.length <= 3, 'asked once each way there is, and not again');
+    });
+    // Any other refusal stays one.
+    await withFetch(() => json({}, 404), () => assert.rejects(cloud.readRange('/Encrypted files/a', 0, 99), { status: 404 }));
+  }
+});
+
 test('waiting for the connection: only for a failure while offline, and only for whoever can wait', async () => {
   assert.equal(await waitForConnection(driveFailure('network'), undefined, () => {}), false); // online: a passing failure, tried again as usual
   await offline(async () => {
@@ -309,7 +421,7 @@ test('an upload that loses the connection waits for it, then goes on from where 
               win.dispatchEvent(new Event('online'));
             }, 10);
         };
-        const send = await drive.startUpload({ name: 'n', parentId: 'P', size: 10, appProperties: {}, onWait });
+        const send = await drive.startUpload({ name: 'n', parentId: 'P', size: 10 ** 8, appProperties: {}, onWait });
         assert.equal(await send(new Uint8Array(10), 0, 10), 'NEW');
       },
     ),
@@ -398,7 +510,7 @@ test('Reconnect says why: the access ran out, or the cloud ended it before its t
 });
 
 test('a vault that isn’t in its cloud any more: what became of it, and only a way back there is', () => {
-  assert.equal(missingVaultText('google', true, 'try again'), 'Secure Box can’t find its folder in your Google Drive, not even in the bin, so it was deleted for good.');
+  assert.equal(missingVaultText('google', true, 'try again'), 'Secure Box can’t find it there, not even in the bin, so it was deleted for good.', 'true as well when its folder is still there, without the vault’s files');
   assert.equal(
     missingVaultText('microsoft', true, 'try again'),
     'Secure Box’s folder there (Apps › Secure Box) has no vault in it. If your vault was deleted by mistake, restore it from the OneDrive recycle bin, then try again.',
@@ -407,6 +519,11 @@ test('a vault that isn’t in its cloud any more: what became of it, and only a 
     missingVaultText('dropbox', true, 'open it again'),
     'Secure Box’s folder there (Apps › Secure Box Vault) has no vault in it. If your vault was deleted by mistake, restore it from “Deleted files” in your Dropbox, then open it again.',
   );
+  // OneDrive's name for the folder, where it had to add a number, is the one that's told.
+  noteFolder('microsoft', 'Secure Box 1');
+  assert.match(missingVaultText('microsoft', true, 'try again'), /^Secure Box’s folder there \(Apps › Secure Box 1\) has no vault in it\. /);
+  assert.equal(startOverWords('microsoft', 'reload this page'), 'To start over, delete what’s in “Apps/Secure Box 1” in your OneDrive, then reload this page.');
+  noteFolder('microsoft', 'Secure Box');
   const lost = missingVaultText('dropbox', false, 'open it again');
   assert.match(lost, /has no vault in it, and “Deleted files” doesn’t list one\. That happens when the whole folder was deleted: Dropbox’s support may still be able to bring it back\.$/);
   assert.ok(!lost.includes('restore it from'), 'nothing to restore where it isn’t listed');
@@ -604,7 +721,7 @@ test('before uploading files that won’t fit, Secure Box asks first', async () 
     const one = roomFor([{ size: 200 * MB }]);
     const single = await nextDialog();
     assert.equal(single.props.title, 'Not enough space in your OneDrive');
-    assert.equal(single.props.message, `This file needs ${formatBytes(encrypted(200 * MB))}, and ${formatBytes(100 * MB)} is free, so it would stop when it’s full.`);
+    assert.equal(single.props.message, `This file needs ${formatBytes(encrypted(200 * MB))}, and ${formatBytes(100 * MB)} is free, so it won’t fit until you free up space.`);
     answer(single.id, false);
     assert.equal(await one, false);
     // No answer about the space, or a vault on this device (the disk says when it's full): go ahead.
@@ -622,9 +739,49 @@ test('before uploading files that won’t fit, Secure Box asks first', async () 
   }
 });
 
+test('with plenty of room, uploads don’t wait for the free space to be asked again', async () => {
+  let free = 2 * GB;
+  let asked = 0;
+  const cloudWith = () => ({ kind: 'cloud', storage: async () => ({ free, total: 15 * GB, asked: ++asked }) });
+  Object.assign(state, { provider: 'google', backend: cloudWith() });
+  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  try {
+    for (let i = 0; i < 3; i++) assert.equal(await roomFor([{ size: 500 * MB }]), true);
+    assert.equal(asked, 1, 'what was let through is taken off the answer');
+    // Close to the end of it, it's asked again: another device may have filled it.
+    free = 400 * MB;
+    const question = roomFor([{ size: 500 * MB }]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(asked, 2);
+    answer(dialogs.get().at(-1).id, false);
+    assert.equal(await question, false);
+    // An answer lasts ten minutes, and only for the cloud it came from.
+    free = 2 * GB;
+    assert.equal(await roomFor([{ size: 200 * MB }]), true);
+    assert.equal(await roomFor([{ size: MB }]), true);
+    assert.equal(asked, 3);
+    mock.timers.tick(10 * 60_000);
+    assert.equal(await roomFor([{ size: MB }]), true);
+    assert.equal(asked, 4);
+    state.backend = cloudWith();
+    assert.equal(await roomFor([{ size: MB }]), true);
+    assert.equal(asked, 5);
+  } finally {
+    mock.timers.reset();
+    Object.assign(state, { backend: null, provider: null });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The streaming worker (public/sw.js): files read straight from Google Drive
 // ---------------------------------------------------------------------------
+/** What the worker reads from a cloud, read to its end as it does. */
+async function textOf(content) {
+  const reader = content.getReader();
+  let text = '';
+  for (let next = await reader.read(); !next.done; next = await reader.read()) text += new TextDecoder().decode(next.value);
+  return text;
+}
 /** The service worker, loaded on its own with `fetch` as its network. */
 async function loadWorker(fetch) {
   const { readFileSync } = await import('node:fs');
@@ -651,6 +808,7 @@ test('the streaming worker says what Google Drive’s answers mean, in the app�
   const expired = { status: 401, expired: true, text: 'Google Drive access has ended. Reconnect in Secure Box.' };
   assert.deepEqual(await meaning(googleSays(401, 'authError')), expired);
   assert.deepEqual(await meaning(googleSays(403, 'insufficientPermissions')), expired);
+  assert.deepEqual(await meaning(googleSays(403, 'insufficientFilePermissions')), { status: 403, text: 'Google Drive refused Secure Box access to its folder. Check at drive.google.com that your account can still use it.' });
   assert.deepEqual(await meaning(googleSays(404, 'notFound')), { status: 404, text: 'This file’s encrypted copy is missing from your Google Drive.' });
   assert.deepEqual(await meaning(googleSays(403, 'dailyLimitExceeded')), { status: 503, text: 'Google Drive has paused Secure Box for now. That’s a limit on Secure Box, not on your account. Try again later.' });
   assert.deepEqual(await meaning(googleSays(429, '', '', { 'Retry-After': '3' })), { status: 503, again: true, after: 3, text: 'Google Drive is limiting how often Secure Box can use it right now. Try again in a minute.' });
@@ -674,33 +832,6 @@ test('the streaming worker asks Secure Box’s windows only, not the frames its 
   assert.deepEqual([...errors], [said], 'its reason comes at once');
 });
 
-test('a ZIP whose first file can’t be read says why, instead of breaking off', async () => {
-  const worker = await loadWorker(unreachable);
-  Object.assign(worker.UniboxZip, { checkPath: () => {}, plan: (items) => ({ items, total: 3 }), localHeader: () => new Uint8Array([1]), dataDescriptor: () => new Uint8Array([2]), centralDirectory: () => new Uint8Array([3]), fetchAhead: () => ({ take: () => null }), crc32: () => 0 });
-  const entries = [{ path: 'Papers/', dir: true, size: 0 }, { path: 'Papers/empty.txt', size: 0, fileId: 'E' }, { path: 'Papers/letter.txt', size: 5, fileId: 'F' }];
-  worker.askWindows = async () => ({ data: { name: 'Papers.zip', entries }, clientId: 'window', url: 'https://box.test/' });
-  const looked = [];
-  const url = new URL('https://box.test/__unibox/zip/job/Papers.zip');
-  worker.describe = async (id, client) => (looked.push([id, client]), { entry: { id }, prefix: 'read a moment ago' });
-  worker.encrypted = async () => {
-    throw Object.assign(new Error('Your Dropbox access has ended. Reconnect to continue.'), { status: 401 });
-  };
-  await assert.rejects(worker.serveZip({ clientId: '' }, url), (err) => err.status === 401 && saysAccessEnded(err.message));
-  assert.deepEqual(looked, [['F', 'window']], 'the first file with something in it');
-  // One that's gone is named: "this file" could be any of them.
-  worker.encrypted = async () => {
-    throw Object.assign(new Error('This file’s encrypted copy is missing from your Dropbox.'), { status: 404 });
-  };
-  await assert.rejects(worker.serveZip({ clientId: '' }, url), { status: 404, message: 'Couldn’t make the ZIP: the encrypted copy of “letter.txt” is missing.' });
-  looked.pop();
-  // Nothing in it but folders and empty files: there's nothing to look at first.
-  entries.pop();
-  const res = await worker.serveZip({ clientId: '' }, url);
-  assert.deepEqual([res.status, res.headers.get('Content-Type')], [200, 'application/zip']);
-  assert.equal(looked.length, 1);
-  await res.body.cancel();
-});
-
 test('every cloud, and the streaming worker, say it in the same words when the access is over', async () => {
   const worker = await loadWorker(unreachable);
   assert.ok(saysAccessEnded((await worker.driveProblem(googleSays(401, 'authError'))).text));
@@ -721,7 +852,7 @@ test('the streaming worker tries Google Drive again after a passing failure, and
   const flaky = async () => (++calls === 1 ? googleSays(503, 'backendError', '', { 'Retry-After': '0.01' }) : new Response('bytes', { status: 206 }));
   const worker = await loadWorker(flaky);
   const body = await worker.encrypted(info(), 0, 4);
-  assert.equal(await new Response(body).text(), 'bytes');
+  assert.equal(await textOf(body), 'bytes');
   assert.equal(calls, 2);
   // Offline: said at once, in a status the viewer offers Try again for.
   calls = 0;
@@ -758,7 +889,7 @@ test('the streaming worker reads from Dropbox with the token, and tells a missin
     worker.pageBytes = () => 'the page';
     return worker.linkBytes(given, 0, 4);
   };
-  assert.equal(await new Response(await reads(() => new Response('bytes', { status: 206 }))).text(), 'bytes');
+  assert.equal(await textOf(await reads(() => new Response('bytes', { status: 206 }))), 'bytes');
   assert.deepEqual(asked, { url: link.url, Range: 'bytes=0-4', Authorization: 'Bearer T' });
   const missing = dropboxSays(409, { '.tag': 'path', path: { '.tag': 'not_found' } }, 'path/not_found');
   await assert.rejects(reads(() => missing), { status: 404, message: 'This file’s encrypted copy is missing from your Dropbox.' });

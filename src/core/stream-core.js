@@ -65,12 +65,28 @@
     return out;
   }
 
+  var REPLACED = 'This file’s encrypted copy was replaced by something else, so it can’t be opened.';
+
+  /** What's wrong with an encrypted copy itself: asking for it again doesn't help. */
+  function damaged(text) {
+    var err = new Error(text);
+    err.damaged = true;
+    return err;
+  }
+
+  /** A copy with nothing in it after `at` bytes, though its record says there's more (`ended`). */
+  function cutShort(at) {
+    var err = damaged('This file’s encrypted copy is incomplete: it was cut short.');
+    err.ended = at;
+    return err;
+  }
+
   /** Checks the 35-byte header against the vault record and returns the nonce prefix. */
   function checkHeader(header, entry) {
-    if (String.fromCharCode.apply(null, Array.prototype.slice.call(header, 0, 8)) !== MAGIC) throw new Error('Not a Secure Box encrypted file.');
-    if (new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(8) !== entry.chunk) throw new Error('File does not match its record.');
+    if (String.fromCharCode.apply(null, Array.prototype.slice.call(header, 0, 8)) !== MAGIC) throw damaged(REPLACED);
+    if (new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(8) !== entry.chunk) throw damaged(REPLACED);
     var id = uuidBytes(entry.id);
-    for (var j = 0; j < 16; j++) if (header[19 + j] !== id[j]) throw new Error('File belongs to a different record.');
+    for (var j = 0; j < 16; j++) if (header[19 + j] !== id[j]) throw damaged(REPLACED);
     return header.slice(12, 19);
   }
 
@@ -125,24 +141,26 @@
         return new Uint8Array(plain);
       },
       function () {
-        throw new Error('Integrity check failed: the file is damaged or was tampered with.');
+        throw damaged('This file failed its integrity check: its encrypted copy is damaged or was tampered with.');
       },
     );
   }
 
-  /** Pulls exact byte counts out of a ReadableStream. */
+  /** Pulls exact byte counts out of a ReadableStream. `total`: how many bytes came out of it so far. */
   function Reader(stream) {
     this.reader = stream.getReader();
     this.chunks = [];
     this.length = 0;
+    this.total = 0;
   }
   Reader.prototype.read = async function (n) {
     while (this.length < n) {
       var r = await this.reader.read();
-      if (r.done) throw new Error('The encrypted file ended early.');
+      if (r.done) throw cutShort(this.total);
       if (r.value && r.value.length) {
         this.chunks.push(r.value);
         this.length += r.value.length;
+        this.total += r.value.length;
       }
     }
     var out = new Uint8Array(n);
@@ -179,6 +197,7 @@
     base64UrlToBytes: base64UrlToBytes,
     importKey: importKey,
     decryptChunk: decryptChunk,
+    cutShort: cutShort,
     Reader: Reader,
   };
 })(typeof self !== 'undefined' ? self : globalThis);

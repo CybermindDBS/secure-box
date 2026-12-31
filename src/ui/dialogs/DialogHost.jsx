@@ -3,10 +3,10 @@ import { emergencyKitText } from '../../core/keyring.js';
 import { answer, dialogs } from '../../session/bridge.js';
 import { reconnectNow } from '../../session/cloud.js';
 import { BROWSER_VAULT } from '../../experiments.js';
-import { FOLDER_HINT } from '../../session/device.js';
+import { FOLDER_HINT, SYNC_HINT } from '../../session/device.js';
 import { recoverWith } from '../../session/gone.js';
 import { copyAndTell, downloadFile } from '../../session/io.js';
-import { changePassword, keyringScope } from '../../session/passwords.js';
+import { changePassword } from '../../session/passwords.js';
 import { openOwnKeyring } from '../../session/vaults.js';
 import { WithAddress } from '../common/Address.jsx';
 import { FormError, PasswordInput, StrengthMeter } from '../common/Fields.jsx';
@@ -100,7 +100,7 @@ function ReconnectDialog({ props, close }) {
     if (signIn) return close(true);
     controller.current = new AbortController();
     setBusy(true);
-    setStatus(`Finish signing in in the ${props.company} window…`);
+    setStatus(`Continue in the ${props.company} window…`);
     try {
       await reconnectNow(controller.current.signal, () => setStatus('Signing in…'));
       close(true);
@@ -281,7 +281,7 @@ export function DeviceWhereChoice({ where, onChange, moving = null, folderOk = t
         <input type="radio" name="device-where" value="folder" checked={where === 'folder'} disabled={!folderOk} onChange={() => onChange('folder')} />
         <span>
           <strong>{moving === 'folder' ? 'In another folder' : 'In a folder you choose'}</strong>
-          <small>Ordinary encrypted files you can see, copy and back up. Use it on one device only: if another app syncs its files, changes saved on two devices can go missing.</small>
+          <small>Ordinary encrypted files you can see, copy and back up. {SYNC_HINT}</small>
           {moving === 'folder' && folderName ? <em className="local-now">Now in “{folderName}”</em> : null}
           {where === 'folder' ? <small className="local-folder-hint">{FOLDER_HINT}</small> : null}
         </span>
@@ -291,7 +291,8 @@ export function DeviceWhereChoice({ where, onChange, moving = null, folderOk = t
 }
 
 // ---------------------------------------------------------------------------
-function ChangePasswordDialog({ close }) {
+/** `props.scope`: which vaults it's for (passwords.js). */
+function ChangePasswordDialog({ props, close }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -311,7 +312,7 @@ function ChangePasswordDialog({ close }) {
     <Modal onDismiss={() => close(null)} labelledBy="pw-title" busy={busy}>
       <div className="dialog-body">
         <h2 id="pw-title">Change master password</h2>
-        <p className="panel-text">{keyringScope()}</p>
+        <p className="panel-text">{props.scope}</p>
         <PasswordInput id="pw-current" label="Current master password" value={current} onChange={setCurrent} onCaps={setCaps} autoFocus />
         <PasswordInput id="pw-new" label="New master password" value={next} onChange={setNext} />
         <StrengthMeter password={next} />

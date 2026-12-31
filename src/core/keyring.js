@@ -151,10 +151,11 @@ export function parseKeyring(text) {
     // Intact, but in a format this version doesn't read (Secure Box is still changing its formats).
     throw new KeyringError('other-version', `This key ring was made by another version of Secure Box (“${doc.format}”), so this one can’t open it.`);
   }
-  if (!doc || doc.format !== FORMAT || typeof doc.kid !== 'string' || !slotOk(doc.password) || !slotOk(doc.recovery)) {
+  // Intact, not damaged: asked before anything else, as a newer one may look different inside.
+  if (doc?.format === FORMAT && doc.version > 1) throw new KeyringError('newer-version', 'This key ring was written by a newer version of Secure Box.');
+  if (!doc || doc.format !== FORMAT || doc.version !== 1 || typeof doc.kid !== 'string' || !slotOk(doc.password) || !slotOk(doc.recovery)) {
     throw new KeyringError('bad-keyring', 'The key ring file is damaged.');
   }
-  if (doc.version !== 1) throw new KeyringError('newer-version', 'This key ring was written by a newer version of Secure Box.'); // intact, not damaged
   return doc;
 }
 
@@ -172,7 +173,7 @@ export async function unlockWithRecovery(doc, recoveryText) {
   const key = await recoveryKey(decodeRecoveryKey(recoveryText), fromBase64(doc.recovery.salt));
   const p1 = await open(key, doc.recovery, aad(doc.kid, 'recovery', doc.recovery.id));
   if (!p1) {
-    throw new KeyringError('wrong-recovery', 'This recovery key doesn’t match your account. A newer Emergency Kit may have replaced it.');
+    throw new KeyringError('wrong-recovery', 'This recovery key doesn’t open your vault. A newer Emergency Kit may have replaced it.');
   }
   return { kid: doc.kid, key: p1 };
 }
@@ -238,9 +239,11 @@ export const trustedRevision = (doc) => checked.get(doc) ?? 0;
 
 /**
  * Whether verified copy `a` is newer than `b`: a higher revision, or the same revision reached
- * apart (changed in two places while out of touch) with the later change.
+ * apart (changed in two places while out of touch) with the later change. Another vault's key ring
+ * never is: put in the place of a vault's own, it would lock that vault for good.
  */
 export function isNewer(a, b) {
+  if (b && a.kid !== b.kid) return false;
   const ra = trustedRevision(a);
   const rb = b ? trustedRevision(b) : 0;
   if (ra !== rb) return ra > rb;
@@ -272,7 +275,8 @@ export function emergencyKitText({ email, recovery }) {
     '  * Print it, or keep it on a USB stick, somewhere only you can reach.',
     '  * Never store it in your cloud drive (Google Drive, OneDrive, Dropbox) or send it by email:',
     '    together with access to your vaults it unlocks everything in them.',
-    '  * It works for all your Secure Box vaults: they share one master key.',
+    '  * It also works for the vaults you set up from this one. A vault that gave you an Emergency Kit',
+    '    of its own needs that one, even if its master password is the same.',
     '  * Making a new Emergency Kit (Secure Box menu) cancels this one.',
     '',
   ].join('\r\n');
@@ -285,10 +289,19 @@ export function keyFileKind(text) {
     const doc = JSON.parse(value);
     if (typeof doc?.format === 'string' && doc.format.endsWith('-keyring')) return 'keyring';
   } catch {
-    /* not JSON */
+    if (/"format"\s*:\s*"[\w-]+-keyring"/.test(value)) return 'keyring'; // cut off, but plainly one
   }
   if (/SECURE BOX EMERGENCY KIT/.test(value) || /[0-9A-Z]{4}(?:-[0-9A-Z]{4}){12}/i.test(value)) return 'kit';
   return 'other';
+}
+
+/** Why the file `name`, chosen as a key ring backup, can't be used: parseKeyring refused its `text` with `err`. */
+export function whyNotBackup(name, text, err) {
+  if (err?.code === 'newer-version') return `“${name}” was saved by a newer version of Secure Box. Reload this page to get the newest Secure Box, then try again.`;
+  if (err?.code === 'other-version') return err.message;
+  const kind = keyFileKind(text);
+  if (kind === 'keyring') return `“${name}” is a key ring backup, but it’s damaged, so it can’t be read. Choose another copy of it, if you have one.`;
+  return `“${name}” ${kind === 'kit' ? 'is an Emergency Kit, not a key ring backup. A key ring backup is' : 'isn’t a Secure Box key ring backup. It’s'} the .json file saved with ⋯ → Key ring backup.`;
 }
 
 export function recoveryKeyFromKit(text) {
@@ -297,7 +310,44 @@ export function recoveryKeyFromKit(text) {
   return match[0];
 }
 
-/** Rough strength estimate (character pool × length, discounted for repetition). */
+// What a guesser tries first: the words most used in passwords, and walks along the keys. However
+// long, each is worth only a few characters, also with look-alikes in it ("p4ssw0rd").
+const USUAL =
+  /1q2w3e4r5t6y7u8i|1q2w3e4r5t6y|1qaz2wsx3edc4rfv|1qaz2wsx3edc|administrator|1q2w3e4r5t|qwertyuiop|asdfghjkl|1q2w3e4r|1qaz2wsx|qazwsxedc|microsoft|securebox|password|passwort|iloveyou|sunshine|princess|football|baseball|superman|starwars|whatever|computer|changeme|zxcvbnm|letmein|welcome|dropbox|asdfgh|qwertz|qwerty|azerty|qazwsx|zxcvbn|dragon|monkey|master|shadow|secret|summer|winter|spring|autumn|soccer|batman|google|hello|admin|login|vault/g;
+const LOOK_ALIKE = { 0: 'o', 1: 'l', 3: 'e', 4: 'a', 5: 's', 7: 't', '@': 'a', $: 's', '!': 'i' };
+const YEAR = /(?:19|20)\d\d/g;
+const FEW_BITS = 9;
+
+/**
+ * What's left of `password` without such words, years, and runs ("123", "dcba", "aaa"), and how
+ * many of those there were.
+ */
+function beyondTheUsual(password) {
+  const lower = password.toLowerCase();
+  const chars = [...lower].length === lower.length ? [...lower] : null;
+  if (!chars) return { rest: [...password], usual: 0 }; // emoji and the like: none of this in it
+  const used = new Array(chars.length).fill(false);
+  let usual = 0;
+  const take = (from, to) => {
+    if (used.slice(from, to).some(Boolean)) return;
+    used.fill(true, from, to);
+    usual++;
+  };
+  for (const text of [lower, chars.map((c) => LOOK_ALIKE[c] || c).join('')]) for (const found of text.matchAll(USUAL)) take(found.index, found.index + found[0].length);
+  for (const found of lower.matchAll(YEAR)) take(found.index, found.index + 4);
+  // Runs: the same step (up, down or none) from each character to the next. Three letters in
+  // order are nothing unusual, though ("first", "hijack").
+  for (let from = 0; from < chars.length - 2; ) {
+    const step = lower.charCodeAt(from + 1) - lower.charCodeAt(from);
+    let to = from + 1;
+    while (to + 1 < chars.length && lower.charCodeAt(to + 1) - lower.charCodeAt(to) === step) to++;
+    if (Math.abs(step) <= 1 && to - from + 1 >= (step && !/\d/.test(chars[from]) ? 4 : 3)) take(from, to + 1);
+    from = to;
+  }
+  return { rest: [...password].filter((_, i) => !used[i]), usual };
+}
+
+/** Rough strength estimate: character pool × length, discounted for repetition and for what's guessed first. */
 export function passwordStrength(password) {
   const pw = String(password || '');
   if (!pw) return { score: 0, label: '', bits: 0 };
@@ -306,9 +356,9 @@ export function passwordStrength(password) {
   if (/[A-Z]/.test(pw)) pool += 26;
   if (/[0-9]/.test(pw)) pool += 10;
   if (/[^A-Za-z0-9]/.test(pw)) pool += 33;
-  const chars = [...pw];
-  const variety = new Set(chars).size / chars.length;
-  const bits = Math.round(chars.length * Math.log2(Math.max(pool, 2)) * Math.min(1, 0.35 + variety));
+  const { rest, usual } = beyondTheUsual(pw);
+  const variety = rest.length ? new Set(rest).size / rest.length : 0;
+  const bits = Math.round(rest.length * Math.log2(Math.max(pool, 2)) * Math.min(1, 0.35 + variety)) + usual * FEW_BITS;
   const score = bits < 45 ? 1 : bits < 65 ? 2 : bits < 85 ? 3 : 4;
   return { score, bits, label: ['', 'Weak', 'Fair', 'Good', 'Strong'][score] };
 }

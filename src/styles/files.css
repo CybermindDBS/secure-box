@@ -164,6 +164,50 @@
   cursor: pointer;
 }
 
+/* Narrow phones: with one item chosen the bar has five buttons, which must fit beside the count */
+@media (max-width: 389px) {
+  .selection-bar {
+    gap: 4px;
+    padding: 6px 4px 6px 12px;
+  }
+
+  .selection-bar .select-all {
+    margin-right: auto;
+    white-space: nowrap;
+  }
+
+  .selection-bar .btn {
+    padding: 0 10px;
+  }
+}
+
+@media (max-width: 349px) {
+  .selection-bar {
+    gap: 2px;
+    padding-left: 10px;
+  }
+
+  .selection-bar .select-all {
+    gap: 6px;
+    white-space: normal;
+  }
+
+  .selection-bar .btn {
+    padding: 0 8px;
+  }
+
+  .selection-bar .icon-btn {
+    width: 34px;
+  }
+}
+
+/* (A folding phone's outer screen) */
+@media (max-width: 299px) {
+  .selection-bar {
+    margin: 0 5px 6px;
+  }
+}
+
 .crumb-wrap {
   display: inline-flex;
   align-items: center;

@@ -2,13 +2,12 @@ import { useId, useState } from 'react';
 import { cloud } from '../../core/clouds.js';
 import { localSupport } from '../../core/localstore.js';
 import { BROWSER_VAULT } from '../../experiments.js';
-import { FOLDER_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, placesForSeveral, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
-import { formatDate, pickFile } from '../../session/io.js';
+import { FOLDER_HINT, SYNC_HINT, allowDeviceFolder, createDeviceVault, deleteDeviceAtGate, forgetDeviceFolderAtGate, forgetGoneDevice, openDeviceVault, relocateDevice, restoreDeviceFromGate, startOverDevice } from '../../session/device.js';
+import { formatDate, listOf, pickFile } from '../../session/io.js';
 import { deviceChoice } from '../../session/memory.js';
 import { setSection } from '../../session/nav.js';
 import { bringOver } from '../../session/bringover.js';
-import { VAULT_IN_BIN, missingVaultText } from '../../session/explain.js';
-import { listOf } from '../../session/cloud.js';
+import { VAULT_IN_BIN, missingVaultText, vaultInBinText } from '../../session/explain.js';
 import { binOf, companyName, currentProvider, placeDetail, placeRows, providerName, readyClouds } from '../../session/places.js';
 import { DEMO, state } from '../../session/store.js';
 import {
@@ -19,6 +18,7 @@ import {
   adoptStop,
   createAccount,
   finishKit,
+  forgetKitFile,
   openPlace,
   problemAction,
   recover,
@@ -405,11 +405,19 @@ function Recover({ gate }) {
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [go, busy] = useAction(() => recover({ key, password, confirm }));
+  // The kit's file or the key typed by hand: what was given last counts.
+  const load = async () => {
+    if (await recoverKitFile(await pickFile('.txt,text/plain'))) setKey('');
+  };
+  const type = (value) => {
+    setKey(value);
+    if (value.trim()) forgetKitFile();
+  };
   return (
     <>
       <h2 className="home-title">Reset your master password</h2>
       <p className="panel-text">Load your Emergency Kit, then choose a new master password.</p>
-      <button type="button" className="btn btn-ghost btn-block" onClick={() => run(async () => recoverKitFile(await pickFile('.txt,text/plain')))}>
+      <button type="button" className="btn btn-ghost btn-block" onClick={() => run(load)}>
         <Icon name="upload" />
         <span>Load Emergency Kit file…</span>
       </button>
@@ -418,7 +426,7 @@ function Recover({ gate }) {
           Using {gate.fileName}
         </p>
       ) : null}
-      <TextInput id="recover-key" label="…or type the recovery key" value={key} onChange={setKey} mono placeholder="XXXX-XXXX-…" />
+      <TextInput id="recover-key" label="…or type the recovery key" value={key} onChange={type} mono placeholder="XXXX-XXXX-…" />
       <PasswordInput id="recover-password" label="New master password" value={password} onChange={setPassword} disabled={busy} />
       <StrengthMeter password={password} />
       <PasswordInput id="recover-confirm" label="Repeat it" value={confirm} onChange={setConfirm} onEnter={go} reveal={false} disabled={busy} />
@@ -451,15 +459,13 @@ function DeviceNew({ gate }) {
   return (
     <>
       <h2 className="home-title">A vault on this device</h2>
-      <p className="panel-text">Passwords and files kept here only. Nothing is uploaded, so nothing syncs: back it up now and then, and keep the backup somewhere else.</p>
+      <p className="panel-text">Passwords and files kept here only: Secure Box uploads nothing. Back it up now and then, and keep the backup somewhere else.</p>
       {BROWSER_VAULT && gate.browserOk && gate.folderOk ? (
         <DeviceWhereChoice where={where} onChange={setWhere} />
       ) : gate.folderOk ? (
         <>
-          <p className="panel-text">
-            <strong>Use it on one device only.</strong> To use your vault on several, choose {placesForSeveral()} instead. If another app syncs its files, changes saved on two devices can go missing.
-          </p>
           <p className="panel-hint">It’s kept in a folder you choose, as ordinary encrypted files you can see, copy and back up. {FOLDER_HINT}</p>
+          <p className="panel-hint">{SYNC_HINT}</p>
         </>
       ) : BROWSER_VAULT ? (
         <p className="panel-hint">It’s kept in this browser’s private storage. Clearing this site’s data in the browser deletes it.</p>
@@ -522,6 +528,7 @@ function Problem({ gate }) {
       <FormError error={gate.error} />
       <Go action={() => problemAction(gate.action)}>{gate.actionLabel}</Go>
       <div className="home-links">
+        {gate.again ? <Link onClick={retry}>Try again</Link> : null}
         {gate.forgettable ? <Link onClick={forgetGoneDevice}>Forget it</Link> : null}
         {gate.deletable ? (
           <Link danger onClick={deleteDeviceAtGate}>
@@ -534,7 +541,7 @@ function Problem({ gate }) {
   );
 }
 
-function MissingKeyring() {
+function MissingKeyring({ gate }) {
   const provider = currentProvider();
   return (
     <>
@@ -545,10 +552,12 @@ function MissingKeyring() {
         <h2 className="home-title">Key ring not found</h2>
       </div>
       <p className="panel-text">
-        Your vault is in {providerName(provider)}, but its key ring file (<span className="mono">Secure Box Key Ring.json</span>) is missing. Restore it from {binOf(provider)}, then try again.
+        Your vault is {provider === 'local' ? 'on this device' : `in your ${providerName(provider)}`}, but its key ring file (<span className="mono">Secure Box Key Ring.json</span>) is missing.{' '}
+        Restore it from {binOf(provider)}, then try again{gate.declined ? ', or choose Try again now to be offered the copy Secure Box found' : ''}. A key ring backup (the .json file saved with ⋯ → Key ring backup) can take its place too: it opens with the master password and Emergency Kit it had when it was saved.
       </p>
       <Go action={retry}>Try again</Go>
       <div className="home-links">
+        <Link onClick={() => problemAction('keyring-restore')}>Restore a key ring backup…</Link>
         {provider !== 'local' ? <Link onClick={() => signIn('select_account', provider)}>Use a different {companyName(provider)} account</Link> : null}
         <Link onClick={showWelcome}>Open another vault</Link>
       </div>
@@ -638,9 +647,14 @@ function VaultMissing({ gate }) {
   if (gate.kind === 'bin') {
     return (
       <>
-        {head(VAULT_IN_BIN.title)}
-        <p className="panel-text">{VAULT_IN_BIN.text}</p>
-        <Go action={restoreFromBin}>Restore it</Go>
+        {head(VAULT_IN_BIN)}
+        <p className="panel-text">{vaultInBinText(gate.savedLast, 'Or start a new vault here.')}</p>
+        <div className="btn-stack">
+          <Go action={restoreFromBin}>Restore it</Go>
+          <Go action={startOverInCloud} kind="ghost">
+            Start a new vault here
+          </Go>
+        </div>
         <div className="home-links">
           {otherAccount}
           {elsewhere}
@@ -696,6 +710,7 @@ function VaultMissing({ gate }) {
           <li>Choose Restore from the download below, and pick {ownFolder ? 'the ZIP file' : 'all the ZIP files'}.</li>
           <li>Unlock your vault, then use ⋯ → Move or copy this vault… to put it back in your {name}.</li>
         </ol>
+        <FormError error={gate.error} />
         <div className="btn-stack">
           <Go action={restoreDeviceFromGate}>Restore from the download…</Go>
           {gate.failed ? (
@@ -742,6 +757,7 @@ function VaultMissing({ gate }) {
         <p className="panel-text">
           {gate.message} {gate.backupAt ? `Your last backup of it is from ${formatDate(gate.backupAt)}: restore it to have your vault back as it was then.` : 'If you have a backup of it, restore it to have your vault back.'}
         </p>
+        <FormError error={gate.error} />
         <div className="btn-stack">
           <Go action={restoreDeviceFromGate}>Restore a backup…</Go>
           <Go action={startOverDevice} kind="ghost">

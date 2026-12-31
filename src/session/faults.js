@@ -108,6 +108,7 @@ export function injectFaults(backend, list) {
     // After unlocking, "another device" moves the vault away: a note takes its place.
     backend.vaultRevision = async () => (open ? 'moved' : '1');
     backend.readVault = async () => (open ? { text: movedNoteText('local', new Date()), rev: 'moved' } : read());
+    backend.writeVault = async () => Promise.reject(new GoogleError('conflict', 'The vault changed on another device.'));
   }
   if (faults.has('race')) {
     const write = backend.writeVault.bind(backend);
@@ -116,7 +117,7 @@ export function injectFaults(backend, list) {
       if (crossed) return write(text, rev);
       crossed = true;
       const theirs = await backend.saveFromAnotherDevice(); // lands just before this save...
-      const ours = await write(text, rev); // ...which replaces it, as Google Drive allows
+      const ours = await write(text); // ...which replaces it, as Google Drive allows
       throw Object.assign(new GoogleError('overwrote', 'Another device saved the vault at the same moment.'), { overwrote: theirs, rev: ours });
     };
   }
@@ -128,7 +129,7 @@ export function injectFaults(backend, list) {
         await pause(1500);
         return send(...piece);
       };
-      return Object.assign(slowly, { pieceSize: send.pieceSize, abort: send.abort });
+      return Object.assign(slowly, { pieceSize: send.pieceSize, pieceUnit: send.pieceUnit, abort: send.abort });
     };
     const readBytes = backend.readBytes.bind(backend);
     backend.readBytes = async (...args) => {
@@ -184,7 +185,7 @@ export function injectFaults(backend, list) {
         await pause(400);
         return send(...args);
       };
-      return Object.assign(piece, { pieceSize: send.pieceSize, abort: send.abort });
+      return Object.assign(piece, { pieceSize: send.pieceSize, pieceUnit: send.pieceUnit, abort: send.abort });
     };
   }
   if (faults.has('damaged')) {
@@ -205,6 +206,7 @@ export function injectFaults(backend, list) {
     };
     backend.vaultRevision = damaging(backend.vaultRevision.bind(backend));
     backend.readVault = damaging(backend.readVault.bind(backend));
+    backend.writeVault = damaging(backend.writeVault.bind(backend));
   }
   if (faults.has('damagedopen')) {
     const load = backend.load.bind(backend);
@@ -233,7 +235,7 @@ export function injectFaults(backend, list) {
         }
         return send(...args);
       };
-      return Object.assign(piece, { pieceSize: send.pieceSize, abort: send.abort });
+      return Object.assign(piece, { pieceSize: send.pieceSize, pieceUnit: send.pieceUnit, abort: send.abort });
     };
   }
   if (faults.has('folderlimit')) backend.openUpload = failing(() => driveFailure('folder-limit', 403, 'Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items'))(backend.openUpload.bind(backend));

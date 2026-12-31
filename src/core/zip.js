@@ -2,6 +2,8 @@
  * Minimal ZIP reader for Office and OpenDocument files (which are ZIP archives).
  * Uses the browser's native DecompressionStream — no third-party code.
  */
+import { readAll } from './retry.js';
+
 export class ZipError extends Error {}
 
 export function readZipDirectory(input) {
@@ -44,8 +46,9 @@ export async function readZipEntry(zip, name, { maxSize = 128 * 1024 * 1024 } = 
   const data = bytes.subarray(start, start + entry.compressedSize);
   if (entry.method === 0) return data;
   if (entry.method !== 8) throw new ZipError('The document uses an unsupported compression method.');
-  const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  return new Uint8Array(await new Response(stream).arrayBuffer());
+  return readAll(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).catch(() => {
+    throw new ZipError('The document is damaged.');
+  });
 }
 
 export async function readZipText(zip, name) {

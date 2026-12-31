@@ -11,8 +11,11 @@ import { binNote } from '../core/waiting.js';
 import { confirmDialog, dismissToast, toast } from './bridge.js';
 import { STORAGE_PAGES, openPage } from './explain.js';
 import { state } from './store.js';
+import { doing } from './work.js';
 
 const GB = 1024 ** 3;
+const PLENTY = GB / 4; // with so much more room than an upload takes, it plainly fits
+let last = null; // the last answer: { backend, at, free: in bytes, without the uploads let through since }
 const noted = new Set(); // the accounts noted about since this page opened
 let fullNote = 0; // the note that the storage is full, which goes once a save goes through
 
@@ -24,7 +27,9 @@ async function storageNow() {
   const backend = state.backend;
   if (!backend?.storage || backend.kind === 'local') return null;
   try {
-    return await backend.storage();
+    const storage = await backend.storage();
+    last = { backend, at: Date.now(), free: storage.free ?? 0 };
+    return storage;
   } catch (err) {
     console.warn('Storage check:', err);
     return null;
@@ -83,8 +88,17 @@ export async function noteStorage() {
 export async function roomFor(files) {
   if (!files.length || state.backend?.kind === 'local') return true;
   const need = files.reduce((n, file) => n + layout({ size: file.size, thumbBytes: 0 }).total, 0);
-  const storage = await storageNow();
-  if (storage?.free == null || need <= storage.free) return true;
+  // Asked not long ago, and there was plenty: the uploads needn't wait for another answer.
+  if (last?.backend === state.backend && Date.now() - last.at < 10 * 60_000 && last.free - need > PLENTY) {
+    last.free -= need;
+    return true;
+  }
+  const storage = await doing('add', storageNow); // a lock asks first meanwhile, as they'd be lost (cloud.js)
+  if (storage?.free == null) return true;
+  if (need <= storage.free) {
+    last.free -= need;
+    return true;
+  }
   const one = files.length === 1;
   if (storage.free <= 0) {
     const go = await confirmDialog({
@@ -99,7 +113,7 @@ export async function roomFor(files) {
   return confirmDialog({
     title: `Not enough space in your ${storageName()}`,
     message: one
-      ? `This file needs ${formatBytes(need)}, and ${formatBytes(storage.free)} is free, so it would stop when it’s full.`
+      ? `This file needs ${formatBytes(need)}, and ${formatBytes(storage.free)} is free, so it won’t fit until you free up space.`
       : `These ${files.length} files need ${formatBytes(need)}, and ${formatBytes(storage.free)} is free. With Upload anyway, files upload until it’s full, and the rest stop.`,
     confirmLabel: 'Upload anyway',
     cancelLabel: 'Cancel',

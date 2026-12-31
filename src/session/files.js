@@ -16,22 +16,22 @@ import { cloud } from '../core/clouds.js';
 import { MAX_FILE_SIZE, createPieceWriter, decryptFile, encryptFile, layout } from '../core/fileformat.js';
 import { canThumbnail, formatBytes, guessType, kindOf } from '../core/filetypes.js';
 import { browserOffline, isFull, isOffline, shortWhy, whyOf } from '../core/failure.js';
-import { downloadsUnderWay, fileUrl, forgetStreams, zipUrl } from '../core/stream.js';
+import { askWorker, downloadsUnderWay, fileUrl, forgetStreams, whenStopped, whyStopped, zipUrl } from '../core/stream.js';
 import { makeThumbnail } from '../core/thumbs.js';
-import { forgetThumbs } from './thumbs.js';
+import { copiesBack, forgetThumbs } from './thumbs.js';
 import { runTask } from '../workers/pool.js';
 import { collectTree, copiesInUse, folderChain, makeFileEntry, makeFolder, uniqueName, uniqueNameWhere, vaultIndex } from '../core/vault.js';
-import { ask, confirmDialog, toast } from './bridge.js';
-import { commit, connected, driveFresh, ensureDrive, listOf, reconnectAfterRefusal, workHere } from './cloud.js';
-import { saysAccessEnded, storagePageFor, tellFailed } from './explain.js';
+import { ask, confirmDialog, dialogs, dismissToast, toast } from './bridge.js';
+import { commit, connected, driveFresh, ensureDrive, reconnectAfterRefusal, workHere } from './cloud.js';
+import { saysAccessEnded, saysMissing, storagePageFor, tellFailed } from './explain.js';
 import { roomFor } from './storage.js';
-import { downloadFile, pickFiles } from './io.js';
+import { downloadFile, eachDropped, namesOf, pickFiles, tellUnread } from './io.js';
 import { pushNav } from './nav.js';
 import { providerName } from './places.js';
 import { pref } from './prefs.js';
 import { DEMO, createStore, pause, state } from './store.js';
 import { dropFromViewer } from './viewer.js';
-import { doing } from './work.js';
+import { doing, workCount } from './work.js';
 import { resetWaiting, tellWaiting, waitForRoom, waitingKind, waitingVaultChanged } from './waiting.js';
 
 const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
@@ -79,13 +79,15 @@ const timeOf = (item) => {
 
 function sortFiles(list, sort) {
   const byName = (a, b) => collator.compare(a.name, b.name);
+  if (sort === 'type') {
+    const kinds = new Map(list.map((f) => [f, kindOf(f)]));
+    return list.sort((a, b) => collator.compare(kinds.get(a), kinds.get(b)) || byName(a, b));
+  }
   const order = {
-    name: byName,
     updated: (a, b) => timeOf(b) - timeOf(a) || byName(a, b),
     size: (a, b) => b.size - a.size || byName(a, b),
-    type: (a, b) => collator.compare(kindOf(a), kindOf(b)) || byName(a, b),
-  }[sort] || byName;
-  return list.sort(order);
+  }[sort];
+  return list.sort(order || byName);
 }
 
 /** The folders and files the Files tab shows: the open folder's, or everything matching a search. */
@@ -202,29 +204,34 @@ export async function sourceUrl(file) {
   return objectUrls.get(file.id);
 }
 
-/** Why the streaming worker couldn't read a file, from its answer `res`. */
-async function readFailure(res) {
-  const { status } = res;
+/** Why the streaming worker couldn't read a file: `why`, with the status it gave. */
+function readFailure(status, why) {
   if (status === 401) return Object.assign(new Error(`${providerName()} access has ended. Reconnect, then try again.`), { status, code: 'expired' });
-  return Object.assign(new Error((await res.text()) || `The file couldn’t be read (${status}).`), { status });
+  return Object.assign(new Error(why || `The file couldn’t be read (${status}).`), { status });
+}
+
+/** A file's bytes, asked of the streaming worker, read to the end. */
+async function readFromWorker(file, init) {
+  const url = fileUrl(file.id);
+  const res = await askWorker(url, { ...init, cache: 'no-store' });
+  if (!res.ok) throw readFailure(res.status, await res.text());
+  try {
+    return await res.arrayBuffer();
+  } catch {
+    // It broke off midway. The browser says no more than that; the worker says why.
+    const stop = await whyStopped(url);
+    throw readFailure(stop?.status || 503, stop?.why || 'The file couldn’t be read to its end. Try again.');
+  }
 }
 
 export async function fetchBytes(file) {
-  if (state.streaming) {
-    const res = await fetch(fileUrl(file.id), { cache: 'no-store' });
-    if (!res.ok) throw await readFailure(res);
-    return res.arrayBuffer();
-  }
+  if (state.streaming) return readFromWorker(file);
   return new Blob(await decryptHere(file)).arrayBuffer();
 }
 
 /** Plaintext bytes [start, end] of a file (to sniff unknown types). */
 export async function fetchRange(file, start, end) {
-  if (state.streaming) {
-    const res = await fetch(fileUrl(file.id), { headers: { Range: `bytes=${start}-${end}` }, cache: 'no-store' });
-    if (!res.ok) throw await readFailure(res);
-    return new Uint8Array(await res.arrayBuffer());
-  }
+  if (state.streaming) return new Uint8Array(await readFromWorker(file, { headers: { Range: `bytes=${start}-${end}` } }));
   return new Uint8Array(await new Blob(await decryptHere(file)).arrayBuffer()).subarray(start, end + 1);
 }
 
@@ -239,8 +246,10 @@ export function noteCopy(file, there) {
   const missing = get().missing;
   if (missing.has(file.blob) !== there) return;
   const next = new Set(missing);
-  if (there) next.delete(file.blob);
-  else next.add(file.blob);
+  if (there) {
+    next.delete(file.blob);
+    copiesBack(new Set([file.blob]));
+  } else next.add(file.blob);
   set({ missing: next });
 }
 
@@ -266,14 +275,18 @@ export async function checkCopies() {
   }
   if (state.backend !== backend) return;
   const checked = new Set(names);
+  copiesBack(new Set([...get().missing].filter((name) => checked.has(name) && !gone.includes(name))));
   set({ missing: new Set([...[...get().missing].filter((name) => !checked.has(name)), ...gone]) });
 }
 
-/** Of `list`, the files whose encrypted copy is missing. Ones found missing before are asked about afresh: they may be back. */
-async function copiesGone(list) {
+/**
+ * Of `list`, the files whose encrypted copy is missing. Asked about afresh when one may have gone
+ * since the vault opened (`fresh`), and when all were missing before: they may be back.
+ */
+async function copiesGone(list, { fresh = list.every((f) => get().missing.has(f.blob)) } = {}) {
   const backend = state.backend;
   if (!backend?.absent) return [];
-  const names = new Set(await backend.absent(list.map((f) => f.blob), { fresh: list.every((f) => get().missing.has(f.blob)) }));
+  const names = new Set(await backend.absent(list.map((f) => f.blob), { fresh }));
   const gone = (f) => names.has(f.blob);
   if (state.backend === backend) for (const f of list) noteCopy(f, !gone(f));
   return list.filter(gone);
@@ -314,11 +327,25 @@ export function releaseUrls() {
 /**
  * Hands a service-worker URL to the browser as a download. Chrome can send <a download> clicks
  * straight to the server, skipping the worker; a navigation in a hidden frame always reaches it.
- * If the worker answers with an error instead of a file, the frame shows its text: pass it on. But
- * when it's that the cloud's access is over, that asks to Reconnect, and the download starts again,
- * at a new address (`address()`: Reconnect clears what the worker was told).
+ * If the worker answers with an error instead of a file, the frame shows its text, and when the
+ * download of `name` breaks off midway the worker says so: pass it on. But when it's that the
+ * cloud's access is over, that asks to Reconnect, and the download starts again, at a new address
+ * (`address()`: Reconnect clears what the worker was told). When an encrypted copy is missing,
+ * `missing()` has its say first: it resolves with true once it has told about it itself.
  */
-function downloadViaWorker(address, again = true) {
+function downloadViaWorker(address, { name, missing, again = true }) {
+  const url = address();
+  const failed = async (why, begun) => {
+    if (again && saysAccessEnded(why)) {
+      return reconnectAfterRefusal()
+        .then(() => downloadViaWorker(address, { name, missing, again: false }))
+        .catch((err) => err?.code !== 'cancelled' && tellFailed(`download “${name}”`, err));
+    }
+    if (saysMissing(why) && (await missing().catch(() => false))) return undefined;
+    const text = why && why.length <= 200 ? why : 'Try again.';
+    return toast(begun ? `The download of “${name}” stopped` : `Couldn’t download “${name}”`, 'error', { detail: text });
+  };
+  whenStopped(url, (why) => failed(why, true));
   const frame = document.createElement('iframe');
   frame.hidden = true;
   frame.title = 'Download';
@@ -333,13 +360,9 @@ function downloadViaWorker(address, again = true) {
     }
     if (!text) return;
     frame.remove();
-    if (again && saysAccessEnded(text)) {
-      reconnectAfterRefusal()
-        .then(() => downloadViaWorker(address, false))
-        .catch((err) => err?.code !== 'cancelled' && toast(err.message, 'error'));
-    } else toast(text.length > 200 ? 'The download failed. Try again.' : text, 'error');
+    failed(text, false);
   });
-  frame.src = address();
+  frame.src = url;
   document.body.append(frame);
   setTimeout(() => frame.remove(), 120_000);
 }
@@ -348,7 +371,7 @@ export async function download(file) {
   if (waitingKind(file.id)) return tellWaiting(file);
   await ensureDrive();
   // The worker streams the decrypted file straight into the browser's download.
-  if (state.streaming) downloadViaWorker(() => fileUrl(file.id, { download: true }));
+  if (state.streaming) downloadViaWorker(() => fileUrl(file.id, { download: true }), { name: file.name, missing: async () => void noteCopy(file, false) });
   // Without it, the file is decrypted here first, counted as a download under way until it's
   // handed to the browser (Auto-lock waits for it; Lock asks first).
   else await doing('download', (moved) => saveHere(file, moved));
@@ -438,8 +461,7 @@ async function lostOf(chosen) {
 /** Whether to download without the `lost` ones: `rest` files are left then. */
 async function goOnWithout(lost, rest) {
   const one = lost.length === 1;
-  const names = lost.slice(0, lost.length > 3 ? 2 : 3).map((f) => `“${f.name}”`);
-  const which = listOf(names.length < lost.length ? [...names, `${lost.length - names.length} more`] : names);
+  const which = namesOf(lost);
   const why = `The encrypted ${one ? 'copy' : 'copies'} of ${which} ${one ? 'isn’t' : 'aren’t'} ${missingFrom()[0]} any more`;
   if (rest) return confirmDialog({ title: `Download without ${one ? which : `${lost.length} files`}?`, message: `${why}, so ${one ? 'it' : 'they'} can’t be downloaded.`, confirmLabel: 'Download the rest' });
   toast(one ? `${which} can’t be downloaded` : 'These files can’t be downloaded', 'error', { detail: `${why}.` });
@@ -464,7 +486,13 @@ export async function downloadZip(folderIds, fileIds) {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const name = single ? `${zipName(single.name)}.zip` : `Secure Box ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.zip`;
-  downloadViaWorker(() => zipUrl({ name, entries }));
+  // One went missing since the vault opened: whether to go on without it is asked then, as above.
+  const missing = async () => {
+    const gone = await copiesGone(list.map((e) => fileById(e.fileId)).filter(Boolean), { fresh: true });
+    if (gone.length) downloadZip(folderIds, fileIds).catch((err) => tellFailed(`make the ZIP “${name}”`, err));
+    return gone.length > 0;
+  };
+  downloadViaWorker(() => zipUrl({ name, entries }), { name, missing });
   const bytes = list.reduce((n, e) => n + e.size, 0);
   toast(`Downloading ${name}: ${list.length} ${list.length === 1 ? 'file' : 'files'}, ${formatBytes(bytes)}`);
   return undefined;
@@ -520,15 +548,16 @@ export async function moveEntries(folderIds, fileIds, target) {
   ({ folders: folderIds, files: fileIds } = left);
   if (!folderIds.length && !fileIds.length) return;
   const blocked = new Set(folderIds.flatMap((id) => collectTree(vault(), id).folderIds));
+  const ids = [...folderIds, ...fileIds];
+  const one = ids.length === 1;
+  const what = one ? `“${(folderById(ids[0]) || fileById(ids[0])).name}”` : `${ids.length} items`;
   if (target === undefined) {
-    const count = folderIds.length + fileIds.length;
-    const only = count === 1 ? (folderById(folderIds[0]) || fileById(fileIds[0])).name : `${count} items`;
-    const choice = await ask('moveTo', { title: `Move “${only}” to…`, exclude: [...blocked], from: get().folder });
+    const choice = await ask('moveTo', { title: `Move ${what} to…`, exclude: [...blocked], from: get().folder });
     if (!choice) return;
     target = choice.folder;
   }
   if (target !== null && blocked.has(target)) return toast('A folder can’t be moved into itself.', 'error');
-  const ids = [...folderIds, ...fileIds];
+  const into = target && folderById(target)?.name;
   setPending(ids, 'moving');
   try {
     await ensureDrive();
@@ -543,18 +572,18 @@ export async function moveEntries(folderIds, fileIds, target) {
     await connected(() => commit({ op: 'batch', changes }));
     clearSelection();
     const gone = changes.filter((c) => !(c.op === 'file-update' ? fileById(c.id) : folderById(c.id))).length;
-    if (target && !folderById(target)) toast(`That folder was deleted on another device or in another window, so they went to ${ROOT_NAME}.`, 'error');
-    else if (gone) toast(`${gone === 1 ? 'One of them was' : `${gone} of them were`} deleted on another device or in another window meanwhile.`, 'error');
+    if (gone) toast(`${one ? `${what} was` : gone === 1 ? 'One of them was' : `${gone} of them were`} deleted on another device or in another window meanwhile.`, 'error');
+    else if (target && !folderById(target)) toast(`${into ? `“${into}”` : 'That folder'} was deleted on another device or in another window, so ${one ? what : `the ${what}`} went to ${ROOT_NAME}.`, 'error');
     else toast(`Moved to ${target ? folderById(target).name : ROOT_NAME}`);
   } catch (err) {
-    const one = ids.length === 1;
-    tellFailed(`move ${one ? `“${(folderById(ids[0]) || fileById(ids[0]))?.name}”` : `${ids.length} items`}`, err, one ? 'it’s where it was' : 'they’re where they were');
+    tellFailed(`move ${what}`, err, one ? 'it’s where it was' : 'they’re where they were');
   } finally {
     setPending(ids, null);
   }
 }
 
-const trashNote = () => (isLocal() ? 'They’re deleted from this device for good.' : `The encrypted copies go to ${cloud(state.provider).yourBin}.`);
+/** Where the encrypted copies of `n` deleted files go, as a sentence after another one ('' for none). */
+const trashNote = (n) => (n ? ` The encrypted ${n === 1 ? 'copy goes' : 'copies go'} to ${cloud(state.provider).yourBin}.` : '');
 
 export async function deleteEntries(folderIds, fileIds) {
   const going = settled(folderIds, fileIds);
@@ -562,19 +591,24 @@ export async function deleteEntries(folderIds, fileIds) {
   ({ folders: folderIds, files: fileIds } = going);
   const trees = folderIds.map((id) => collectTree(vault(), id));
   const allFolders = [...new Set(trees.flatMap((t) => t.folderIds))];
-  const allFiles = [...new Map([...trees.flatMap((t) => t.files), ...fileIds.map(fileById).filter(Boolean)].map((f) => [f.id, f])).values()];
-  const label = folderIds.length + fileIds.length === 1 ? `“${(folderById(folderIds[0]) || fileById(fileIds[0])).name}”` : `${folderIds.length + fileIds.length} items`;
+  const chosen = fileIds.map(fileById).filter(Boolean);
+  const allFiles = [...new Map([...trees.flatMap((t) => t.files), ...chosen].map((f) => [f.id, f])).values()];
+  const several = folderIds.length + fileIds.length > 1;
+  const label = several ? `${folderIds.length + fileIds.length} items` : `“${(folderById(folderIds[0]) || fileById(fileIds[0])).name}”`;
   // Files whose encrypted copy is missing just come off the vault's list: there's nothing else to delete.
   const gone = !folderIds.length && allFiles.length > 0 && allFiles.every((f) => get().missing.has(f.blob));
   const one = allFiles.length === 1;
-  const inside = folderIds.length && allFiles.length ? ` and the ${allFiles.length} ${allFiles.length === 1 ? 'file' : 'files'} inside` : '';
+  // What goes besides what was chosen: the files in the folders.
+  const within = allFiles.length - chosen.length;
+  const where = several ? `in the ${folderIds.length === 1 ? 'folder' : `${folderIds.length} folders`}` : 'inside';
+  const what = `${several ? 'them' : label}${within ? ` and the ${within === 1 ? 'file' : `${within} files`} ${where}` : ''}`;
   const ok = await confirmDialog({
     title: gone ? `Remove ${label} from your vault?` : `Delete ${label}?`,
     message: gone
       ? `${one ? 'Its encrypted copy is' : 'Their encrypted copies are'} missing, so ${one ? 'it' : 'they'} can’t be opened. This takes ${one ? 'it' : 'them'} off your vault${isLocal() ? '' : ' on every device'}. It can’t be undone.`
       : isLocal()
-        ? `This deletes ${label}${inside} from the vault on this device. It can’t be undone.`
-        : `This removes ${label}${inside} from Secure Box on every device. ${trashNote()}`,
+        ? `This deletes ${what} from the vault on this device. It can’t be undone.`
+        : `This removes ${what} from Secure Box on every device.${trashNote(allFiles.length)}`,
     confirmLabel: gone ? 'Remove' : 'Delete',
     danger: true,
   });
@@ -584,7 +618,7 @@ export async function deleteEntries(folderIds, fileIds) {
   const ids = [...folderIds, ...fileIds];
   setPending(ids, 'deleting');
   const copies = allFiles.map((f) => f.blob);
-  const deletedWords = gone ? 'Removed from your vault' : allFiles.length + allFolders.length === 1 ? 'Deleted' : `Deleted ${allFiles.length + allFolders.length} items`;
+  const deletedWords = gone ? 'Removed from your vault' : several ? `Deleted ${label}` : 'Deleted';
   try {
     // Out of the vault first, with a note of the encrypted copies still to delete: if deleting
     // them fails now, a later sync finishes the job.
@@ -607,26 +641,54 @@ export async function deleteEntries(folderIds, fileIds) {
   clearSelection();
   toast(deletedWords);
   const left = await deleteCopies(copies);
-  if (left.length) toast(`Deleted from Secure Box. ${left.length === 1 ? 'Its encrypted copy' : `${left.length} encrypted copies`} couldn’t be removed yet: Secure Box tries again on the next sync.`, 'error');
+  if (left.length) toast(`Deleted from Secure Box. ${copies.length === 1 ? 'Its encrypted copy' : left.length === 1 ? 'One encrypted copy' : `${left.length} encrypted copies`} couldn’t be removed yet: Secure Box tries again on the next sync.`, 'error');
 }
 
+// Deleting thousands of copies takes a cloud minutes: what went is noted in the vault this often,
+// so that the next time it's opened goes on from there.
+const NOTE_EVERY = 60_000;
+const beingDeleted = new Set(); // their names while that goes on: none is asked for twice (retryTrash, after a sync)
+
 /** Deletes encrypted copies, by name; returns the ones that couldn't be deleted (they stay on the vault's list). */
-async function deleteCopies(names) {
+async function deleteCopies(all) {
+  const names = all.filter((name) => !beingDeleted.has(name));
   if (!names.length) return [];
   const backend = state.backend;
   // A copy a file uses again (restored from a backup, or brought back by a change from another
   // device) is never deleted: it just comes off the list.
   const inUse = copiesInUse(vault());
-  const done = names.filter((name) => inUse.has(name));
-  // As many at a time as uploads (thousands of files deleted at once don't take hours).
-  const left = await trashCopies(
-    backend,
-    names.filter((n) => !inUse.has(n)),
-    { parallel: parallel(), onTrashed: (name) => done.push(name) },
-  );
-  for (const { name, err } of left) console.warn('Delete: the encrypted copy stayed', name, err);
-  if (done.length && state.backend === backend) await commit({ op: 'trash-done', names: done }).catch((err) => console.warn('Trash list:', err));
-  return left.map(({ name }) => name);
+  let done = names.filter((name) => inUse.has(name));
+  let noted = performance.now();
+  const note = async () => {
+    if (!done.length || state.backend !== backend) return;
+    const gone = done;
+    done = [];
+    noted = performance.now();
+    await commit({ op: 'trash-done', names: gone }).catch((err) => {
+      done.push(...gone);
+      console.warn('Trash list:', err);
+    });
+  };
+  for (const name of names) beingDeleted.add(name);
+  try {
+    // As many at a time as uploads (thousands of files deleted at once don't take hours).
+    const left = await trashCopies(
+      backend,
+      names.filter((n) => !inUse.has(n)),
+      {
+        parallel: parallel(),
+        onTrashed: (name) => {
+          done.push(name);
+          if (performance.now() - noted > NOTE_EVERY) note();
+        },
+      },
+    );
+    for (const { name, err } of left) console.warn('Delete: the encrypted copy stayed', name, err);
+    await note();
+    return left.map(({ name }) => name);
+  } finally {
+    for (const name of names) beingDeleted.delete(name);
+  }
 }
 
 let retrying = false;
@@ -674,7 +736,7 @@ async function saveText(base, bytes, asNew) {
   const backend = state.backend;
   const blob = crypto.randomUUID(); // the new copy's name, recorded in the vault (vault.js, cleanFile)
   const send = await backend.openUpload({ name: blob, size: plan.total });
-  const writer = createPieceWriter({ total: plan.total, send, pieceSize: send.pieceSize });
+  const writer = createPieceWriter({ total: plan.total, send });
   let meta;
   try {
     meta = await encryptFile({ file, fileId: id, thumbnail: null, write: (piece) => writer.write(piece) });
@@ -717,6 +779,8 @@ let placing = 0; // uploads sent in full, which Dropbox still has to put in thei
 let reading = 0; // dropped folders still being read: their files are queued as they're found
 let drops = 0; // bumped by Stop all: a dropped folder still being read stops there
 let stoppedFor = ''; // the storage is full: nothing else starts until you retry
+let stoppedNote = 0; // the message that says so, which goes when you do
+let clearing = 0; // the clock that takes the upload box away once everything in it is done
 const parallel = () => (state.backend?.kind === 'local' ? 2 : 3);
 
 // What's waiting to start, oldest first, taken from the front, so starting the next of thousands
@@ -733,6 +797,8 @@ function nextWaiting() {
   head = 0;
   return null;
 }
+/** Whether more uploads are about to be sent (backend.js, openUpload). */
+const moreComing = () => running > 0 || head < waiting.length;
 
 // What the tray shows: a row for each upload, made again only when that upload changed, and the
 // totals, at most every 150 ms however many files are going.
@@ -774,6 +840,12 @@ const snapSoon = () => {
   snapTimer ||= setTimeout(snapshot, 150);
 };
 
+/** Whether files just chosen go into the vault: they fit, or are tried anyway (storage.js), and weren't stopped meanwhile. */
+async function fits(chosen) {
+  const drop = drops;
+  return (await roomFor(chosen)) && drop === drops;
+}
+
 /** Opens the browser's file picker and uploads what's chosen into the open folder. */
 export async function upload({ directory = false } = {}) {
   if (!driveFresh(10 * 60_000)) {
@@ -782,7 +854,7 @@ export async function upload({ directory = false } = {}) {
   }
   const target = get().folder;
   const picked = await pickFiles({ folder: directory });
-  if (!(await roomFor(picked))) return undefined;
+  if (!(await fits(picked))) return undefined;
   enqueue(picked.map((file) => ({ file, path: directory ? file.webkitRelativePath.split('/').slice(0, -1) : [] })), target);
   return undefined;
 }
@@ -797,7 +869,7 @@ export async function uploadFromDrop(dataTransfer, target = get().folder) {
   const entries = [...dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
   const plain = [...dataTransfer.files];
   // Files only (not folders, read as they upload): their sizes are known, so the space is checked first.
-  if ((!entries.length || entries.every((entry) => entry.isFile)) && !(await roomFor(plain))) return;
+  if ((!entries.length || entries.every((entry) => entry.isFile)) && !(await fits(plain))) return;
   if (!entries.length) {
     enqueue(plain.map((file) => ({ file, path: [] })), target);
     return;
@@ -814,28 +886,18 @@ export async function uploadFromDrop(dataTransfer, target = get().folder) {
     found = [];
     sentAt = performance.now();
   };
-  const walk = async (entry, path) => {
-    if (drop !== drops) throw new DOMException('Stopped.', 'AbortError');
-    if (entry.isFile) {
-      found.push({ file: await new Promise((res, rej) => entry.file(res, rej)), path });
-      if (found.length >= 200 || performance.now() - sentAt > 250) send();
-    } else if (entry.isDirectory) {
-      const reader = entry.createReader();
-      for (;;) {
-        const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
-        if (!batch.length) break;
-        for (const child of batch) await walk(child, [...path, entry.name]);
-      }
-    }
+  const each = (file, path) => {
+    found.push({ file, path });
+    if (found.length >= 200 || performance.now() - sentAt > 250) send();
   };
-  (async () => {
-    for (const entry of entries) await walk(entry, []);
-  })()
-    .catch((err) => {
-      if (err?.name !== 'AbortError') toast(err.message, 'error');
+  eachDropped(entries, each, () => drop !== drops)
+    .then((unread) => {
+      send();
+      if (drop !== drops) return; // stopped meanwhile: nothing more to say
+      if (unread.length) tellUnread(unread);
+      else if (!more) toast(entries.length === 1 ? `“${entries[0].name}” is empty: there’s nothing to upload.` : 'These folders are empty: there’s nothing to upload.');
     })
     .finally(() => {
-      send();
       reading--;
       snapSoon();
       pump(); // nothing more is coming from this drop
@@ -849,7 +911,7 @@ export async function uploadFromDrop(dataTransfer, target = get().folder) {
  */
 export function enqueue(items, target = get().folder, { more = false } = {}) {
   if (!items.length) return Promise.resolve([]);
-  if (!more) stoppedFor = '';
+  if (!more) startAgain();
   const added = items.map(({ file, path, after }) => {
     const task = { id: crypto.randomUUID(), file, path, target, after, backend: state.backend, local: state.backend?.kind === 'local', progress: 0, status: 'queued', error: '', abort: new AbortController() };
     task.finished = new Promise((resolve) => {
@@ -889,8 +951,10 @@ function pump() {
     run(task);
   }
   if (!reading && !tasks.some((t) => ACTIVE.has(t.status))) {
-    pathJobs.clear();
-    if (tasks.length && tasks.every((t) => t.status === 'done')) setTimeout(clearFinished, 4000);
+    newFolders.clear();
+    newPaths.clear();
+    clearTimeout(clearing);
+    if (tasks.length && tasks.every((t) => t.status === 'done')) clearing = setTimeout(clearFinished, 4000);
   }
 }
 
@@ -1014,44 +1078,74 @@ function stopQueue(err) {
   }
   const page = storagePageFor(err);
   const rest = stopped ? ` The ${stopped === 1 ? 'upload' : `${stopped} uploads`} still waiting ${stopped === 1 ? 'was' : 'were'} stopped too.` : '';
-  if (err?.code === 'folder-limit') toast('Couldn’t upload', 'error', { detail: `Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items.${rest}` });
-  else if (err?.code === 'upload-limit') toast('Couldn’t upload', 'error', { detail: `${whyOf(err)}.${rest} Retry once Dropbox allows uploads again.` });
-  else toast('Couldn’t upload', 'error', { detail: `${whyOf(err)}.${rest} Free up space, then retry them.`, ...(page ? { button: 'Manage storage', href: page } : {}) });
+  const several = tasks.filter((t) => t.status === 'error' || ACTIVE.has(t.status)).length > 1;
+  const say = (detail, more = {}) => toast('Couldn’t upload', 'error', { detail, ...more });
+  if (err?.code === 'folder-limit') stoppedNote = say(`Your vault’s folder in Google Drive has reached Google’s limit of 500,000 items.${rest}`);
+  else if (err?.code === 'upload-limit') stoppedNote = say(`${whyOf(err)}.${rest} Retry once Dropbox allows uploads again.`);
+  else stoppedNote = say(`${whyOf(err)}.${rest} Free up space, then retry ${several ? 'them' : 'it'}.`, page ? { button: 'Manage storage', href: page } : {});
 }
 
-// Folders made for dropped folders, shared by uploads running at the same time so they don't
-// each make their own copy of the same folder.
-const pathJobs = new Map();
+/** You retry, or upload something else: the queue goes again, and what had stopped it isn't said any more. */
+function startAgain() {
+  stoppedFor = '';
+  if (stoppedNote) dismissToast(stoppedNote);
+  stoppedNote = 0;
+}
 
-async function ensurePath(target, path) {
+// The folders of dropped folders that the vault doesn't have yet, shared by the files going into
+// them. Each goes into the vault together with the first file saved in it (saveBatch), not in a
+// save of its own, so a cancelled upload leaves no empty folders behind either.
+const newFolders = new Map(); // the id it was given -> { folder, saved }
+const newPaths = new Map(); // where it was dropped, and its path there -> the same
+
+const nameIs = (name) => {
+  const lower = name.toLowerCase();
+  return (folder) => folder.name.toLowerCase() === lower;
+};
+const folderNamed = (parent, name) => index().foldersIn(parent).find(nameIs(name));
+
+/** The id of the folder a file goes to: `path` in `target`. */
+function folderAt(target, path) {
   // The folder it was going into was deleted meanwhile: All files instead.
   let parent = target && folderById(target) ? target : null;
+  let key = parent || '';
   for (const name of path) {
-    const existing = index().foldersIn(parent).find((f) => f.name.toLowerCase() === name.toLowerCase());
-    if (existing) {
-      parent = existing.id;
-      continue;
+    key += `/${name.toLowerCase()}`;
+    const folder = makeFolder({ name, parent });
+    const there = folderNamed(parent, folder.name) || newPaths.get(key)?.folder;
+    if (!there) {
+      const plan = { folder, saved: false };
+      newFolders.set(folder.id, plan);
+      newPaths.set(key, plan);
     }
-    const key = `${parent}/${name.toLowerCase()}`;
-    if (!pathJobs.has(key)) {
-      const folder = makeFolder({ name, parent });
-      pathJobs.set(key, commit({ op: 'folder-put', folder }).then(() => folder.id));
-    }
-    try {
-      parent = await pathJobs.get(key);
-    } catch (err) {
-      pathJobs.delete(key);
-      throw err;
-    }
+    parent = (there || folder).id;
   }
   return parent;
+}
+
+/**
+ * For files about to be saved in folder `id`: puts the new folders that takes into `making`
+ * (id -> { folder, saved }), the outer ones first. Returns the folder's id: another one's, when
+ * one of that name was made there meanwhile. One deleted since it was saved isn't made again.
+ */
+function foldersFor(id, making) {
+  const plan = newFolders.get(id);
+  if (!plan || plan.saved || making.has(plan.folder.id)) return plan ? plan.folder.id : id;
+  const parent = plan.folder.parent && foldersFor(plan.folder.parent, making);
+  if (parent && !folderById(parent) && !making.has(parent)) return parent; // deleted, with all that was in it
+  const there = folderNamed(parent, plan.folder.name);
+  const twin = there || [...making.values()].map(({ folder }) => folder).filter((f) => f.parent === parent).find(nameIs(plan.folder.name));
+  plan.folder = twin || { ...plan.folder, parent };
+  plan.saved = Boolean(there);
+  if (!twin) making.set(plan.folder.id, plan);
+  return plan.folder.id;
 }
 
 /** Encrypts and stores one file's copy (`onSent`: backend.js); resolves with its vault entry (not saved to the vault yet). */
 async function uploadOne(task, onSent) {
   const { file } = task;
   if (file.size > MAX_FILE_SIZE) throw new Error(`Files up to ${formatBytes(MAX_FILE_SIZE)} are supported.`);
-  const folder = await ensurePath(task.target, task.path);
+  const folder = folderAt(task.target, task.path);
   const id = crypto.randomUUID();
   const type = guessType(file.name, file.type);
   // Photos' thumbnails are made in a worker; a video's needs the page (a <video> element).
@@ -1072,11 +1166,10 @@ async function uploadOne(task, onSent) {
     Object.assign(task, waits ? { status: 'paused', pausedFor: waits === 'signin' ? 'signin' : 'offline', live: true } : { status: 'uploading', pausedFor: '', live: false });
     snapSoon();
   };
-  const send = await backend.openUpload({ name: id, size: plan.total, signal: task.abort.signal, onWait, onSent });
+  const send = await backend.openUpload({ name: id, size: plan.total, signal: task.abort.signal, onWait, onSent, coming: moreComing });
   const writer = createPieceWriter({
     total: plan.total,
     send,
-    pieceSize: send.pieceSize, // OneDrive wants multiples of 320 KiB
     onProgress: (p) => {
       task.progress = p;
       snapSoon();
@@ -1101,7 +1194,7 @@ let saving = null; // the save under way
 
 function saveEntry(entry, backend) {
   return new Promise((resolve, reject) => {
-    batch.push({ entry, backend, resolve, reject });
+    batch.push({ entry, backend, resolve, reject, at: Date.now() });
     saveSoon();
   });
 }
@@ -1109,7 +1202,8 @@ function saveEntry(entry, backend) {
 /** Saves what's waiting: now if nothing else is uploading, else within a second, to take in more. */
 function saveSoon() {
   if (saving || !batch.length) return; // the next save goes once this one is done
-  if (!(running + placing) || batch.length >= 1000) flush();
+  // (Behind another tab, a browser holds timers back, up to a minute: a file that comes later than that does it.)
+  if (!(running + placing) || batch.length >= 1000 || Date.now() - batch[0].at >= 1000) flush();
   else batchTimer ||= setTimeout(flush, 1000);
 }
 
@@ -1118,18 +1212,19 @@ function flush() {
   clearTimeout(batchTimer);
   batchTimer = 0;
   if (saving || !batch.length) return saving || Promise.resolve();
-  const items = batch;
-  batch = [];
-  saving = saveBatch(items)
-    .catch((err) => {
+  saving = (async () => {
+    await batch[0].backend.changesMade?.(); // the uploads Dropbox puts in their place before this save go with it
+    const items = batch;
+    batch = [];
+    await saveBatch(items).catch((err) => {
       // Something unexpected: none of them is left waiting for ever.
       console.warn('Saving uploads:', err);
       for (const { reject } of items) reject(err);
-    })
-    .finally(() => {
-      saving = null;
-      saveSoon();
     });
+  })().finally(() => {
+    saving = null;
+    saveSoon();
+  });
   return saving;
 }
 
@@ -1144,17 +1239,24 @@ async function saveBatch(items) {
   if (!items.length) return;
   const { filesIn } = index();
   const names = new Map(); // folder -> { taken, counters }: the names there, as each file takes one
+  const making = new Map(); // folders that aren't in the vault yet
   const changes = items.map(({ entry }) => {
-    let here = names.get(entry.folder);
-    if (!here) names.set(entry.folder, (here = { taken: new Set(filesIn(entry.folder).map((f) => f.name.toLowerCase())), counters: new Map() }));
+    const folder = foldersFor(entry.folder, making);
+    let here = names.get(folder);
+    if (!here) names.set(folder, (here = { taken: new Set(filesIn(folder).map((f) => f.name.toLowerCase())), counters: new Map() }));
     const name = uniqueNameWhere(entry.name, (lower) => here.taken.has(lower), { counters: here.counters });
     here.taken.add(name.toLowerCase());
-    return { op: 'file-put', file: { ...entry, name } };
+    return { op: 'file-put', file: { ...entry, name, folder } };
   });
+  const noteFolders = () => {
+    for (const [id, plan] of making) if (folderById(id)) plan.saved = true;
+  };
   try {
     // A passing failure is tried again for about a minute (commit).
-    await commit({ op: 'batch', changes });
+    await commit({ op: 'batch', changes: [...[...making.values()].map(({ folder }) => ({ op: 'folder-put', folder })), ...changes] });
+    noteFolders();
   } catch (err) {
+    noteFolders();
     // When the answer to an earlier try was lost, that one may have gone through: those are saved.
     const inVault = copiesInUse(vault());
     const saved = items.filter(({ entry }) => inVault.has(entry.blob));
@@ -1195,7 +1297,7 @@ export function retryTask(id) {
   const task = tasks.find((t) => t.id === id);
   if (!task) return;
   requeue(task);
-  stoppedFor = '';
+  startAgain();
   snapshot();
   pump();
 }
@@ -1203,7 +1305,7 @@ export function retryTask(id) {
 /** The tray's Retry all: every upload that failed goes again. */
 export function retryFailed() {
   for (const task of tasks) if (task.status === 'error') requeue(task);
-  stoppedFor = '';
+  startAgain();
   snapshot();
   pump();
 }
@@ -1282,18 +1384,21 @@ export async function stopAll() {
   await Promise.all(live.map((t) => t.finished));
 }
 
-const unfinished = () => reading > 0 || tasks.some((t) => ACTIVE.has(t.status));
+/** Files are on their way into the queue: a dropped folder is being read, or the cloud is asked whether they fit. */
+const adding = () => reading > 0 || workCount('add') > 0;
+const unfinished = () => adding() || tasks.some((t) => ACTIVE.has(t.status));
 
 // Leaving the page while anything a lock would stop is under way (cloud.js workHere: uploads,
 // downloads, a move, Encrypt & decrypt, an item being saved...), or with something unsaved (a
 // text file's changes, an item that wasn't saved), asks first: a download needs a Secure Box
 // window for its keys (and, from a vault on this device, for its bytes), so closing the last one
 // stops it. A lock never asks: it must always go through, and the lock button has asked already
-// when it should.
+// when it should. An Emergency Kit that's on screen to be saved is shown only this once: asked too.
 window.addEventListener('beforeunload', (event) => {
+  if (state.gate.panel === 'kit' || dialogs.get().some((d) => d.kind === 'kit')) event.preventDefault();
   if (!state.unlocked) return;
   const work = workHere();
-  if (unfinished() || downloadsUnderWay() > 0 || work.downloads || work.tasks.length || work.unsaved.length || work.unsavedNew.length) event.preventDefault();
+  if (unfinished() || downloadsUnderWay() > 0 || work.downloads || work.tasks.length || work.tasksPaused.length || work.unsaved.length || work.unsavedNew.length) event.preventDefault();
 });
 
 // ===========================================================================
@@ -1302,6 +1407,7 @@ window.addEventListener('beforeunload', (event) => {
 export const files = {
   store,
   busy: () => tasks.some((t) => RUNNING.has(t.status)),
+  adding,
   unfinished,
   unfinishedCount: () => tasks.filter((t) => ACTIVE.has(t.status)).length,
   /** Uploads under way, the ones waiting their turn included. */
@@ -1314,6 +1420,10 @@ export const files = {
     for (let i = 0; i < 3 && (saving || batch.length); i++) await (saving || flush());
   },
   checkCopies,
+  /** After a sync: files marked missing are looked for again, as their copies may have been put back since. */
+  checkMissing() {
+    if (get().missing.size) checkCopies();
+  },
   /** Another vault opened: start at the top, nothing chosen. */
   reset() {
     set({ folder: null, query: '', selected: new Set(), anchor: null, pending: new Map(), missing: new Set() });

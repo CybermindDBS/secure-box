@@ -79,6 +79,7 @@ export function TextEditor({ file, deleted }) {
         value={text}
         readOnly={saving}
         spellCheck={false}
+        autoComplete="off"
         autoCorrect="off"
         autoCapitalize="off"
         onChange={(e) => setText(e.target.value)}

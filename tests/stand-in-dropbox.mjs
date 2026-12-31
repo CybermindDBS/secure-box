@@ -34,6 +34,7 @@ export class StandInDropbox {
     this.folders = new Map(); // lower-case path -> path
     this.history = new Map(); // lower-case path -> versions, newest first
     this.sessions = new Map(); // upload sessions: id -> { pieces, size, closed }
+    this.links = new Map(); // temporary links: address -> lower-case path
     this.jobs = new Map(); // delete_batch jobs: id -> { polls, answer }
     this.calls = []; // every request: { route, arg, size (of the bytes sent), range }
     this.trouble = []; // what goes wrong next (see `next`)
@@ -156,9 +157,11 @@ export class StandInDropbox {
     const headers = new Headers(given);
     const content = hostname === 'content.dropboxapi.com';
     if (pathname === '/oauth2/token' && hostname === 'api.dropboxapi.com') return this.token(new URLSearchParams(String(body)));
+    if (hostname.endsWith('.dl.dropboxusercontent.com')) return this.linked(pathname, headers);
     if (!content && hostname !== 'api.dropboxapi.com') throw new Error(`Not Dropbox: ${url}`);
     const route = pathname.replace(/^\/2\//, '');
-    const sent = body === null || body === undefined ? null : typeof body === 'string' ? new TextEncoder().encode(body) : new Uint8Array(body.buffer ? body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength) : body);
+    const whole = body instanceof Blob ? await body.arrayBuffer() : body;
+    const sent = whole === null || whole === undefined ? null : typeof whole === 'string' ? new TextEncoder().encode(whole) : new Uint8Array(whole.buffer ? whole.buffer.slice(whole.byteOffset, whole.byteOffset + whole.byteLength) : whole);
     const refuse = (why) => ({ status: 400, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, body: `Error in call to API function "${route}": ${why}` });
 
     let arg;
@@ -204,6 +207,17 @@ export class StandInDropbox {
     } finally {
       this.changing -= changes ? 1 : 0;
     }
+  }
+
+  /** A temporary link's file, or the part of it asked for: no token needed, until the link runs out (410). */
+  linked(link, headers) {
+    const file = this.files.get(this.links.get(link));
+    if (!file) return { status: 410, headers: { 'Content-Type': 'text/plain' }, body: 'Gone' };
+    const [, from, to] = /^bytes=(\d+)-(\d*)$/.exec(headers.get('Range') || '') || [];
+    if (from === undefined) return { status: 200, headers: {}, body: file.bytes };
+    if (Number(from) >= file.bytes.length) return { status: 416, headers: { 'Content-Range': `bytes */${file.bytes.length}` }, body: '' };
+    const end = to ? Math.min(Number(to), file.bytes.length - 1) : file.bytes.length - 1;
+    return { status: 206, headers: { 'Content-Range': `bytes ${from}-${end}/${file.bytes.length}` }, body: file.bytes.slice(Number(from), end + 1) };
   }
 
   answer({ status = 200, error, body, headers = {}, bytes, retryAfter }) {
@@ -293,6 +307,7 @@ const ROUTES = {
     const result = { 'Dropbox-API-Result': inHeader(this.meta(file)) };
     const [, from, to] = /^bytes=(\d+)-(\d+)$/.exec(headers.get('Range') || '') || [];
     if (from === undefined) return { bytes: file.bytes, headers: result };
+    if (Number(from) >= file.bytes.length) return { status: 416, bytes: new Uint8Array(0), headers: { 'Content-Range': `bytes */${file.bytes.length}` } };
     const end = Math.min(Number(to), file.bytes.length - 1);
     return { status: 206, bytes: file.bytes.slice(Number(from), end + 1), headers: { ...result, 'Content-Range': `bytes ${from}-${end}/${file.bytes.length}` } };
   },
@@ -307,14 +322,34 @@ const ROUTES = {
     return { body: { session_id: id } };
   },
   'files/upload_session/append_v2'({ cursor, close = false }, body) {
-    const session = this.sessions.get(cursor.session_id);
-    if (!session) return { error: NOT_FOUND };
-    if (session.closed) return { error: { '.tag': 'closed' } };
-    if (session.size !== cursor.offset) return { error: { '.tag': 'incorrect_offset', correct_offset: session.size } };
-    session.pieces.push(body);
-    session.size += body.length;
-    session.closed = close;
-    return { body: null };
+    const error = this.append(cursor, close, body);
+    return error ? { error } : { body: null };
+  },
+  'files/upload_session/start_batch'({ num_sessions: count }) {
+    if (!(count >= 1 && count <= 1000)) throw new Error('Between 1 and 1000 sessions.');
+    const ids = Array.from({ length: count }, () => `session${++this.made}`);
+    for (const id of ids) this.sessions.set(id, { pieces: [], size: 0, closed: false });
+    return { body: { session_ids: ids } };
+  },
+  'files/upload_session/append_batch'({ entries }, body) {
+    if (entries.length > 500) throw new Error('At most 500 at once.');
+    if (body.length !== entries.reduce((n, e) => n + e.length, 0)) return { error: { '.tag': 'length_mismatch' } };
+    let at = 0;
+    return {
+      body: {
+        entries: entries.map(({ cursor, length, close }) => {
+          const failure = this.append(cursor, close, body.slice(at, (at += length)));
+          return failure ? { '.tag': 'failure', failure } : { '.tag': 'success' };
+        }),
+      },
+    };
+  },
+  'files/get_temporary_link'({ path }) {
+    const file = this.files.get(path.toLowerCase());
+    if (!file) return { error: { '.tag': 'path', path: NOT_FOUND } };
+    const link = `/cd/0/get/${++this.made}/file`;
+    this.links.set(link, path.toLowerCase());
+    return { body: { metadata: this.meta(file), link: `https://uc123.dl.dropboxusercontent.com${link}` } };
   },
   'files/upload_session/finish_batch_v2'({ entries }) {
     if (entries.length > 1000) throw new Error('At most 1000 at once.');
@@ -357,12 +392,26 @@ const ROUTES = {
     if (!this.polls) return { body: answer };
     const id = `job${++this.made}`;
     this.jobs.set(id, { polls: this.polls, answer });
+    this.changing++; // the account takes no other change until the job is done
     return { body: { '.tag': 'async_job_id', async_job_id: id } };
   },
   'files/delete_batch/check'({ async_job_id: id }) {
     const job = this.jobs.get(id);
-    return { body: --job.polls > 0 ? { '.tag': 'in_progress' } : job.answer };
+    if (--job.polls === 0) this.changing--;
+    return { body: job.polls > 0 ? { '.tag': 'in_progress' } : job.answer };
   },
+};
+
+/** Adds bytes to an upload session, or says why not. */
+StandInDropbox.prototype.append = function append(cursor, close, bytes) {
+  const session = this.sessions.get(cursor.session_id);
+  if (!session) return NOT_FOUND;
+  if (session.closed) return { '.tag': 'closed' };
+  if (session.size !== cursor.offset) return { '.tag': 'incorrect_offset', correct_offset: session.size };
+  session.pieces.push(bytes);
+  session.size += bytes.length;
+  session.closed = close;
+  return null;
 };
 
 /** One page of `entries`, with a cursor to the rest. */

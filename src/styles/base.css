@@ -2743,6 +2743,9 @@ a.menu-item {
   border: 0;
   background: #fff;
 }
+.viewer-pdf.is-waiting {
+  opacity: 0;
+}
 
 .viewer-doc {
   padding: 28px 72px 48px;
@@ -3764,18 +3767,17 @@ a.menu-item {
   flex: 1 1 220px;
 }
 
-.local-strays > .icon,
-.local-one-device .icon {
+.local-strays > .icon {
   color: #d97706;
 }
 
-/* Said once: the icon keeps to the first line of the words, however many there are. */
-.local-one-device > span {
+/* Said once, quietly: the icon keeps to the first line of the words, however many there are. */
+.local-sync-note > span {
   position: relative;
   padding-left: 26px;
 }
 
-.local-one-device .icon {
+.local-sync-note .icon {
   position: absolute;
   top: 0.1em;
   left: 0;
@@ -3832,6 +3834,10 @@ a.menu-item {
   font-size: 13.5px;
   line-height: 1.6;
   text-align: left;
+}
+
+.local-steps + .btn-stack {
+  margin-top: 16px;
 }
 
 .local-where-choice {
@@ -4377,15 +4383,6 @@ a.menu-item {
 
   .local-status {
     margin: 0 8px 6px;
-  }
-
-  /* The buttons go under the words. */
-  .local-one-device > span {
-    flex-basis: 100%;
-  }
-
-  .local-one-device > span + .btn {
-    margin-left: 26px;
   }
 
   .local-setup {

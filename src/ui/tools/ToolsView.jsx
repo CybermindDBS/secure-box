@@ -6,6 +6,7 @@ import { copyAndTell, pickFile, pickFiles } from '../../session/io.js';
 import { vaultLabel } from '../../session/places.js';
 import { pref } from '../../session/prefs.js';
 import {
+  addDropped,
   addFiles,
   addFolder,
   boxStatus,
@@ -42,43 +43,6 @@ import { run } from '../run.js';
 // ---------------------------------------------------------------------------
 // Choosing files and folders (a picker, or a drop)
 // ---------------------------------------------------------------------------
-/** Reads a drop: files as they are, each dropped folder as one folder (with its files' paths). */
-async function readDrop(dataTransfer) {
-  const entries = [...dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
-  if (!entries.length) return { files: [...dataTransfer.files], folders: [] };
-  const fileOf = (entry) => new Promise((resolve, reject) => entry.file(resolve, reject));
-  const files = [];
-  const folders = [];
-  for (const entry of entries) {
-    if (entry.isFile) files.push(await fileOf(entry));
-    else if (entry.isDirectory) {
-      const found = [];
-      const walk = async (dir, path) => {
-        const reader = dir.createReader();
-        for (;;) {
-          const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
-          if (!batch.length) break;
-          for (const child of batch) {
-            if (child.isFile) found.push({ file: await fileOf(child), path: `${path}/${child.name}` });
-            else if (child.isDirectory) await walk(child, `${path}/${child.name}`);
-          }
-        }
-      };
-      await walk(entry, entry.name);
-      folders.push({ name: entry.name, files: found.map((f) => f.file), paths: found.map((f) => f.path) });
-    }
-  }
-  return { files, folders };
-}
-
-async function take({ files, folders }) {
-  for (const folder of folders) {
-    if (folder.files.length) addFolder(folder.name, folder.files, folder.paths);
-    else toast(`“${folder.name}” is empty.`);
-  }
-  if (files.length) await addFiles(files);
-}
-
 /** Every chosen folder's files come with paths relative to its parent ("Photos/2024/a.jpg"). */
 async function chooseFolder() {
   const files = await pickFiles({ folder: true });
@@ -106,7 +70,7 @@ function DropZone({ compact }) {
         if (busy || ![...event.dataTransfer.types].includes('Files')) return;
         event.preventDefault();
         setOver(false);
-        run(async () => take(await readDrop(event.dataTransfer)));
+        run(() => addDropped(event.dataTransfer));
       }}
     >
       <span className="drop-zone-icon" aria-hidden="true">
@@ -414,6 +378,7 @@ function FileTool() {
                   ? `Send the password separately from the files${done.account ? '. Your master password opens them too' : ''}.`
                   : 'Your master password opens them, on any device with your vault.'
                 : 'The originals stay as they are.'}
+              {done.names}
             </small>
           </div>
           <button type="button" className="icon-btn icon-btn-sm" aria-label="Dismiss" onClick={dismissDone}>
@@ -571,7 +536,7 @@ function TextTool() {
               </button>
             </div>
           </header>
-          <textarea className={`input textarea text-area${secret ? '' : ' mono'}`} rows={secret ? 6 : 8} readOnly spellCheck={false} aria-label="Result" value={out} />
+          <textarea className={`input textarea text-area${secret ? '' : ' mono'}`} rows={secret ? 6 : 8} readOnly spellCheck={false} autoComplete="off" aria-label="Result" value={out} />
           <p className="tool-note">
             {secret ? 'Once 30 seconds have passed, copies are cleared from the clipboard at your next click or tap, or right away where your browser allows it.' : shared ? 'Send the password separately from the message.' : 'Your master password opens it, on any device with your vault.'}
           </p>

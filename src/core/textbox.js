@@ -115,14 +115,15 @@ export function readMessage(armored) {
   if (end < 0) throw new TextError('damaged', 'The message is cut off: copy everything from BEGIN to END.');
   let bytes;
   try {
-    const b64 = text.slice(start + BEGIN.length, end).replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    // Spaces and lines, what a mail puts before each line it quotes ("> ", "| "), and signs nobody sees.
+    const b64 = text.slice(start + BEGIN.length, end).replace(/[\s>|\p{Cf}]+/gu, '').replace(/-/g, '+').replace(/_/g, '/');
     bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   } catch {
     throw new TextError('damaged', 'The message is damaged: some characters are missing or changed.');
   }
   if (bytes.length < PREFIX || !MAGIC.every((b, i) => bytes[i] === b)) throw new TextError('damaged', 'The message is damaged or isn’t a Secure Box message.');
   const flags = bytes[4];
-  if (!flags || flags & ~(FLAG_ACCOUNT | FLAG_PASSWORD)) throw new TextError('newer', 'This message needs a newer version of Secure Box.');
+  if (!flags || flags & ~(FLAG_ACCOUNT | FLAG_PASSWORD)) throw new TextError('newer', 'This message needs a newer version of Secure Box: reload this page to get it.');
   const prefix = bytes.subarray(0, PREFIX);
   let at = PREFIX;
   const take = (n) => {
@@ -180,7 +181,7 @@ export async function openMessage(message, { master = null, password = '' } = {}
     if (tried === 'account') throw new TextError('damaged', 'The message is damaged or was changed after it was made.');
     if (tried === 'password') throw new TextError('wrong-password', 'That sharing password doesn’t open this message.');
     if (message.password) throw new TextError('needs-password', 'This message needs its sharing password.');
-    throw new TextError('other-account', 'This message was encrypted with a different Secure Box account.');
+    throw new TextError('other-account', 'This message was encrypted with a different Secure Box vault.');
   }
   let plain;
   try {

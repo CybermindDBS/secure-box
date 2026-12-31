@@ -12,12 +12,13 @@
  */
 import { generatePassword, wipe } from '../core/crypto.js';
 import { EXPORT_KIND } from '../core/exportbox.js';
+import { textIn, worded } from '../core/failure.js';
 import { formatBytes } from '../core/filetypes.js';
-import { KeyringError, keyFileKind, parseKeyring, passwordProblem, unlockWithPassword, unlockWithRecovery } from '../core/keyring.js';
-import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData, zipFolder } from '../core/localbox.js';
+import { KeyringError, parseKeyring, passwordProblem, unlockWithPassword, unlockWithRecovery, whyNotBackup } from '../core/keyring.js';
+import { BOX_EXTENSION, boxAccess, openContent, readBox, unlockBox, writeBox, zipEntries, zipEntryData } from '../core/localbox.js';
 import { looksLikeMessage, messageAccess, openMessage, readMessage, sealText } from '../core/textbox.js';
 import { toast } from './bridge.js';
-import { copyAndTell, downloadFile } from './io.js';
+import { copyAndTell, downloadFile, eachDropped, tellUnread } from './io.js';
 import { setSection } from './nav.js';
 import { pref, setPref } from './prefs.js';
 import { createStore, pause, sessionKeys, state } from './store.js';
@@ -40,19 +41,65 @@ export function safeName(name, fallback = 'file') {
 
 const randomName = () => `${Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(16).padStart(2, '0')).join('')}${BOX_EXTENSION}`;
 
-/** A name not yet used in `dir`: "name", then "name (2).ext", "name (3).ext"… */
-async function freeName(dir, name, kind = 'file') {
-  const dot = kind === 'file' ? name.lastIndexOf('.') : -1;
-  const stem = dot > 0 ? name.slice(0, dot) : name;
-  const ext = dot > 0 ? name.slice(dot) : '';
-  for (let n = 1; ; n++) {
-    const candidate = n === 1 ? name : `${stem} (${n})${ext}`;
-    try {
-      await (kind === 'file' ? dir.getFileHandle(candidate) : dir.getDirectoryHandle(candidate));
-    } catch (err) {
-      if (err.name === 'NotFoundError') return candidate;
-      if (err.name !== 'TypeMismatchError') throw err; // a folder with that name, or the other way round
+/**
+ * `name` as it's saved in a folder, best first: browsers refuse some names there, whoever chose the
+ * folder ("desktop.ini", "Website.url", "con.txt", "~$Letter.docx", some emoji).
+ */
+function spellings(name) {
+  const plain = name.replace(/[\p{Cc}\p{Cf}]/gu, '').replaceAll('~', '_') || '_';
+  return [...new Set([name, plain, `_${plain}`, `${plain}_`, `_${plain}_`])];
+}
+
+/**
+ * A name not yet used in `dir`: "name", then "name (2).ext", "name (3).ext"… One the browser
+ * refuses becomes one it takes ("desktop.ini_"), noted in `changed` ([[name, the one it got]]).
+ */
+async function freeName(dir, name, kind = 'file', changed = null) {
+  for (const spelling of spellings(name)) {
+    const dot = kind === 'file' ? spelling.lastIndexOf('.') : -1;
+    const stem = dot > 0 ? spelling.slice(0, dot) : spelling;
+    const ext = dot > 0 ? spelling.slice(dot) : '';
+    for (let n = 1; ; n++) {
+      const candidate = n === 1 ? spelling : `${stem} (${n})${ext}`;
+      try {
+        await (kind === 'file' ? dir.getFileHandle(candidate) : dir.getDirectoryHandle(candidate));
+      } catch (err) {
+        if (err instanceof TypeError) break; // refused, as a name: the next spelling
+        if (err.name === 'TypeMismatchError') continue; // a folder with that name, or the other way round
+        if (err.name !== 'NotFoundError') throw err;
+        if (spelling !== name) changed?.push([name, candidate]);
+        return candidate;
+      }
     }
+  }
+  throw worded(new Error(''), `Your browser doesn’t allow a file named “${name}” in a folder`);
+}
+
+/** What's said about names the browser didn't allow, or ''. */
+function namesNote(changed) {
+  if (!changed.length) return '';
+  const [[name, saved]] = changed;
+  return changed.length === 1
+    ? ` Your browser doesn’t allow the name “${name}” in a folder, so it’s saved as “${saved}”.`
+    : ` Your browser doesn’t allow some of the names in a folder, so ${changed.length} are saved with another one: “${name}” as “${saved}”, for example.`;
+}
+
+/** `run()`, which saves into the folder `dir`: what the disk or the browser says against it, in words. */
+async function savingTo(dir, run) {
+  try {
+    return await run();
+  } catch (err) {
+    if (!(err instanceof DOMException) || err.name === 'AbortError') throw err;
+    console.warn(`Secure Box: saving into the folder failed with ${err.name}.`, err.message);
+    const folder = `“${dir.name}”`;
+    const [why, advice] = {
+      QuotaExceededError: [`The drive with the folder ${folder} is full`, 'free up space, or choose a folder on another drive'],
+      NotAllowedError: [`Your browser didn’t let Secure Box save into ${folder}`, 'try again, and allow it when your browser asks'],
+      SecurityError: [`Your browser doesn’t let Secure Box save into ${folder}`, 'choose another folder'],
+      NotFoundError: [`The folder ${folder} isn’t there any more`, 'if it’s on a USB or network drive, connect it again, or choose another folder'],
+      NoModificationAllowedError: [`Another program on this computer is using a file in ${folder}`, 'try again in a moment'],
+    }[err.name] || [`The disk with ${folder} answered with an error: “${String(err.message || err.name).trim().replace(/[.!]$/, '')}”`, 'try again, or choose another folder'];
+    throw worded(new Error(''), why, advice);
   }
 }
 
@@ -89,8 +136,8 @@ async function pickTarget(id) {
   }
 }
 
-/** Unpacks a folder box into `target`. If anything fails, what was unpacked so far is removed. */
-async function extractFolder(content, target, onProgress) {
+/** Unpacks a folder box into `target`. If anything fails, what was unpacked so far is removed. `changed`: freeName. */
+async function extractFolder(content, target, onProgress, changed) {
   const entries = await zipEntries(content);
   const total = entries.reduce((n, e) => n + e.size, 0) || 1;
   let done = 0;
@@ -101,11 +148,8 @@ async function extractFolder(content, target, onProgress) {
     const cut = path.lastIndexOf('/');
     const parentPath = cut < 0 ? '' : path.slice(0, cut);
     const parent = await dirFor(parentPath);
-    let name = safeName(path.slice(cut + 1), 'Folder');
-    if (!parentPath) {
-      name = await freeName(parent, name, 'dir'); // never merge into an existing folder
-      created.push(name);
-    }
+    const name = await freeName(parent, safeName(path.slice(cut + 1), 'Folder'), 'dir', changed); // never merged into an existing folder
+    if (!parentPath) created.push(name);
     const handle = await parent.getDirectoryHandle(name, { create: true });
     dirs.set(path, handle);
     return handle;
@@ -119,7 +163,7 @@ async function extractFolder(content, target, onProgress) {
       }
       const cut = path.lastIndexOf('/');
       const dir = await dirFor(cut < 0 ? '' : path.slice(0, cut));
-      const name = await freeName(dir, safeName(path.slice(cut + 1)));
+      const name = await freeName(dir, safeName(path.slice(cut + 1)), 'file', changed);
       if (dir === target) created.push(name);
       await writeToFolder(dir, name, async (write) => {
         for await (const bytes of zipEntryData(content, entry)) {
@@ -255,11 +299,14 @@ export async function addFiles(list) {
   used();
   const jobs = [];
   const boxes = [];
+  let error = '';
   for (const file of list) {
+    const plain = !file.name.toLowerCase().endsWith(BOX_EXTENSION);
     try {
       boxes.push({ id: newId(), file, box: await readBox(file) });
     } catch (err) {
-      if (err?.code === 'not-box' && !file.name.toLowerCase().endsWith(BOX_EXTENSION)) jobs.push({ id: newId(), kind: 'file', name: file.name, size: file.size, file });
+      if (plain && err?.code === 'not-box') jobs.push({ id: newId(), kind: 'file', name: file.name, size: file.size, file });
+      else if (plain && err?.code === 'file-gone') error = err.message;
       else boxes.push({ id: newId(), file, error: err.message });
     }
   }
@@ -270,9 +317,33 @@ export async function addFiles(list) {
   set({
     jobs: [...s.jobs, ...jobs.filter((j) => !haveFiles.has(known(j.file)))],
     boxes: [...s.boxes, ...boxes.filter((b) => !haveBoxes.has(known(b.file)))],
-    error: '',
+    error,
     done: null,
   });
+}
+
+/**
+ * Adds what was dropped: files as they are, and each folder as one. A folder goes in whole or not at all:
+ * encrypted without the file that couldn't be read, it would look complete.
+ */
+export async function addDropped(dataTransfer) {
+  // Entries must be read before the drop event finishes.
+  const entries = [...dataTransfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.length) return addFiles([...dataTransfer.files]);
+  const files = [];
+  const unread = [];
+  for (const entry of entries) {
+    const found = [];
+    const missed = await eachDropped([entry], (file, path) => found.push({ file, path: [...path, file.name].join('/') }));
+    if (missed.some((m) => !m.path.length)) unread.push(entry);
+    else if (missed.length) tellUnread(missed, entry.name);
+    else if (entry.isFile) files.push(found[0].file);
+    else if (found.length) addFolder(entry.name, found.map((f) => f.file), found.map((f) => f.path));
+    else toast(`“${entry.name}” is empty.`);
+  }
+  if (files.length) await addFiles(files);
+  if (unread.length) tellUnread(unread.map((entry) => ({ name: entry.name, folder: entry.isDirectory })));
+  return undefined;
 }
 
 /**
@@ -311,14 +382,12 @@ export const dismissDone = () => set({ done: null });
 export async function chooseBackup(file) {
   if (!file) return;
   used();
-  const text = await file.text();
+  let text;
   try {
+    text = await textIn(file);
     set({ backup: { doc: parseKeyring(text), name: file.name }, error: '', boxes: get().boxes.map((b) => ({ ...b, failure: '' })) });
   } catch (err) {
-    set({
-      backup: null,
-      error: keyFileKind(text) === 'kit' ? 'That’s an Emergency Kit. Choose the key ring backup: the .json file saved with ⋯ → Key ring backup.' : `That isn’t a Secure Box key ring backup (${err.message})`,
-    });
+    set({ backup: null, error: err?.code === 'file-gone' ? err.message : whyNotBackup(file.name, text, err) });
   }
 }
 
@@ -371,6 +440,7 @@ export async function encryptJobs({ password = '', confirm = '', share = false, 
   controller = new AbortController();
   const { signal } = controller;
   set({ busy: 'encrypt', error: '', status: 'Starting…', done: null });
+  const changed = [];
   let done = 0;
   try {
     for (const job of jobs) {
@@ -386,7 +456,7 @@ export async function encryptJobs({ password = '', confirm = '', share = false, 
       const name = hideNames ? randomName() : `${safeName(job.name)}${BOX_EXTENSION}`;
       const produce = (write) =>
         writeBox({ source, meta, master, password: withPassword ? password : '', write, signal, onProgress: (p) => set({ status: `${step}Encrypting “${job.name}”… ${percent(p)}` }) });
-      if (target) await writeToFolder(target, await freeName(target, name), produce);
+      if (target) await savingTo(target, async () => writeToFolder(target, await freeName(target, name, 'file', changed), produce));
       else {
         downloadFile(name, await collect(produce), 'application/octet-stream');
         await pause(400); // let the browser start each download
@@ -403,6 +473,7 @@ export async function encryptJobs({ password = '', confirm = '', share = false, 
         text: `Encrypted ${what}${target ? ` into “${target.name}”` : ' to your downloads'}.`,
         password: withPassword,
         account: Boolean(master),
+        names: namesNote(changed),
       },
     });
   } catch (err) {
@@ -465,6 +536,7 @@ async function openChosen(ready, { password, backupKey }) {
   controller = new AbortController();
   const { signal } = controller;
   set({ busy: 'open', error: '', status: 'Starting…', done: null, boxes: get().boxes.map((b) => ({ ...b, failure: '' })) });
+  const changed = [];
   let failed = 0;
   let done = 0;
   let stopped = false;
@@ -486,11 +558,11 @@ async function openChosen(ready, { password, backupKey }) {
         for await (const bytes of content.stream({ signal, onProgress: progress })) await write(bytes);
       };
       if (meta.kind === 'folder') {
-        if (target) await extractFolder(content, target, progress);
+        if (target) await savingTo(target, () => extractFolder(content, target, progress, changed));
         else downloadFile(`${safeName(meta.name, 'Folder')}.zip`, await collect(produce), 'application/zip');
       } else {
         const name = safeName(meta.name);
-        if (target) await writeToFolder(target, await freeName(target, name), produce);
+        if (target) await savingTo(target, async () => writeToFolder(target, await freeName(target, name, 'file', changed), produce));
         else downloadFile(name, await collect(produce), meta.type || 'application/octet-stream');
       }
       if (!target) await pause(400);
@@ -520,7 +592,7 @@ async function openChosen(ready, { password, backupKey }) {
     busy: '',
     status: '',
     backup: null,
-    done: { kind: 'open', text: `Decrypted ${done === 1 ? `“${lastName}”` : `${done} files`}${target ? ` into “${target.name}”` : ' to your downloads'}.` },
+    done: { kind: 'open', text: `Decrypted ${done === 1 ? `“${lastName}”` : `${done} files`}${target ? ` into “${target.name}”` : ' to your downloads'}.`, names: namesNote(changed) },
   });
   return undefined;
 }
@@ -611,7 +683,7 @@ export function copyTextOut() {
 }
 
 export function shareTextOut() {
-  return navigator.share({ text: get().textOut }).catch((err) => err.name === 'AbortError' || toast(err.message, 'error'));
+  return navigator.share({ text: get().textOut }).catch((err) => err.name === 'AbortError' || toast('Couldn’t share the message', 'error', { detail: 'Copy it instead, and paste it where you want to send it.' }));
 }
 
 export const startOverText = () => set({ text: '', textOut: '', textOutSecret: false, textError: '', textErrorCode: '' });

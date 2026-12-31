@@ -3,7 +3,7 @@
  * service worker, Secure Box's own workers) must pass through it, and it lets through exactly
  * the ones Secure Box registered: nothing else can become a worker or service worker here.
  */
-const allowed = new Set(['sw.js']);
+const allowed = new Set(['sw.js', 'sw.js?again', 'sw.js?anew']); // (the last two: stream.js, revive)
 let policy = null;
 
 /** Adds a script URL (a bundled worker's) that may be started. */

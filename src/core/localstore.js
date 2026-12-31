@@ -5,9 +5,9 @@
  * Where it lives
  *   folder   a folder you choose (Chrome and Edge on computers, Chrome on Android): ordinary
  *            encrypted files you can see, copy and back up. The browser asks once per visit to
- *            allow it. For one device only, and the app says so: when two devices save before
- *            another app has synced the folder, that app keeps just one of the two vault files,
- *            or puts the other aside, where the app never reads it.
+ *            allow it. One that another app syncs is fine too, but when two devices save before
+ *            it has, that app keeps just one of the two vault files, or puts the other aside,
+ *            where Secure Box never reads it: the app says so once.
  *   browser  an experiment, off in production (experiments.js): the browser's private storage
  *            for Secure Box (the "origin private file system"). Works in every modern browser,
  *            phones included, but isn't visible as files, goes away if someone clears this site's
@@ -23,11 +23,11 @@
  * still unencrypted, so the app offers to encrypt it (strays()).
  */
 import { isEncryptedCopy } from './fileformat.js';
-import { zipEntries, zipEntryData, zipFolder } from './localbox.js';
+import { BoxError, zipEntries, zipEntryData, zipFolder } from './localbox.js';
 import { KEYRING_FILE_NAME, parseKeyring } from './keyring.js';
 import { FILES_FOLDER, VAULT_FILE_NAME, isBlobName, parseEnvelope } from './vault.js';
 import { BROWSER_VAULT } from '../experiments.js';
-import { worded } from './failure.js';
+import { takenWords, worded } from './failure.js';
 
 const VAULT_DIR = 'Secure Box';
 const KEYRING = KEYRING_FILE_NAME;
@@ -46,6 +46,7 @@ const IGNORED = /^(\..*|desktop\.ini|thumbs\.db|.*\.crswap)$/i; // hidden files,
 // once ("Secure Box Vault (1).json", "Secure Box Vault-LAPTOP.json"): Secure Box's own, never
 // files put in by hand.
 const OWN_COPY = /^Secure Box (Vault|Key Ring)\b.*\.json$/i;
+const COPY_NAME = /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/i; // an encrypted copy's, anywhere in a file's name
 
 /** Why a vault kept in the browser is gone. */
 export const BROWSER_GONE = 'This site’s data in the browser was cleared (in the browser’s settings, by a clean-up tool, or by the browser itself to free up space), and your vault in this browser went with it.';
@@ -111,20 +112,58 @@ async function has(dir, name, kind = 'file') {
   }
 }
 
+/**
+ * What `read(file)` makes of the file `open()` finds (null: there's none). Once another window or an
+ * app that syncs has replaced it, what was opened before can't be read any more: it's opened again.
+ */
+async function readAgain(open, read) {
+  for (let attempt = 0; ; attempt++) {
+    const file = await open();
+    try {
+      return file && (await read(file));
+    } catch (err) {
+      if (attempt === 4 || (err?.name !== 'NotFoundError' && err?.name !== 'NotReadableError')) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 40 * 2 ** attempt)); // 0.6 s in all
+    }
+  }
+}
+const textOf = (file) => file.text();
+
 /** The vault's own folder inside a chosen folder (or the chosen folder itself, if that's the one). */
 async function folderRoot(picked, create) {
   if ((await has(picked, INDEX)) || (await has(picked, KEYRING))) return picked;
   return picked.getDirectoryHandle(VAULT_DIR, { create });
 }
 
-/** The key id of the vault in a chosen folder (in it, or in its "Secure Box" folder), or null if it holds none. */
-export async function vaultIn(picked) {
+/** The key id of the vault in a vault's own folder, by its key ring; null without one that can be read. */
+async function kidIn(root) {
   try {
-    const root = await folderRoot(picked, false);
-    return JSON.parse(await (await (await root.getFileHandle(KEYRING)).getFile()).text()).kid || null;
+    return JSON.parse(await readAgain(async () => (await root.getFileHandle(KEYRING)).getFile(), textOf)).kid || null;
   } catch {
     return null;
   }
+}
+
+/** The key id of the vault in a chosen folder (in it, or in its "Secure Box" folder), or null if it holds none. */
+export async function vaultIn(picked) {
+  try {
+    return await kidIn(await folderRoot(picked, false));
+  } catch {
+    return null;
+  }
+}
+
+/** Whether a chosen folder holds a vault, even one whose key ring or vault file is missing or damaged. */
+export async function holdsVault(picked) {
+  const root = await folderRoot(picked, false).catch(() => null);
+  return Boolean(root) && ((await has(root, KEYRING)) || (await has(root, INDEX)));
+}
+
+/** Whether a chosen folder is one where a vault keeps its encrypted files: a vault made in there would go when that one is deleted or moved. */
+export async function isFilesFolder(picked) {
+  if (picked.name !== FILES || (await holdsVault(picked))) return false;
+  for await (const [name] of picked.entries()) if (isBlobName(name)) return true;
+  return false;
 }
 
 /**
@@ -212,6 +251,14 @@ const reachable = (dir) => dir.entries().next().then(() => true, () => false);
 /** Deletes a vault's own entries from its directory, the key ring first: a delete that stops halfway leaves no vault. */
 export async function removeVault(dir) {
   for (const name of [KEYRING, INDEX]) await dir.removeEntry(name).catch(ignoreMissing);
+  const files = await dir.getDirectoryHandle(FILES).catch(() => null);
+  if (files && (await holdsVault(files))) {
+    // Another vault was set up in there (isFilesFolder): only this one's copies go.
+    const copies = [];
+    for await (const [name] of files.entries()) if (isBlobName(name)) copies.push(name);
+    for (const name of copies) await files.removeEntry(name).catch(ignoreMissing);
+    return;
+  }
   await dir.removeEntry(FILES, { recursive: true }).catch(ignoreMissing);
 }
 
@@ -231,6 +278,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
   let currentKid = kid;
   let lost = null; // set once the vault turns out to be gone (see goneError)
 
+  const taken = () => takenWords(new LocalError('exists', ''), where === 'folder' ? `in “${handle.name}”` : 'on this device');
   const lockName = () => `secure-box-local:${where}:${spaceKey(currentKid || handle?.name || 'new', demo)}`;
   const withLock = (run) => (navigator.locks ? navigator.locks.request(lockName(), run) : run());
 
@@ -279,12 +327,16 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
    * hears of it once, through onGone().
    */
   async function goneError(emptied = false) {
+    const top = root;
     root = null;
     filesDir = null;
     if (lost) return lost;
     let message;
+    const held = existing || currentKid; // (false for a place a vault is only on its way to)
     if (BROWSER_VAULT && where === 'browser') message = BROWSER_GONE;
-    else if (!(await reachable(handle))) message = `The folder “${handle.name}” that held your vault on this device can’t be found. If it’s on a USB or network drive, connect it again.`;
+    else if (!(await reachable(handle))) message = `The folder “${handle.name}”${held ? ' that held your vault on this device' : ''} can’t be found. If it’s on a USB or network drive, connect it again.`;
+    else if (!held) message = `The “${VAULT_DIR}” folder in “${handle.name}” was moved or deleted meanwhile.`;
+    else if (emptied && top && (await has(top, KEYRING))) message = `Your vault’s file isn’t in “${handle.name}” any more: it was moved or deleted.`;
     else if (emptied) message = `Your vault’s files aren’t in “${handle.name}” any more: they were moved or deleted.`;
     else message = `Your vault isn’t in “${handle.name}” any more: its “${VAULT_DIR}” folder was moved or deleted.`;
     lost = new LocalError('gone', message);
@@ -315,10 +367,19 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     }
   }
 
+  /** What `read` makes of the vault's file, or its key ring's; null when there's none. */
+  const readNow = (name, read) => readAgain(() => readFile(name), read);
+  const revision = async () => (await readNow(INDEX, stampOf)) || '';
+  const wholeVault = () => readNow(INDEX, async (file) => ({ text: await file.text(), rev: await stampOf(file) }));
+
   async function writeFile(name, text) {
     let handleOf;
+    let dir;
+    let added = false; // it wasn't there: an empty one left behind would pass for a damaged one
     try {
-      handleOf = await (await open(true)).getFileHandle(name, { create: true });
+      dir = await open(true);
+      added = !(await has(dir, name));
+      handleOf = await dir.getFileHandle(name, { create: true });
     } catch (err) {
       throw err.name === 'NotFoundError' ? await goneError() : asLocal(err, { file: name });
     }
@@ -330,9 +391,12 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     } catch (err) {
       // The half-written copy goes (it would take up space); the file itself is as it was.
       await writable?.abort().catch(() => {});
-      throw err.name === 'NotFoundError' ? await notFound(err) : asLocal(err, { file: name, unchanged: true });
+      if (added && (await handleOf.getFile().catch(() => null))?.size === 0) await dir.removeEntry(name).catch(() => {});
+      throw asLocal(await notFound(err), { file: name, unchanged: true });
     }
-    return handleOf.getFile();
+    return handleOf.getFile().catch(async (err) => {
+      throw asLocal(await notFound(err), { file: name });
+    });
   }
 
   /**
@@ -342,7 +406,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
    * Anything else is returned as it is.
    */
   function asLocal(err, { file = INDEX, reading = false, unchanged = false } = {}) {
-    if (!(err instanceof DOMException) || err.name === 'AbortError' || err.name === 'NotFoundError') return err;
+    if (!(err instanceof DOMException) || err.name === 'AbortError') return err;
     const folder = where === 'folder' ? `“${handle.name}”` : '';
     const what = file === INDEX || file === KEYRING ? 'your vault’s file' : 'a file in your vault’s folder';
     const made = (code, why, advice) => Object.assign(worded(new LocalError(code, ''), why, advice), { unchanged, detail: err.name });
@@ -356,6 +420,8 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       case 'NoModificationAllowedError':
       case 'InvalidModificationError':
         return made('in-use', `Another program on this computer is using ${what} (a backup or sync app, say)`, 'try again in a moment');
+      case 'NotFoundError': // the vault is there (else it's "gone", see notFound), so it's only this file
+        return made('in-use', 'A file in your vault’s folder was replaced or deleted just now (by another window, or by a backup or sync app, say)', 'try again in a moment');
       case 'InvalidStateError':
         if (!reading) return made('in-use', `Another program on this computer is using ${what} (a backup or sync app, say)`, 'try again in a moment');
       // falls through: it changed while it was being read
@@ -386,11 +452,11 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
   /**
    * The vault file's revision: when it was saved, and the random salt that save sealed it with,
    * so two saves never look alike, however coarse the disk's clock (FAT32 keeps 2-second times)
-   * and however alike their sizes. The salt is near the start of the file, so little is read.
+   * and however alike their sizes. The salt is near the start of the file, so little is read, and
+   * nothing of one just written: `text` is what's in it.
    */
-  async function stampOf(file) {
-    if (!file) return '';
-    const salt = /"salt":"([^"]+)"/.exec(await file.slice(0, 512).text())?.[1];
+  async function stampOf(file, text = '') {
+    const salt = /"salt":"([^"]+)"/.exec(text ? text.slice(0, 512) : await file.slice(0, 512).text())?.[1];
     return `${file.lastModified}:${salt || file.size}`;
   }
 
@@ -408,6 +474,20 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     if (!(await isEmpty(top))) return;
     if (BROWSER_VAULT && where === 'browser') await (await browserBase(demo, false)).removeEntry(currentKid).catch(() => {});
     else if (!(await top.isSameEntry(handle))) await handle.removeEntry(VAULT_DIR).catch(() => {});
+  }
+
+  /** An encrypted copy to write: { dir, writable }. Their folder is made again if just that was deleted meanwhile. */
+  async function openCopy(name) {
+    for (let again = false; ; again = true) {
+      const dir = await filesFolder(true);
+      try {
+        return { dir, writable: await (await dir.getFileHandle(checked(name), { create: true })).createWritable() };
+      } catch (err) {
+        const why = await notFound(err);
+        if (again || why !== err || err.name !== 'NotFoundError') throw why;
+        filesDir = null;
+      }
+    }
   }
 
   async function blobOf(name) {
@@ -447,11 +527,10 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
         if (BROWSER_VAULT && err.name === 'NotFoundError' && where === 'browser') return { keyring: null, vault: null };
         throw err;
       }
-      const [keyringFile, indexFile] = await Promise.all([readFile(KEYRING), readFile(INDEX)]);
+      const [keyring, vault] = await Promise.all([readNow(KEYRING, textOf), wholeVault()]);
       // A vault this device had, found emptied: its files were deleted or moved outside Secure Box.
-      if (existing && !keyringFile && !indexFile) throw await goneError(true);
-      existing ||= Boolean(keyringFile || indexFile);
-      const keyring = keyringFile ? await keyringFile.text() : null;
+      if (existing && keyring === null && !vault) throw await goneError(true);
+      existing ||= keyring !== null || Boolean(vault);
       if (keyring && !currentKid) {
         try {
           currentKid = JSON.parse(keyring).kid;
@@ -460,18 +539,35 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
         }
       }
       await remember();
-      stamp = await stampOf(indexFile);
-      return { keyring, vault: indexFile ? { text: await indexFile.text(), rev: stamp } : null };
+      stamp = vault?.rev || '';
+      return { keyring, vault };
     },
 
+    /** Makes the vault's files. A vault another window (or an app that syncs) put there since stays as it is: 'exists'. */
     async create({ keyringText, vaultText, kid: newKid }) {
-      currentKid ||= newKid;
-      await open(true);
-      await writeFile(KEYRING, keyringText);
-      const rev = await this.createVault(vaultText);
-      existing = true;
-      await remember();
-      return rev;
+      const make = async () => {
+        const before = currentKid;
+        currentKid ||= newKid;
+        const top = await open(true);
+        if ((await has(top, KEYRING)) || (await has(top, INDEX))) {
+          currentKid = before;
+          throw taken();
+        }
+        await writeFile(KEYRING, keyringText);
+        let rev;
+        try {
+          rev = await this.createVault(vaultText);
+        } catch (err) {
+          // A key ring by itself would pass for a vault that lost its vault file.
+          await top.removeEntry(KEYRING).catch(() => {});
+          throw err;
+        }
+        existing = true;
+        await remember();
+        return rev;
+      };
+      // Windows take turns, whatever key each has: the second one finds what the first one made.
+      return navigator.locks ? navigator.locks.request(`secure-box-local:new:${handle?.name || ''}`, make) : make();
     },
 
     /** After the vault was found gone: looks for it again (it may have been put back), from scratch. */
@@ -480,11 +576,20 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       root = null;
       filesDir = null;
       const top = await open();
-      if (!(await has(top, INDEX)) && !(await has(top, KEYRING))) throw await goneError(true);
+      if (!(await has(top, INDEX))) throw await goneError(true);
     },
 
     /** Whether the vault can be saved again where it was: in the browser always, in a folder while that folder is there. */
     placeIsThere: async () => (BROWSER_VAULT && where === 'browser') || reachable(handle),
+
+    /** After the vault was found gone: the names of the encrypted copies still in its folder, if only its own files went. */
+    async copiesLeft() {
+      const names = [];
+      if (where !== 'folder') return names;
+      const dir = await (await folderRoot(handle, false)).getDirectoryHandle(FILES);
+      for await (const [name, entry] of dir.entries()) if (entry.kind === 'file') names.push(name);
+      return names;
+    },
 
     /**
      * Asks for the permission to use the vault's folder again, after the browser took it back;
@@ -493,20 +598,34 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     allowAgain: async () => where === 'folder' && allowFolder(handle),
 
     /**
+     * Whether the browser took back the permission to read the vault's folder: resolves with the
+     * failure that says so, or null. Quick, and asks you nothing.
+     */
+    async refused() {
+      const now = where === 'folder' ? await handle.queryPermission?.({ mode: 'read' }).catch(() => 'granted') : 'granted';
+      return !now || now === 'granted' ? null : asLocal(new DOMException('Not allowed to read the folder.', 'NotAllowedError'));
+    },
+
+    /**
      * Saves an open vault again where it was, after it was deleted outside Secure Box: its key
-     * ring and vault, from what's open. Its encrypted files can't come back this way.
+     * ring and vault, from what's open. Its encrypted files can't come back this way. A vault that's
+     * there again by now, or another one's key ring, stays as it is: 'exists'.
      */
     async recreate({ keyringText, vaultText }) {
       lost = null;
       root = null;
       filesDir = null;
+      const there = await open(true).then(kidIn);
+      if ((await has(root, INDEX)) || (there && currentKid && there !== currentKid)) throw taken();
       await writeFile(KEYRING, keyringText);
       return this.createVault(vaultText);
     },
 
+    /** Makes the vault's file; one that's there by now stays as it is: 'exists'. */
     async createVault(vaultText) {
       return withLock(async () => {
-        stamp = await stampOf(await writeFile(INDEX, vaultText));
+        if (await has(await open(true), INDEX)) throw taken();
+        stamp = await stampOf(await writeFile(INDEX, vaultText), vaultText);
         notify();
         return stamp;
       });
@@ -525,34 +644,29 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       return Number.isFinite(quota) ? Math.max(0, quota - (usage || 0)) : null;
     },
 
-    vaultRevision: async () => stampOf(await readFile(INDEX)),
+    /** Only the key ring (its text, or null). */
+    readKeyring: () => readNow(KEYRING, textOf),
+    vaultRevision: revision,
 
     /** Replaces the vault, but only if it's still the version this window last read. */
     writeVault(text, rev) {
       return withLock(async () => {
-        const now = await stampOf(await readFile(INDEX));
-        if (rev && now !== rev) throw new LocalError('conflict', 'The vault changed in another window.');
-        stamp = await stampOf(await writeFile(INDEX, text));
+        if (rev && (await revision()) !== rev) throw new LocalError('conflict', 'The vault changed in another window.');
+        stamp = await stampOf(await writeFile(INDEX, text), text);
         notify();
         return stamp;
       });
     },
 
     async readVault() {
-      const file = await readFile(INDEX);
-      if (!file) throw new LocalError('missing', 'The vault on this device is missing.');
-      return { text: await file.text(), rev: await stampOf(file) };
+      const vault = await wholeVault();
+      if (!vault) throw await goneError(true); // its folder is there, but the file isn’t
+      return vault;
     },
 
     /** Stores a new encrypted copy under `name`: returns send(piece, offset, total) for the piece writer. */
     async openUpload({ name }) {
-      const dir = await filesFolder(true);
-      let writable;
-      try {
-        writable = await (await dir.getFileHandle(checked(name), { create: true })).createWritable();
-      } catch (err) {
-        throw asLocal(await notFound(err), { file: name });
-      }
+      const { dir, writable } = await openCopy(name);
       const send = async (piece, offset, total) => {
         try {
           await writable.write(piece);
@@ -578,8 +692,16 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
         throw err;
       });
       if (!dir) return found;
-      for await (const [name, entry] of dir.entries()) {
-        if (entry.kind === 'file' && isBlobName(name)) found.set(name, { size: (await entry.getFile()).size });
+      try {
+        for await (const [name, entry] of dir.entries()) {
+          if (entry.kind === 'file' && isBlobName(name)) found.set(name, { size: (await entry.getFile()).size });
+        }
+      } catch (err) {
+        if (err.name !== 'NotFoundError') throw err;
+        const why = await notFound(err);
+        if (why !== err) throw why;
+        filesDir = null; // only that folder was deleted: it's made again when a file needs it
+        found.clear();
       }
       return found;
     },
@@ -617,7 +739,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       if (!dir) return; // no encrypted files here at all
       await dir.removeEntry(checked(name)).catch(async (err) => {
         if (err.name !== 'NotFoundError') throw err;
-        if (!(await stillThere())) throw await goneError();
+        if ((existing || currentKid) && !(await stillThere())) throw await goneError(); // (a vault only on its way here isn't gone)
       });
     },
 
@@ -638,20 +760,24 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
     /**
      * Unencrypted files someone put into a folder vault by hand. Secure Box's own files never
      * count, wherever they are: encrypted copies (by their name, or by what's in them, if one was
-     * renamed or moved), and sync services' copies of the key ring or vault.
+     * renamed or moved), and sync services' copies of the key ring or vault. One put into
+     * “Encrypted files”, which sounds like the place to have a file encrypted, goes to the top of
+     * the vault.
      */
     async strays() {
       if (where !== 'folder') return [];
       const top = await open();
       const found = [];
-      const walk = async (dir, path) => {
+      const walk = async (dir, path, among = false) => {
         for await (const [name, entry] of dir.entries()) {
-          if (IGNORED.test(name) || OWN_COPY.test(name) || (dir === top && [KEYRING, INDEX, FILES].includes(name))) continue;
+          if (IGNORED.test(name) || OWN_COPY.test(name) || (dir === top && [KEYRING, INDEX].includes(name))) continue;
           if (entry.kind !== 'file') {
-            await walk(entry, [...path, name]);
+            const copies = dir === top && name === FILES;
+            await walk(entry, copies ? path : [...path, name], among || copies);
             continue;
           }
-          if (isBlobName(name)) continue;
+          // Among the copies, a sync app's second or half-written one has the copy's name in its own.
+          if (isBlobName(name) || (among && COPY_NAME.test(name))) continue;
           const file = await entry.getFile();
           if (!(await isEncryptedCopy(file))) found.push({ name, path, parent: dir, file });
         }
@@ -667,7 +793,7 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       const prune = async (dir) => {
         let empty = true;
         for await (const [name, entry] of dir.entries()) {
-          if (entry.kind === 'directory' && !(dir === top && name === FILES) && (await prune(entry))) await dir.removeEntry(name).catch(() => {});
+          if (entry.kind === 'directory' && (await prune(entry)) && !(dir === top && name === FILES)) await dir.removeEntry(name).catch(() => {});
           else empty = false;
         }
         return empty;
@@ -690,15 +816,30 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       await dropFolder(top);
     },
 
-    /** Deletes this vault from this device: its key ring, vault and encrypted files, and nothing else. */
-    async removeAll() {
+    /**
+     * Deletes this vault from this device: its key ring, vault and encrypted files, and nothing
+     * else. The folder is then like one newly chosen: another vault can go there (migrate.js).
+     * `rev`: only if the vault is still the version last read, as with a save ('conflict').
+     */
+    async removeAll(names = [], { rev = '' } = {}) {
       await withLock(async () => {
         const top = await open();
+        const now = rev && (await revision());
+        if (now && now !== rev) throw new LocalError('conflict', 'The vault changed in another window.');
         await removeVault(top);
         root = null;
         filesDir = null;
         await dropFolder(top);
       });
+      existing = false;
+      if (where === 'folder') currentKid = null;
+    },
+
+    /** A transfer that's tried again (migrate.js): looks for the folder again, as a drive that was gone may be back. */
+    startOver() {
+      lost = null;
+      root = null;
+      filesDir = null;
     },
 
     // ---- Backups ----------------------------------------------------------
@@ -711,8 +852,9 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
      * checksum it); if it can't, the ZIP is packed here.
      */
     async backup(fileEntries, { onProgress, signal, pack = null } = {}) {
-      const [keyringFile, indexFile] = await Promise.all([readFile(KEYRING), readFile(INDEX)]);
-      if (!keyringFile || !indexFile) throw new LocalError('missing', 'The vault on this device is incomplete.');
+      // Read now: what's saved while the copies are packed isn't part of this backup.
+      const [keyring, vault] = await Promise.all([readNow(KEYRING, textOf), readNow(INDEX, textOf)]);
+      if (!keyring || !vault) throw new LocalError('missing', 'The vault on this device is incomplete.');
       const now = Date.now();
       const copies = [];
       const missing = [];
@@ -728,8 +870,8 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       const text = (name, value) => ({ path: name, file: new File([value], name, { lastModified: now }) });
       const items = [
         text('backup.json', JSON.stringify(manifest, null, 2)),
-        text(KEYRING, await keyringFile.text()),
-        text(INDEX, await indexFile.text()),
+        text(KEYRING, keyring),
+        text(INDEX, vault),
         { path: `${FILES}/`, dir: true, mtime: now },
         ...copies,
       ];
@@ -743,30 +885,33 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
       return { blob, missing, name: `Secure Box backup (this device) ${localDay(now)}.zip` };
     },
 
-    /** Copies one encrypted copy, by its name, out of a backup (see readBackup) into this vault. */
+    /**
+     * The encrypted copy `name` out of `backup` (readBackup), written here. Resolves with
+     * 'restored', 'lacking' (the backup doesn't have it) or 'damaged' (it can't be read there).
+     */
     async restoreBlob(backup, name, onBytes) {
-      const dir = await filesFolder(true);
       const entry = backup.blob(checked(name));
-      if (!entry) return false;
-      const writable = await (await dir.getFileHandle(name, { create: true })).createWritable();
+      if (!entry) return 'lacking';
+      const { dir, writable } = await openCopy(name);
       try {
         for await (const bytes of zipEntryData(entry.content, entry)) {
           await writable.write(bytes);
           onBytes?.(bytes.length);
         }
         await writable.close();
-        return true;
+        return 'restored';
       } catch (err) {
         await writable.abort().catch(() => {});
         await dir.removeEntry(name).catch(() => {});
-        throw asLocal(err, { file: name });
+        if (err instanceof BoxError) return 'damaged';
+        throw await notFound(err);
       }
     },
   };
   // What the disk says, in words, from everything that reads or writes it.
   const reads = { reading: true };
   const copies = { file: 'copy' };
-  const wrap = { load: reads, readVault: reads, vaultRevision: reads, findAgain: reads, create: {}, createVault: {}, recreate: {}, saveKeyring: { file: KEYRING }, writeVault: {}, listBlobs: { ...reads, ...copies }, absent: { ...reads, ...copies }, trash: copies, backup: reads };
+  const wrap = { load: reads, readKeyring: reads, readVault: reads, vaultRevision: reads, findAgain: reads, create: {}, createVault: {}, recreate: {}, saveKeyring: { file: KEYRING }, writeVault: {}, root: {}, openUpload: copies, restoreBlob: copies, listBlobs: { ...reads, ...copies }, absent: { ...reads, ...copies }, trash: copies, removeAll: copies, backup: reads };
   for (const [name, options] of Object.entries(wrap)) backend[name] = inWords(backend[name], options);
   backend.readBytes = inWords(backend.readBytes, { ...reads, ...copies });
   // A copy's bytes, read as they're needed: what the disk says then is put in words too.
@@ -802,14 +947,23 @@ export function createLocalBackend({ where = 'browser', handle = null, kid = nul
  */
 export async function readBackup(files) {
   const list = Array.isArray(files) ? files : [files];
-  const notBackup = (name = '') => new LocalError('not-backup', `${name ? `“${name}”` : 'That'} isn’t a Secure Box backup or a download of a vault’s folder, or it’s damaged.`);
+  const notBackup = (name = '') => new LocalError('not-backup', `${name ? `“${name}”` : 'That'} isn’t a Secure Box backup or a ZIP file of a vault’s folder, or it’s damaged.`);
   const entries = []; // every file in every ZIP, each with the ZIP it's in
   for (const file of list) {
-    const content = { size: file.size, read: async (from, to) => new Uint8Array(await file.slice(from, to + 1).arrayBuffer()) };
+    const read = async (from, to) => {
+      try {
+        return new Uint8Array(await file.slice(from, to + 1).arrayBuffer());
+      } catch (err) {
+        console.warn('Reading the chosen ZIP file failed:', err);
+        throw new LocalError('zip-gone', `“${file.name}” can’t be read any more. If it was moved or changed, or is on a drive that was disconnected, choose it again.`);
+      }
+    };
+    const content = { size: file.size, read };
     let found;
     try {
       found = await zipEntries(content);
     } catch (err) {
+      if (err instanceof LocalError) throw err;
       if (err?.code === 'zip') throw new LocalError('zip', `${list.length > 1 ? `“${file.name}”` : 'That ZIP file'} is packed in a way Secure Box doesn’t read.`);
       throw notBackup(list.length > 1 ? file.name : '');
     }
@@ -818,7 +972,11 @@ export async function readBackup(files) {
   const readText = async (entry) => {
     if (!entry || entry.size > 64 * 1024 * 1024) throw notBackup();
     const parts = [];
-    for await (const bytes of zipEntryData(entry.content, entry)) parts.push(bytes);
+    try {
+      for await (const bytes of zipEntryData(entry.content, entry)) parts.push(bytes);
+    } catch (err) {
+      throw err instanceof LocalError ? err : notBackup();
+    }
     return new Blob(parts).text();
   };
   const inThose = list.length > 1 ? 'those ZIP files' : 'that ZIP file';
@@ -849,7 +1007,14 @@ export async function readBackup(files) {
     if (new Set(rings.map((e) => e.path)).size > 1) throw new LocalError('several', `There’s more than one vault in ${inThose}. Download one vault’s folder at a time.`);
     root = rings[0].path.slice(0, -KEYRING.length);
     if (!entries.some((e) => e.path === `${root}${INDEX}`)) {
-      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. Download the vault’s whole folder again.`);
+      throw new LocalError('no-vault', `The vault file (${INDEX}) isn’t in ${inThose}. If your download came as several ZIP files, choose all of them. Otherwise, download the vault’s whole folder again.`);
+    }
+    // The parts of one download have each file once. The same file twice is the same download chosen
+    // twice, or another one whose folder has the same name.
+    for (const path of [`${root}${KEYRING}`, `${root}${INDEX}`]) {
+      const texts = new Set();
+      for (const entry of entries) if (entry.path === path) texts.add(await readText(entry));
+      if (texts.size > 1) throw new LocalError('several', 'Those ZIP files hold more than one vault, or one vault at different times. Choose the files of one download at a time.');
     }
   }
   const vault = await readText(entries.find((e) => e.path === `${root}${INDEX}`));
@@ -857,7 +1022,7 @@ export async function readBackup(files) {
   try {
     envelope = parseEnvelope(vault);
   } catch (err) {
-    if (err?.code === 'moved') throw new LocalError('moved', `${manifestEntry ? 'That backup' : 'That download'} holds only a note that its vault moved to another place, not the vault itself.`);
+    if (err?.code === 'moved') throw new LocalError('moved', `${manifestEntry ? 'That backup holds' : list.length > 1 ? 'Those ZIP files hold' : 'That ZIP file holds'} only a note that its vault moved to another place, not the vault itself.`);
     throw err?.code === 'other-version' ? otherVersion() : notBackup();
   }
   const keyring = await readText(entries.find((e) => e.path === `${root}${KEYRING}`));
@@ -868,7 +1033,7 @@ export async function readBackup(files) {
     } catch {
       throw notBackup();
     }
-    if (doc.kid !== envelope.kid) throw new LocalError('mismatch', 'Its key ring and its vault belong to different master keys.');
+    if (doc.kid !== envelope.kid) throw new LocalError('mismatch', `The key ring in ${inThose} is another vault’s, so it can’t open the vault beside it.`);
     manifest = { kid: doc.kid };
   }
   // The encrypted copies, by name: in “Encrypted files” next to the key ring in a backup; in any

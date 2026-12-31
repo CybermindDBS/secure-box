@@ -3,6 +3,7 @@
  * only through the page's Trusted Types policy, and nothing secret is needed for these tasks: a
  * worker gets decrypted document bytes or a file you chose, never a key.
  */
+import { loadPart } from '../core/parts.js';
 import { allowScript, trustedScriptUrl } from '../core/trusted.js';
 import workerUrl from './tasks.worker.js?worker&url';
 
@@ -53,7 +54,7 @@ const pick = () => {
 };
 
 async function runHere(task, args, onProgress) {
-  const { TASKS } = await import('./tasks.js');
+  const { TASKS } = await loadPart(() => import('./tasks.js'));
   return TASKS[task](args, onProgress);
 }
 

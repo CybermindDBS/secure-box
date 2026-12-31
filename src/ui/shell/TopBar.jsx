@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { EXPERIMENTS } from '../../experiments.js';
 import { lockWhenAsked } from '../../session/cloud.js';
 import { files } from '../../session/files.js';
@@ -23,11 +24,9 @@ function Search({ open, setOpen }) {
   const set = (next) => (inFiles ? files.setQuery(next) : setQuery(next));
   useEffect(() => {
     const focus = () => {
-      setOpen(true);
-      requestAnimationFrame(() => {
-        ref.current?.focus();
-        ref.current?.select();
-      });
+      flushSync(() => setOpen(true)); // shown first: on a narrow screen it's hidden until then, and couldn't take the focus
+      ref.current?.focus();
+      ref.current?.select();
     };
     window.addEventListener('secure-box:search', focus);
     return () => window.removeEventListener('secure-box:search', focus);

@@ -1,4 +1,24 @@
 import { useEffect, useId, useRef } from 'react';
+import { byKeyboard } from '../hooks.js';
+
+/** The items of the open menu `el` that can be chosen. */
+const itemsOf = (el) => [...el.querySelectorAll('[role="menuitem"]:not(:disabled)')];
+
+/** For the menu `el` that just opened: with the keyboard, the focus goes to its first item (Esc gives it back). */
+export function menuOpened(el) {
+  if (byKeyboard()) itemsOf(el)[0]?.focus();
+}
+
+/** Keys in an open menu: arrows go from item to item, round and round; Home and End to the first and the last. */
+export function onMenuKeys(event) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const items = itemsOf(event.currentTarget);
+  const at = items.indexOf(document.activeElement);
+  const last = items.length - 1;
+  const next = { Home: 0, End: last, ArrowDown: at === last ? 0 : at + 1, ArrowUp: at <= 0 ? last : at - 1 }[event.key];
+  items[next]?.focus();
+}
 
 /**
  * A pop-up menu (the browser's popover) that opens under its button: by the button's right edge,
@@ -24,8 +44,15 @@ export function Menu({ button, children, className = '', align = 'right', label 
       menu.style[other] = 'auto';
       menu.style.maxWidth = `${window.innerWidth - gap - 8}px`;
     };
+    const opened = (event) => {
+      if (event.newState === 'open') menuOpened(menu);
+    };
     menu.addEventListener('beforetoggle', place);
-    return () => menu.removeEventListener('beforetoggle', place);
+    menu.addEventListener('toggle', opened);
+    return () => {
+      menu.removeEventListener('beforetoggle', place);
+      menu.removeEventListener('toggle', opened);
+    };
   }, [align]);
   const close = () => {
     if (menuRef.current?.matches(':popover-open')) menuRef.current.hidePopover();
@@ -40,6 +67,7 @@ export function Menu({ button, children, className = '', align = 'right', label 
         popover="auto"
         role="menu"
         aria-label={label}
+        onKeyDown={onMenuKeys}
         onClick={(event) => {
           if (event.target.closest('[role="menuitem"]:not(:disabled)')) close();
         }}

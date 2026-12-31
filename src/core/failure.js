@@ -40,6 +40,24 @@ export function worded(err, why, advice = '') {
   return err;
 }
 
+/**
+ * `read()`, of a file someone chose. If it was moved, changed or deleted since, or its drive went,
+ * the failure says so in words (the browser's own are technical, and don't name the file).
+ */
+export async function reading(file, read) {
+  try {
+    return await read();
+  } catch (err) {
+    if (err?.name !== 'NotReadableError' && err?.name !== 'NotFoundError') throw err;
+    const gone = Object.assign(new Error(''), { code: 'file-gone' });
+    throw worded(gone, `${file.name ? `“${file.name}”` : 'One of the files'} can’t be read any more`, 'if it was moved or changed, or is on a drive that was disconnected, choose it again');
+  }
+}
+
+/** Bytes `start` to `end` (not included) of a file someone chose, and all of it as text. */
+export const bytesIn = (file, start = 0, end = file.size) => reading(file, async () => new Uint8Array(await file.slice(start, end).arrayBuffer()));
+export const textIn = (file) => reading(file, () => file.text());
+
 /** Whether the browser says it's offline (it can only be sure of that, never of being online). */
 export const browserOffline = () => globalThis.navigator?.onLine === false;
 
@@ -87,6 +105,14 @@ export function registrationWords(company) {
     why: `The problem is with Secure Box’s registration at ${company}, not with your account. Your vault is still in your ${place}: nothing is lost`,
   };
 }
+
+/**
+ * Making a vault's files where there are some by now ('exists'; Dropbox says 'conflict' where it knew
+ * others there): another device or window made them since that place was looked at. Nothing is written
+ * over them. `where`: "in your Dropbox", "in “Vaults”".
+ */
+export const isTaken = (err) => err?.code === 'exists' || err?.code === 'conflict';
+export const takenWords = (err, where) => worded(err, `There’s already a vault ${where}, set up by another device or window in the meantime`);
 
 /** Kinds that pass by themselves: worth trying again after a wait. */
 export const PASSING = new Set(['network', 'timeout', 'busy', 'throttled', 'in-use']);

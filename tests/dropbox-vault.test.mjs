@@ -9,6 +9,7 @@ import { createKeyring, serializeKeyring } from '../src/core/keyring.js';
 import { checkPlace, copyFiles, encryptedSize, lookAt } from '../src/core/transfer.js';
 import { VaultCipher, applyChange, emptyVault, makeFileEntry, movedNote, movedNoteText } from '../src/core/vault.js';
 import { MB, StandInDropbox } from './stand-in-dropbox.mjs';
+import './like-chrome.mjs';
 
 const KEYRING = '/Secure Box Key Ring.json';
 const VAULT = '/Secure Box Vault.json';
@@ -127,10 +128,14 @@ test('encrypted copies: stored by name, found again, missing ones told, and room
     const data = random(5000);
     assert.equal(await store(backend, A, data), `/Encrypted files/${A}`);
     assert.ok(Buffer.from(await backend.readBytes(A, 100, 199)).equals(Buffer.from(data.subarray(100, 200))));
+    const arg = `{"path":"/Encrypted files/${A}"}`;
+    const download = 'https://content.dropboxapi.com/2/files/download';
     assert.deepEqual(await backend.describe({ blob: A }), {
       source: 'link',
-      links: [{ url: `https://content.dropboxapi.com/2/files/download?arg=${encodeURIComponent(`{"path":"/Encrypted files/${A}"}`)}`, token: 'token', place: 'Dropbox' }],
+      links: [{ url: download, arg, token: 'token', place: 'Dropbox' }, { url: `${download}?arg=${encodeURIComponent(arg)}`, token: 'token', place: 'Dropbox' }],
     });
+    const quicker = await backend.quicker({ blob: A });
+    assert.ok(Buffer.from(await (await fetch(quicker.url)).arrayBuffer()).equals(Buffer.from(data)));
     // One stored by another device since is found; one that isn't there says so.
     dropbox.put(`/Encrypted files/${B}`, random(10));
     assert.deepEqual(await backend.absent([A, B, C]), [C]);
@@ -191,7 +196,7 @@ test('deleting copies: one, or many in one request; one gone already counts, and
     assert.equal(dropbox.paths().length, 1);
 
     // One Dropbox keeps: named, with why, and still known to be there.
-    dropbox.next('files/delete_batch', { status: 409, error: { '.tag': 'other' } });
+    dropbox.next('files/delete_v2', { status: 409, error: { '.tag': 'other' } });
     const [stayed] = await trashCopies(backend, [b]);
     assert.equal(stayed.name, b);
     assert.equal(stayed.err.code, 'drive');
@@ -337,10 +342,24 @@ test('a vault moves from one Dropbox to another whole, and picks up where it sto
   }
 });
 
-test('many small files going to Dropbox: three are sent at a time, also while it puts others in their place', async () => {
+test('many small files going to Dropbox go together', async () => {
   await withVault(async (dropbox, backend) => {
-    const files = Array.from({ length: 12 }, () => crypto.randomUUID()).map((blob) => ({ blob, name: blob, bytes: 500 }));
+    const files = Array.from({ length: 70 }, () => crypto.randomUUID()).map((blob) => ({ blob, name: blob, bytes: 500 }));
     const from = { readRange: async () => new Blob([random(500)]).stream() };
+    assert.equal((await copyFiles({ from, to: backend, files })).copied, 70);
+    assert.equal(dropbox.paths().length, 70);
+    const sent = dropbox.routes('files/upload_session/append_batch').map((c) => c.arg.entries.length);
+    assert.equal(sent.reduce((n, k) => n + k), 70);
+    assert.ok(sent.length <= 4, `a few requests, not ${sent.length}`);
+  });
+});
+
+test('many files going to Dropbox: three are sent at a time, also while it puts others in their place', async () => {
+  await withVault(async (dropbox, backend) => {
+    const size = 4 * MB + 100;
+    const data = random(size);
+    const files = Array.from({ length: 12 }, () => crypto.randomUUID()).map((blob) => ({ blob, name: blob, bytes: size }));
+    const from = { readRange: async () => new Blob([data]).stream() };
     dropbox.takes = 20_000; // 200 ms here, and 5 ms to send one
     let now = 0;
     let most = 0;
